@@ -1,5 +1,7 @@
+import warnings
 from pathlib import Path
 
+import pytest
 from PIL import Image
 
 from common.decoded_thumbnails import (
@@ -8,12 +10,34 @@ from common.decoded_thumbnails import (
     get_decoded_thumbnail_url,
     select_decoded_thumbnail_source,
 )
+from common.thumbnails import get_image_thumbnail_path
+from handlers.entities.filebrowser import (
+    build_observation_bundle_item,
+    build_recording_snapshot_info,
+    get_image_dimensions,
+)
 
 
 def _write_png(path: Path, size=(1200, 700), color=(12, 34, 56)):
     path.parent.mkdir(parents=True, exist_ok=True)
     with Image.new("RGB", size, color=color) as image:
         image.save(path, format="PNG")
+
+
+@pytest.mark.unit
+def test_dimension_read_silences_warning_but_rejects_oversized_image(tmp_path, monkeypatch):
+    warning_image = tmp_path / "warning.png"
+    oversized_image = tmp_path / "oversized.png"
+    _write_png(warning_image, size=(11, 10))
+    _write_png(oversized_image, size=(21, 10))
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 100)
+
+    with warnings.catch_warnings(record=True) as emitted:
+        warnings.simplefilter("always", Image.DecompressionBombWarning)
+        assert get_image_dimensions(str(warning_image)) == (11, 10)
+        assert get_image_dimensions(str(oversized_image)) == (None, None)
+
+    assert not any(item.category is Image.DecompressionBombWarning for item in emitted)
 
 
 def test_select_decoded_thumbnail_source_uses_priority_order(tmp_path):
@@ -62,3 +86,54 @@ def test_get_decoded_thumbnail_url_lazily_generates_thumbnail(tmp_path):
     assert thumbnail_url is not None
     assert thumbnail_url.startswith(f"/decoded/{folder.name}/{THUMBNAIL_FILENAME}?v=")
     assert (folder / THUMBNAIL_FILENAME).exists()
+
+
+@pytest.mark.unit
+def test_build_recording_snapshot_info_includes_thumbnail_file_metadata(tmp_path):
+    source = tmp_path / "recording.png"
+    _write_png(source, size=(800, 400))
+
+    snapshot_info = build_recording_snapshot_info(source)
+
+    assert snapshot_info is not None
+    assert snapshot_info["filename"] == "recording.png"
+    assert snapshot_info["url"].startswith("/recordings/recording.png?v=")
+    assert snapshot_info["size"] == source.stat().st_size
+    assert snapshot_info["width"] == 800
+    assert snapshot_info["height"] == 400
+    assert snapshot_info["thumbnail_url"].startswith("/recordings/thumbnails/recording.jpg?v=")
+    assert snapshot_info["thumbnail"]["filename"] == "recording.jpg"
+    assert snapshot_info["thumbnail"]["url"] == snapshot_info["thumbnail_url"]
+    assert snapshot_info["thumbnail"]["size"] == get_image_thumbnail_path(source).stat().st_size
+    assert snapshot_info["thumbnail"]["width"] == 640
+    assert snapshot_info["thumbnail"]["height"] == 360
+
+
+@pytest.mark.unit
+def test_build_recording_snapshot_info_prefers_waterfall_generator_thumbnail(tmp_path):
+    source = tmp_path / "recording.png"
+    generated_thumbnail = tmp_path / "recording_waterfall_thumb.png"
+    _write_png(source, size=(1600, 4000))
+    _write_png(generated_thumbnail, size=(512, 256))
+
+    snapshot_info = build_recording_snapshot_info(source)
+
+    assert snapshot_info is not None
+    assert snapshot_info["thumbnail_url"].startswith("/recordings/recording_waterfall_thumb.png?v=")
+    assert snapshot_info["thumbnail"]["filename"] == generated_thumbnail.name
+    assert snapshot_info["thumbnail"]["width"] == 512
+    assert snapshot_info["thumbnail"]["height"] == 256
+
+
+@pytest.mark.unit
+def test_observation_card_prefers_generated_waterfall_thumbnail(tmp_path):
+    bundle = tmp_path / "ALFEROV_20260816_121242.gsobs"
+    _write_png(bundle / "recordings" / "capture.png", size=(1600, 4000))
+    thumbnail = bundle / "recordings" / "capture_waterfall_thumb.png"
+    _write_png(thumbnail, size=(512, 256))
+
+    item = build_observation_bundle_item(bundle)
+
+    assert item["thumbnail_url"].endswith(
+        "/ALFEROV_20260816_121242.gsobs/recordings/capture_waterfall_thumb.png"
+    )

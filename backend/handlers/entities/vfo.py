@@ -16,27 +16,33 @@
 """VFO (Virtual Frequency Oscillator) handlers."""
 
 import asyncio
+import math
 from typing import Any, Dict, Optional, Union
 
 from sqlalchemy import select
 
-from crud.preferences import fetch_all_preferences
+from common.arguments import arguments
+from crud.preferences import fetch_integration_preferences_map
 from db import AsyncSessionLocal
 from db.models import Satellites, Transmitters
+from demodulators.loraconfig import LORA_DEFAULTS
 from handlers.entities.sdr import handle_vfo_demodulator_state
 from handlers.entities.transcriptionhelpers import fetch_transmitter_and_satellite
+from handlers.routing import get_auth_context
 from pipeline.config.decoderconfigservice import decoder_config_service
 from pipeline.orchestration.processmanager import process_manager
 from pipeline.registries.decoderregistry import decoder_registry
 from server.startup import audio_queue
+from session.background import background_sessions
 from session.service import get_sdr_session, session_service
 from session.tracker import session_tracker
+from vfos.parameters import decoder_parameter_overrides
 from vfos.state import VFOManager
 
 # Module-level cache for decoder parameter overrides from UI
 # Key format: "{session_id}_{vfo_number}"
 # Value: Dict of decoder-specific parameters (e.g., {"sf": 7, "bw": 125000, ...})
-_decoder_param_overrides_cache: Dict[str, Dict[str, Any]] = {}
+_decoder_param_overrides_cache = decoder_parameter_overrides
 
 
 async def update_vfo_parameters(
@@ -54,6 +60,14 @@ async def update_vfo_parameters(
     Returns:
         Dictionary with success status
     """
+    socket_id = sid
+    sid = background_sessions.resolve(sid)
+    session = background_sessions.sessions.get(sid)
+    if session and session.controller != socket_id:
+        return {"success": False, "error": "This observation has no attached controller"}
+    sdr_id = session_tracker.get_session_sdr(sid)
+    if process_manager.processes.get(sdr_id or "", {}).get("continuous_observation_id"):
+        return {"success": False, "error": "Continuous observation VFOs are view-only."}
     logger.debug(f"Updating VFO parameters, data: {data}")
 
     if not data:
@@ -62,10 +76,47 @@ async def update_vfo_parameters(
     vfomanager = VFOManager()
     vfo_id = data.get("vfoNumber", 0)
 
+    # JOIN can use session-local VFO consumers, but its frequency must stay
+    # within the IQ bandwidth supplied by the controlling SDR session.
+    joined_sdr_id = session_tracker.get_session_sdr(sid)
+    joined_process = process_manager.processes.get(joined_sdr_id) if joined_sdr_id else None
+    if joined_process and sid in joined_process.get("joiners", set()):
+        if not process_manager.is_sdr_process_running(joined_sdr_id):
+            return {"success": False, "error": "The joined SDR is no longer streaming"}
+        if ("frequency" in data and data.get("active") is not False) or data.get("active") is True:
+            old_state = vfomanager.get_vfo_state(sid, vfo_id) if vfo_id > 0 else None
+            frequency = data.get("frequency", old_state.center_freq if old_state else None)
+            live_config = joined_process.get("config") or {}
+            try:
+                frequency = float(frequency)
+                center = float(live_config["center_freq"])
+                sample_rate = float(live_config["sample_rate"])
+            except (KeyError, TypeError, ValueError):
+                return {"success": False, "error": "Live SDR bandwidth is unavailable"}
+            if (
+                not all(math.isfinite(value) for value in (frequency, center, sample_rate))
+                or sample_rate <= 0
+                or abs(frequency - center) > sample_rate / 2
+            ):
+                return {
+                    "success": False,
+                    "error": "JOIN VFO frequency must stay within the live SDR bandwidth",
+                }
+
     # Get old VFO state BEFORE update to detect changes
     old_vfo_state = vfomanager.get_vfo_state(sid, vfo_id) if vfo_id > 0 else None
     old_locked_transmitter_id = old_vfo_state.locked_transmitter_id if old_vfo_state else None
     old_parameters_enabled = old_vfo_state.parameters_enabled if old_vfo_state else True
+    # Track whether a decoder was already running before this VFO update.
+    # If the decoder is started within this same update call, we should not
+    # immediately force-restart it just because parametersEnabled transitioned
+    # from the default in-memory VFO state.
+    sdr_id_for_session = session_tracker.get_session_sdr(sid)
+    had_running_decoder_before_update = (
+        bool(process_manager.get_active_decoder(sdr_id_for_session, sid, vfo_id))
+        if (vfo_id > 0 and sdr_id_for_session)
+        else False
+    )
 
     # Extract decoder-specific parameters from incoming data (if present)
     # These are sent from the UI when user changes decoder parameters
@@ -80,6 +131,25 @@ async def update_vfo_parameters(
         "af_carrier",
         "pipeline",
         "target_sample_rate",  # Other decoders
+        "sstv_mode",
+        "radiosonde_type",
+        "radiosonde_sample_rate",
+        "radiosonde_save_interval",
+        "adsb_save_interval",
+        "adsb_capture_messages",
+        # Live VFO controls use the same PHY fields as the LoRa config resolver.
+        # Keep the legacy forced-LDRO alias for saved client configurations.
+        *LORA_DEFAULTS,
+        "fldro",
+        "gnss_sample_rate",
+        "gnss_total_channels",
+        "gnss_output_rate_ms",
+        "gnss_doppler_max",
+        "gnss_enable_gps",
+        "gnss_enable_galileo",
+        "gnss_enable_glonass",
+        "gnss_enable_beidou",
+        "gnss_enable_qzss",
     ]
 
     for key in decoder_param_keys:
@@ -119,6 +189,7 @@ async def update_vfo_parameters(
         transcription_provider=data.get("transcriptionProvider"),
         transcription_language=data.get("transcriptionLanguage"),
         transcription_translate_to=data.get("transcriptionTranslateTo"),
+        transcription_translation_backend=data.get("transcriptionTranslationBackend"),
         decoder=data.get("decoder"),
         locked_transmitter_id=data.get("locked_transmitter_id"),
         parameters_enabled=data.get("parametersEnabled"),
@@ -140,6 +211,19 @@ async def update_vfo_parameters(
     # Start/stop demodulator based on VFO state (after update)
     if vfo_id > 0:  # Valid VFO (not deselect-all case)
         vfo_state = vfomanager.get_vfo_state(sid, vfo_id)
+        if vfo_state is None:
+            return {"success": False, "error": "Unknown VFO number"}
+
+        if data.get("active") is False:
+            # Closing an adopted VFO must finalize its recordings too, before
+            # its demodulator/audio broadcaster is torn down.
+            sdr_id = session_tracker.get_session_sdr(sid)
+            if sdr_id:
+                vfo_process_info = process_manager.processes.get(sdr_id, {})
+                if vfo_id in vfo_process_info.get("audio_recorders", {}).get(sid, {}):
+                    process_manager.audio_recorder_manager.stop_audio_recorder(sdr_id, sid, vfo_id)
+                if process_manager.transcription_manager:
+                    process_manager.transcription_manager.stop_transcription(sdr_id, sid, vfo_id)
 
         # Handle demodulator state changes ONLY if active state or mode was changed in the update
         # This prevents VFO updates (like selecting a different VFO) from starting/stopping demodulators
@@ -201,21 +285,42 @@ async def update_vfo_parameters(
                 if not new_parameters_enabled:
                     # Parameters disabled - clear cache so decoder uses defaults
                     if override_key in _decoder_param_overrides_cache:
-                        logger.info(
-                            f"Custom parameters disabled for VFO {vfo_id} - clearing overrides and restarting decoder with defaults"
-                        )
+                        if had_running_decoder_before_update:
+                            logger.info(
+                                f"Custom parameters disabled for VFO {vfo_id} - clearing overrides and restarting decoder with defaults"
+                            )
+                        else:
+                            logger.info(
+                                f"Custom parameters disabled for VFO {vfo_id} - clearing overrides and using defaults for initial decoder start"
+                            )
                         del _decoder_param_overrides_cache[override_key]
                     else:
-                        logger.info(
-                            f"Custom parameters disabled for VFO {vfo_id} - restarting decoder with defaults"
-                        )
+                        if had_running_decoder_before_update:
+                            logger.info(
+                                f"Custom parameters disabled for VFO {vfo_id} - restarting decoder with defaults"
+                            )
+                        else:
+                            logger.info(
+                                f"Custom parameters disabled for VFO {vfo_id} - using defaults for initial decoder start"
+                            )
                 else:
                     # Parameters enabled - use cached overrides (if any)
-                    logger.info(
-                        f"Custom parameters enabled for VFO {vfo_id} - restarting decoder with custom values"
-                    )
+                    if had_running_decoder_before_update:
+                        logger.info(
+                            f"Custom parameters enabled for VFO {vfo_id} - restarting decoder with custom values"
+                        )
+                    else:
+                        logger.info(
+                            f"Custom parameters enabled for VFO {vfo_id} - using custom values for initial decoder start"
+                        )
 
-                await handle_vfo_decoder_state(vfo_state, sid, logger, force_restart=True)
+                if had_running_decoder_before_update:
+                    await handle_vfo_decoder_state(vfo_state, sid, logger, force_restart=True)
+                else:
+                    logger.debug(
+                        f"Skipping immediate restart for VFO {vfo_id} after parametersEnabled change "
+                        f"(no decoder was running before this update)"
+                    )
 
         # Check if decoder parameters changed (requires restart)
         # This handles cases where modulation parameters change (e.g., FSK baudrate, framing, etc.)
@@ -266,12 +371,22 @@ async def toggle_transcription(
     Returns:
         Dictionary with success status and updated VFO state
     """
+    socket_id = sid
+    sid = background_sessions.resolve(sid)
+    session = background_sessions.sessions.get(sid)
+    if session and session.controller != socket_id:
+        return {"success": False, "error": "This observation has no attached controller"}
+    sdr_id = session_tracker.get_session_sdr(sid)
+    if process_manager.processes.get(sdr_id or "", {}).get("continuous_observation_id"):
+        return {"success": False, "error": "Continuous observation VFOs are view-only."}
     logger.debug(f"Toggling transcription, data: {data}")
 
     if not data or "vfoNumber" not in data:
         return {"success": False, "error": "vfoNumber is required"}
 
     vfo_number = data.get("vfoNumber")
+    if not isinstance(vfo_number, int) or vfo_number < 1:
+        return {"success": False, "error": "A positive integer vfoNumber is required"}
     enabled = data.get("enabled", False)
 
     logger.info(f"toggle_transcription called: vfo={vfo_number}, enabled={enabled}")
@@ -279,7 +394,32 @@ async def toggle_transcription(
     # Get language, translation, and provider settings
     language = data.get("language", "auto")
     translate_to = data.get("translateTo", "none")
+    translation_backend = data.get("translationBackend") or (
+        "google" if translate_to != "none" else "none"
+    )
     provider = data.get("provider", "gemini")  # Default to gemini for backward compatibility
+
+    if translation_backend not in {"none", "google", "libretranslate"}:
+        return {"success": False, "error": "Unknown translation backend"}
+    if provider in {"deepgram", "parakeet"} and translation_backend == "none":
+        translate_to = "none"
+    if (
+        enabled
+        and provider in {"deepgram", "parakeet"}
+        and translate_to != "none"
+        and translation_backend == "libretranslate"
+        and not str(arguments.libretranslate_url or "").strip()
+    ):
+        return {
+            "success": False,
+            "error": "Configure the LibreTranslate URL in Application Settings before enabling local translation",
+        }
+
+    if enabled and provider == "parakeet" and not str(arguments.parakeet_url or "").strip():
+        return {
+            "success": False,
+            "error": "Configure the Parakeet URL in Application Settings before enabling transcription",
+        }
 
     logger.debug(
         f"[VFO {vfo_number}] Transcription settings from frontend: "
@@ -292,7 +432,7 @@ async def toggle_transcription(
 
     # Get SDR ID from session config (not from VFO state which may not have it)
     sdr_session = get_sdr_session(sid)
-    sdr_id = sdr_session.get("sdr_id") if sdr_session else None
+    sdr_id = sdr_session.get("sdr_id") if sdr_session else session_tracker.get_session_sdr(sid)
 
     # If enabling transcription and SDR is streaming, try to start the worker
     if enabled and sdr_id:
@@ -307,98 +447,86 @@ async def toggle_transcription(
         if not transcription_manager:
             logger.warning("Transcription manager not initialized, updating VFO state only")
         else:
-            # Fetch API key from preferences based on provider
+            # Fetch provider credentials and optional translation settings.
             try:
                 async with AsyncSessionLocal() as dbsession:
-                    prefs_result = await fetch_all_preferences(dbsession)
-                    if prefs_result["success"]:
-                        preferences = prefs_result["data"]
+                    auth_context = get_auth_context() or {}
+                    user_id = auth_context.get("user_id")
+                    preferences = await fetch_integration_preferences_map(
+                        dbsession, user_id=user_id
+                    )
 
-                        # Get the appropriate API key based on provider
-                        if provider == "gemini":
-                            api_key = next(
-                                (p["value"] for p in preferences if p["name"] == "gemini_api_key"),
-                                "",
-                            )
-                            if api_key:
-                                transcription_manager.set_gemini_api_key(api_key)
-                                logger.info("Updated transcription manager with Gemini API key")
-                            else:
-                                logger.warning("Gemini API key not configured in preferences")
-                        elif provider == "deepgram":
-                            api_key = next(
-                                (
-                                    p["value"]
-                                    for p in preferences
-                                    if p["name"] == "deepgram_api_key"
-                                ),
-                                "",
-                            )
-                            if api_key:
-                                transcription_manager.set_deepgram_api_key(api_key)
-                                logger.info("Updated transcription manager with Deepgram API key")
-
-                                # Set Google Translate API key for Deepgram translation
-                                google_translate_key = next(
-                                    (
-                                        p["value"]
-                                        for p in preferences
-                                        if p["name"] == "google_translate_api_key"
-                                    ),
-                                    "",
-                                )
-                                transcription_manager.set_google_translate_api_key(
-                                    google_translate_key
-                                )
-                                logger.info(
-                                    "Updated transcription manager with Google Translate API key"
-                                )
-                            else:
-                                logger.warning("Deepgram API key not configured in preferences")
-                        else:
-                            logger.error(f"Unknown transcription provider: {provider}")
-                            api_key = None
-
+                    provider_ready = False
+                    if provider == "gemini":
+                        api_key = preferences.get("gemini_api_key", "")
                         if api_key:
-                            # Fetch transmitter and satellite info
-                            satellite_dict = None
-                            transmitter_dict = None
+                            transcription_manager.set_gemini_api_key(api_key)
+                            provider_ready = True
+                            logger.info("Updated transcription manager with Gemini API key")
+                        else:
+                            logger.warning("Gemini API key not configured in preferences")
+                    elif provider == "deepgram":
+                        api_key = preferences.get("deepgram_api_key", "")
+                        if api_key:
+                            transcription_manager.set_deepgram_api_key(api_key)
+                            provider_ready = True
+                            logger.info("Updated transcription manager with Deepgram API key")
 
-                            if (
-                                vfo_state
-                                and vfo_state.locked_transmitter_id
-                                and vfo_state.locked_transmitter_id != "none"
-                            ):
-                                transmitter_dict, satellite_dict = (
-                                    await fetch_transmitter_and_satellite(
-                                        vfo_state.locked_transmitter_id
-                                    )
+                            # Set Google Translate API key for Deepgram translation
+                            google_translate_key = preferences.get("google_translate_api_key", "")
+                            transcription_manager.set_google_translate_api_key(google_translate_key)
+                            logger.info(
+                                "Updated transcription manager with Google Translate API key"
+                            )
+                        else:
+                            logger.warning("Deepgram API key not configured in preferences")
+                    elif provider == "parakeet":
+                        transcription_manager.set_google_translate_api_key(
+                            preferences.get("google_translate_api_key", "")
+                        )
+                        provider_ready = True
+                    else:
+                        logger.error(f"Unknown transcription provider: {provider}")
+
+                    if provider_ready:
+                        # Fetch transmitter and satellite info
+                        satellite_dict = None
+                        transmitter_dict = None
+
+                        if (
+                            vfo_state
+                            and vfo_state.locked_transmitter_id
+                            and vfo_state.locked_transmitter_id != "none"
+                        ):
+                            transmitter_dict, satellite_dict = (
+                                await fetch_transmitter_and_satellite(
+                                    vfo_state.locked_transmitter_id
                                 )
-
-                            # Start/restart can stop old worker and unsubscribe queues.
-                            # Run in a worker thread so Socket.IO event loop stays responsive.
-                            success = await asyncio.to_thread(
-                                transcription_manager.start_transcription,
-                                sdr_id=sdr_id,
-                                session_id=sid,
-                                vfo_number=vfo_number,
-                                language=language,
-                                translate_to=translate_to,
-                                provider=provider,
-                                satellite=satellite_dict,
-                                transmitter=transmitter_dict,
                             )
 
-                            if not success:
-                                logger.warning(
-                                    f"Failed to start {provider} transcription worker for VFO {vfo_number}, "
-                                    f"updating VFO state only"
-                                )
-                    else:
-                        logger.warning("Failed to fetch preferences, updating VFO state only")
+                        # Start/restart can stop old worker and unsubscribe queues.
+                        # Run in a worker thread so Socket.IO event loop stays responsive.
+                        success = await asyncio.to_thread(
+                            transcription_manager.start_transcription,
+                            sdr_id=sdr_id,
+                            session_id=sid,
+                            vfo_number=vfo_number,
+                            language=language,
+                            translate_to=translate_to,
+                            translation_backend=translation_backend,
+                            provider=provider,
+                            satellite=satellite_dict,
+                            transmitter=transmitter_dict,
+                        )
+
+                        if not success:
+                            logger.warning(
+                                f"Failed to start {provider} transcription worker for VFO {vfo_number}, "
+                                f"updating VFO state only"
+                            )
             except Exception as e:
                 logger.error(
-                    f"Error fetching API key for {provider}: {e}, updating VFO state only",
+                    f"Error preparing {provider} transcription: {e}, updating VFO state only",
                     exc_info=True,
                 )
 
@@ -426,6 +554,7 @@ async def toggle_transcription(
         transcription_provider=provider,
         transcription_language=language,
         transcription_translate_to=translate_to,
+        transcription_translation_backend=translation_backend,
     )
 
     # Get updated state
@@ -518,6 +647,8 @@ async def check_decoder_params_changed(sdr_id, session_id, vfo_state, logger):
                     "description": transmitter_record.description,
                     "mode": transmitter_record.mode,
                     "baud": transmitter_record.baud,
+                    "deviation": transmitter_record.deviation,
+                    "framing": transmitter_record.framing,
                     "downlink_low": transmitter_record.downlink_low,
                     "downlink_high": transmitter_record.downlink_high,
                     "center_frequency": vfo_state.center_freq,
@@ -565,6 +696,11 @@ async def check_decoder_params_changed(sdr_id, session_id, vfo_state, logger):
     for param in restart_params:
         old_value = getattr(old_config, param, None)
         new_value = getattr(new_config, param, None)
+
+        # Both forms mean no framing overrides. A frozen configuration must not
+        # restart merely because resolution normalizes None to an empty dict.
+        if param == "framing_params":
+            old_value, new_value = old_value or {}, new_value or {}
 
         # Handle list comparisons (e.g., sync_word)
         if isinstance(old_value, list) and isinstance(new_value, list):
@@ -618,14 +754,29 @@ async def handle_vfo_decoder_state(vfo_state, session_id, logger, force_restart=
             logger.info(f"Stopped decoder for session {session_id} VFO {vfo_number} (VFO inactive)")
         return
 
-    # If decoder is "none" or not registered, stop this VFO's decoder if it exists
-    if requested_decoder == "none" or not decoder_class:
+    # Treat an unavailable decoder differently from an explicit "none" request.
+    # Optional decoder imports can fail when a development environment is missing
+    # one dependency; silently treating that as "none" makes the UI failure opaque.
+    if requested_decoder != "none" and not decoder_class:
+        logger.error(
+            "Decoder '%s' is unavailable for session %s VFO %s: %s. Available decoders: %s",
+            requested_decoder,
+            session_id,
+            vfo_number,
+            decoder_registry.get_unavailable_reason(requested_decoder) or "not registered",
+            ", ".join(decoder_registry.list_decoders()),
+        )
+        return
+
+    # An explicit "none" request stops this VFO's current decoder.
+    if requested_decoder == "none":
         if current_decoder:
             process_manager.stop_decoder(sdr_id, session_id, vfo_number)
             logger.info(f"Stopped decoder for session {session_id} VFO {vfo_number}")
         return
 
     # This VFO wants a decoder (decoder_class is already set from registry)
+    assert decoder_class is not None
 
     # Check if the same decoder is already running for this VFO
     # Use type() for exact match, not isinstance() which returns True for subclasses
@@ -701,6 +852,8 @@ async def handle_vfo_decoder_state(vfo_state, session_id, logger, force_restart=
                             "description": transmitter_record.description,
                             "mode": transmitter_record.mode,
                             "baud": transmitter_record.baud,
+                            "deviation": transmitter_record.deviation,
+                            "framing": transmitter_record.framing,
                             "downlink_low": transmitter_record.downlink_low,
                             "downlink_high": transmitter_record.downlink_high,
                             "center_frequency": vfo_state.center_freq,
@@ -744,10 +897,18 @@ async def handle_vfo_decoder_state(vfo_state, session_id, logger, force_restart=
                     "center_frequency": vfo_state.center_freq,
                     "bandwidth": vfo_state.bandwidth,
                 }
-                logger.warning(
-                    f"No locked transmitter for {requested_decoder.upper()} decoder on VFO {vfo_number} - using default settings. "
-                    f"Lock a transmitter to use its baud rate."
-                )
+                if decoder_param_overrides:
+                    logger.info(
+                        "%s decoder on VFO %s using manual parameters: %s",
+                        requested_decoder.upper(),
+                        vfo_number,
+                        decoder_param_overrides,
+                    )
+                else:
+                    logger.warning(
+                        f"No locked transmitter for {requested_decoder.upper()} decoder on VFO {vfo_number} - using default settings. "
+                        f"Lock a transmitter to use its baud rate."
+                    )
 
             decoder_kwargs["satellite"] = satellite_info
             decoder_kwargs["transmitter"] = transmitter_info
@@ -776,7 +937,7 @@ def register_handlers(registry):
     """Register VFO handlers with the command registry."""
     registry.register_batch(
         {
-            "update-vfo-parameters": (update_vfo_parameters, "data_submission"),
-            "toggle-transcription": (toggle_transcription, "data_submission"),
+            "update-vfo-parameters": (update_vfo_parameters, "api_call"),
+            "toggle-transcription": (toggle_transcription, "api_call"),
         }
     )

@@ -18,16 +18,23 @@ import json
 import logging
 import time
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any, Dict
 
 import numpy as np
 import psutil
 
 from common.iqsamples import require_complex64
+from common.pathguard import (
+    get_sigmf_allowed_roots,
+    resolve_sigmf_data_path,
+    resolve_sigmf_meta_path,
+)
 
 # Configure logging for the worker process
 logger = logging.getLogger("sigmf-playback")
+# Playback that has fallen further behind than this restarts its schedule instead of
+# sending the backlog in a burst.
+MAX_PLAYBACK_LAG_SECONDS = 0.5
 SUPPORTED_DATATYPES = {"cf32_le", "ci16_le", "ci16", "ci8", "ci8_le", "cu8", "cu8_le"}
 
 
@@ -80,24 +87,10 @@ def sigmf_playback_worker_process(
         # Track whether we have IQ consumers
         has_iq_consumers = iq_queue_fft is not None or iq_queue_demod is not None
 
-        # Parse recording path
-        if not recording_path:
-            raise ValueError("No recording_path provided in configuration")
-
-        # If recording_path is just a filename, resolve it to the recordings directory
-        if not recording_path.startswith("/") and not recording_path.startswith("."):
-            # Relative path - resolve to backend/data/recordings
-            backend_dir = Path(__file__).parent.parent  # Go up to backend/
-            recordings_dir = backend_dir / "data" / "recordings"
-            recording_path = str(recordings_dir / recording_path)
-
-        # Handle path with or without extension
-        if recording_path.endswith(".sigmf-meta"):
-            meta_path = Path(recording_path)
-        elif recording_path.endswith(".sigmf-data"):
-            meta_path = Path(recording_path.replace(".sigmf-data", ".sigmf-meta"))
-        else:
-            meta_path = Path(f"{recording_path}.sigmf-meta")
+        allowed_roots = get_sigmf_allowed_roots()
+        if not isinstance(recording_path, str) or not recording_path:
+            raise ValueError("A SigMF recording path is required")
+        meta_path = resolve_sigmf_meta_path(recording_path, allowed_roots=allowed_roots)
 
         if not meta_path.exists():
             raise FileNotFoundError(f"SigMF metadata file not found: {meta_path}")
@@ -120,10 +113,11 @@ def sigmf_playback_worker_process(
         if not captures:
             logger.warning("No capture segments found, using default frequency")
             captures = [{"core:sample_start": 0, "core:frequency": 100e6}]
+        else:
+            captures = sorted(captures, key=lambda c: int(c.get("core:sample_start", 0) or 0))
 
         # Open data file
-        base_name = str(meta_path).replace(".sigmf-meta", "")
-        data_path = Path(f"{base_name}.sigmf-data")
+        data_path = resolve_sigmf_data_path(meta_path, allowed_roots=allowed_roots)
 
         if not data_path.exists():
             raise FileNotFoundError(f"SigMF data file not found: {data_path}")
@@ -151,10 +145,18 @@ def sigmf_playback_worker_process(
             f"Playback configured: rate={sample_rate/1e6:.2f} MS/s, block_size={num_samples}"
         )
 
+        # Position in the published stream. Unlike the file position it never goes
+        # back, so it keeps counting through loops and seeks.
+        stream_chunk_id = 0
+        stream_sample_index = 0
+
         # Track current capture segment
-        current_capture_idx = 0
-        current_freq = captures[0].get("core:frequency", 100e6)
         total_samples_read = 0
+        current_capture_idx, current_freq = resolve_capture_segment(
+            captures,
+            sample_index=total_samples_read,
+            default_frequency=captures[0].get("core:frequency", 100e6),
+        )
 
         # Extract recording start datetime from first capture segment
         recording_start_datetime = None
@@ -203,6 +205,9 @@ def sigmf_playback_worker_process(
         cpu_check_interval = 0.5
 
         logger.info("Starting SigMF playback loop")
+
+        # When the next block is due. Each block moves it on by the block's duration.
+        next_block_due = time.monotonic()
 
         # Main playback loop
         while not stop_event.is_set():
@@ -276,7 +281,52 @@ def sigmf_playback_worker_process(
                             loop_playback = new_config["loop_playback"]
                             logger.info(f"Updated loop playback: {loop_playback}")
 
-                    old_config = new_config
+                    # Seek requests are best-effort runtime jumps expressed in seconds.
+                    # We clamp them inside file bounds, then reposition both file cursor
+                    # and playback accounting state so timing fields stay coherent.
+                    if "seek_seconds" in new_config and data_file is not None:
+                        requested_seek_seconds_raw = new_config.get("seek_seconds")
+                        if requested_seek_seconds_raw is None:
+                            logger.warning("Ignoring empty seek_seconds value")
+                        else:
+                            try:
+                                requested_seek_seconds = float(str(requested_seek_seconds_raw))
+                            except (TypeError, ValueError):
+                                logger.warning(
+                                    f"Ignoring invalid seek_seconds value: {requested_seek_seconds_raw}"
+                                )
+                            else:
+                                if requested_seek_seconds < 0:
+                                    requested_seek_seconds = 0.0
+
+                                if total_samples_in_file <= 0:
+                                    logger.warning(
+                                        "Cannot seek playback because recording has zero samples"
+                                    )
+                                else:
+                                    target_sample_index = int(requested_seek_seconds * sample_rate)
+                                    max_sample_index = max(total_samples_in_file - 1, 0)
+                                    if target_sample_index > max_sample_index:
+                                        target_sample_index = max_sample_index
+
+                                    target_byte_offset = target_sample_index * bytes_per_sample
+                                    data_file.seek(target_byte_offset)
+                                    total_samples_read = target_sample_index
+                                    current_capture_idx, current_freq = resolve_capture_segment(
+                                        captures,
+                                        sample_index=target_sample_index,
+                                        default_frequency=captures[0].get("core:frequency", 100e6),
+                                    )
+                                    logger.info(
+                                        "Seeked playback to %.2fs (sample %s/%s, capture idx %s)",
+                                        requested_seek_seconds,
+                                        target_sample_index,
+                                        total_samples_in_file,
+                                        current_capture_idx,
+                                    )
+
+                    # Keep a merged view because runtime updates are usually partial payloads.
+                    old_config = {**old_config, **new_config}
 
             except Exception as e:
                 logger.error(f"Error processing configuration: {str(e)}")
@@ -309,7 +359,17 @@ def sigmf_playback_worker_process(
                 samples = parse_iq_samples(data, datatype)
                 samples = require_complex64(samples, source="sigmf-playback-worker")
                 samples_read = len(samples)
+                # Where this block starts in the file. It goes back on a seek or a loop,
+                # which is what the waterfall needs to follow the playback position.
+                file_start_sample = total_samples_read
                 total_samples_read += samples_read
+
+                # Number every block read, queued or not, so that consumers can tell
+                # when one was dropped because a queue was full.
+                chunk_id = stream_chunk_id
+                chunk_start_sample = stream_sample_index
+                stream_chunk_id += 1
+                stream_sample_index += samples_read
                 stats["samples_read"] += samples_read
                 stats["last_activity"] = time.time()
 
@@ -357,7 +417,13 @@ def sigmf_playback_worker_process(
                                         "samples": samples.copy(),
                                         "center_freq": current_freq,
                                         "sample_rate": sample_rate,
+                                        "stream_start_sample": total_samples_read - samples_read,
                                         "timestamp": timestamp,
+                                        "stream_chunk_id": chunk_id,
+                                        # File offset here; the demodulator message
+                                        # below carries the running stream offset.
+                                        "stream_start_sample": file_start_sample,
+                                        "stream_sample_count": samples_read,
                                         "config": {
                                             "fft_size": fft_size,
                                             "fft_window": fft_window,
@@ -395,6 +461,9 @@ def sigmf_playback_worker_process(
                                         "center_freq": current_freq,
                                         "sample_rate": sample_rate,
                                         "timestamp": timestamp,
+                                        "stream_chunk_id": chunk_id,
+                                        "stream_start_sample": chunk_start_sample,
+                                        "stream_sample_count": samples_read,
                                     }
                                     # Add playback timing info (only for playback mode)
                                     if recording_datetime is not None:
@@ -419,10 +488,20 @@ def sigmf_playback_worker_process(
                     except Exception as e:
                         logger.debug(f"Could not queue IQ data: {str(e)}")
 
-                # Timing: sleep to simulate real-time playback
-                # Calculate time this block should take at the given sample rate
+                # Timing: pace against a running deadline to simulate real-time playback.
+                # Sleeping for the block's full duration after processing it added the
+                # processing time to every block, so playback ran slower than recorded.
                 block_duration = samples_read / sample_rate
-                time.sleep(block_duration)
+                next_block_due += block_duration
+                delay = next_block_due - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                elif delay < -MAX_PLAYBACK_LAG_SECONDS:
+                    # Too far behind to catch up (a stall or a slow host). Start pacing
+                    # again from now, and still give this block its full duration so the
+                    # next one is not published at the same moment.
+                    next_block_due = time.monotonic() + block_duration
+                    time.sleep(block_duration)
 
             except Exception as e:
                 logger.error(f"Error processing playback data: {str(e)}")
@@ -487,6 +566,23 @@ def sigmf_playback_worker_process(
 
 # Target blocks per second for constant rate streaming
 TARGET_BLOCKS_PER_SEC = 15
+
+
+def resolve_capture_segment(captures, sample_index: int, default_frequency: float):
+    """
+    Resolve active capture segment and its center frequency for a sample position.
+    """
+    active_index = 0
+    active_frequency = default_frequency
+
+    for idx, capture in enumerate(captures):
+        capture_start = int(capture.get("core:sample_start", 0) or 0)
+        if sample_index < capture_start:
+            break
+        active_index = idx
+        active_frequency = capture.get("core:frequency", active_frequency)
+
+    return active_index, active_frequency
 
 
 def calculate_samples_per_scan(sample_rate, fft_size):

@@ -24,7 +24,12 @@ from db import AsyncSessionLocal
 from observations.constants import STATUS_FAILED
 from observations.events import emit_scheduled_observations_changed
 from observations.generator import generate_observations_for_monitored_satellites
-from observations.validation import validate_transmitter_frequencies
+from observations.timing import calculate_observation_task_times
+from observations.validation import (
+    validate_observation_pass,
+    validate_satdump_postprocessing,
+    validate_transmitter_frequencies,
+)
 
 # ============================================================================
 # SCHEDULED OBSERVATIONS
@@ -33,7 +38,7 @@ from observations.validation import validate_transmitter_frequencies
 
 async def get_scheduled_observations(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, List, str]]:
+) -> Dict[str, Union[bool, List, str, None]]:
     """
     Get all scheduled observations or a single observation by ID.
 
@@ -57,7 +62,7 @@ async def get_scheduled_observations(
 
 async def create_scheduled_observation(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, Dict, str]]:
+) -> Dict[str, Union[bool, Dict, str, None]]:
     """
     Create a new scheduled observation.
 
@@ -79,6 +84,15 @@ async def create_scheduled_observation(
         logger.error("No ID provided in observation data")
         return {"success": False, "error": "Observation ID is required"}
 
+    # A selected pass is required for both database timing and scheduler jobs.
+    validation_result = validate_observation_pass(data)
+    if not validation_result["success"]:
+        return {"success": False, "error": validation_result["error"]}
+
+    validation_result = validate_satdump_postprocessing(data)
+    if not validation_result["success"]:
+        return {"success": False, "error": validation_result["error"]}
+
     # Validate transmitter frequencies against SDR configuration
     validation_result = validate_transmitter_frequencies(data)
     if not validation_result["success"]:
@@ -86,6 +100,8 @@ async def create_scheduled_observation(
         return {"success": False, "error": validation_result["error"]}
 
     async with AsyncSessionLocal() as dbsession:
+        # Single observations need the same elevation-constrained timing as generated passes.
+        data = {**data, **await calculate_observation_task_times(dbsession, data)}
         result = await crud_observations.add_scheduled_observation(dbsession, data)
 
         # Sync to APScheduler if successful
@@ -120,7 +136,7 @@ async def create_scheduled_observation(
 
 async def update_scheduled_observation(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, Dict, str]]:
+) -> Dict[str, Union[bool, Dict, str, None]]:
     """
     Update an existing scheduled observation.
 
@@ -142,6 +158,15 @@ async def update_scheduled_observation(
         logger.error("No ID provided in observation data")
         return {"success": False, "error": "Observation ID is required"}
 
+    # Validate before updating so an invalid pass cannot replace saved timing.
+    validation_result = validate_observation_pass(data)
+    if not validation_result["success"]:
+        return {"success": False, "error": validation_result["error"]}
+
+    validation_result = validate_satdump_postprocessing(data)
+    if not validation_result["success"]:
+        return {"success": False, "error": validation_result["error"]}
+
     # Validate transmitter frequencies against SDR configuration
     validation_result = validate_transmitter_frequencies(data)
     if not validation_result["success"]:
@@ -149,6 +174,8 @@ async def update_scheduled_observation(
         return {"success": False, "error": validation_result["error"]}
 
     async with AsyncSessionLocal() as dbsession:
+        # Recalculate after pass or threshold changes instead of persisting old task times.
+        data = {**data, **await calculate_observation_task_times(dbsession, data)}
         result = await crud_observations.edit_scheduled_observation(dbsession, data)
 
         # Sync to APScheduler if successful
@@ -184,7 +211,7 @@ async def update_scheduled_observation(
 
 async def delete_scheduled_observations(
     sio: Any, data: Optional[List], logger: Any, sid: str
-) -> Dict[str, Union[bool, Dict, str]]:
+) -> Dict[str, Union[bool, Dict, str, None]]:
     """
     Delete one or more scheduled observations.
 
@@ -253,7 +280,7 @@ async def delete_scheduled_observations(
 
 async def toggle_observation_enabled(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, Dict, str]]:
+) -> Dict[str, Union[bool, Dict, str, None]]:
     """
     Enable or disable a scheduled observation.
 
@@ -297,7 +324,7 @@ async def toggle_observation_enabled(
 
 async def cancel_observation(
     sio: Any, data: Optional[str], logger: Any, sid: str
-) -> Dict[str, Union[bool, Dict, str]]:
+) -> Dict[str, Union[bool, Dict, str, None]]:
     """
     Cancel a running observation.
 
@@ -342,7 +369,7 @@ async def cancel_observation(
 
 async def get_monitored_satellites(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, List, str]]:
+) -> Dict[str, Union[bool, List, str, None]]:
     """
     Get all monitored satellites.
 
@@ -362,7 +389,7 @@ async def get_monitored_satellites(
 
 async def create_monitored_satellite(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, Dict, str]]:
+) -> Dict[str, Union[bool, Dict, str, None]]:
     """
     Create a new monitored satellite.
 
@@ -384,6 +411,10 @@ async def create_monitored_satellite(
         logger.error("No ID provided in monitored satellite data")
         return {"success": False, "error": "Satellite ID is required"}
 
+    validation_result = validate_satdump_postprocessing(data)
+    if not validation_result["success"]:
+        return {"success": False, "error": validation_result["error"]}
+
     # Validate transmitter frequencies against SDR configuration
     validation_result = validate_transmitter_frequencies(data)
     if not validation_result["success"]:
@@ -401,7 +432,7 @@ async def create_monitored_satellite(
 
 async def update_monitored_satellite(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, Dict, str]]:
+) -> Dict[str, Union[bool, Dict, str, None]]:
     """
     Update an existing monitored satellite.
 
@@ -423,6 +454,10 @@ async def update_monitored_satellite(
         logger.error("No ID provided in monitored satellite data")
         return {"success": False, "error": "Satellite ID is required"}
 
+    validation_result = validate_satdump_postprocessing(data)
+    if not validation_result["success"]:
+        return {"success": False, "error": validation_result["error"]}
+
     # Validate transmitter frequencies against SDR configuration
     validation_result = validate_transmitter_frequencies(data)
     if not validation_result["success"]:
@@ -440,7 +475,7 @@ async def update_monitored_satellite(
 
 async def delete_monitored_satellites(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, Dict, str]]:
+) -> Dict[str, Union[bool, Dict, str, None]]:
     """
     Delete one or more monitored satellites.
 
@@ -490,7 +525,7 @@ async def delete_monitored_satellites(
 
 async def toggle_monitored_satellite_enabled(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, Dict, str]]:
+) -> Dict[str, Union[bool, Dict, str, None]]:
     """
     Enable or disable a monitored satellite.
 
@@ -531,7 +566,7 @@ async def toggle_monitored_satellite_enabled(
 
 async def regenerate_observations(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, Dict[str, int], str]]:
+) -> Dict[str, Union[bool, Dict[str, int], str, None]]:
     """
     Regenerate scheduled observations for monitored satellites.
 
@@ -610,22 +645,22 @@ def register_handlers(registry):
     registry.register_batch(
         {
             # Scheduled observations
-            "get-scheduled-observations": (get_scheduled_observations, "data_request"),
-            "create-scheduled-observation": (create_scheduled_observation, "data_submission"),
-            "update-scheduled-observation": (update_scheduled_observation, "data_submission"),
-            "delete-scheduled-observations": (delete_scheduled_observations, "data_submission"),
-            "toggle-observation-enabled": (toggle_observation_enabled, "data_submission"),
-            "cancel-observation": (cancel_observation, "data_submission"),
+            "get-scheduled-observations": (get_scheduled_observations, "api_call"),
+            "create-scheduled-observation": (create_scheduled_observation, "api_call"),
+            "update-scheduled-observation": (update_scheduled_observation, "api_call"),
+            "delete-scheduled-observations": (delete_scheduled_observations, "api_call"),
+            "toggle-observation-enabled": (toggle_observation_enabled, "api_call"),
+            "cancel-observation": (cancel_observation, "api_call"),
             # Monitored satellites
-            "get-monitored-satellites": (get_monitored_satellites, "data_request"),
-            "create-monitored-satellite": (create_monitored_satellite, "data_submission"),
-            "update-monitored-satellite": (update_monitored_satellite, "data_submission"),
-            "delete-monitored-satellites": (delete_monitored_satellites, "data_submission"),
+            "get-monitored-satellites": (get_monitored_satellites, "api_call"),
+            "create-monitored-satellite": (create_monitored_satellite, "api_call"),
+            "update-monitored-satellite": (update_monitored_satellite, "api_call"),
+            "delete-monitored-satellites": (delete_monitored_satellites, "api_call"),
             "toggle-monitored-satellite-enabled": (
                 toggle_monitored_satellite_enabled,
-                "data_submission",
+                "api_call",
             ),
             # Observation generation
-            "regenerate-observations": (regenerate_observations, "data_submission"),
+            "regenerate-observations": (regenerate_observations, "api_call"),
         }
     )

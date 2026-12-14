@@ -16,7 +16,6 @@
 
 import asyncio
 import logging
-import signal
 from typing import Any, Dict, List, Optional
 
 from common.constants import SocketEvents
@@ -72,9 +71,8 @@ class ProcessManager:
         if self.sio:
             self._start_metrics_emission()
 
-        # Set up signal handlers
-        signal.signal(signal.SIGINT, self._signal_handler)
-        signal.signal(signal.SIGTERM, self._signal_handler)
+        # The ASGI server owns SIGINT/SIGTERM. Cleanup runs in its lifespan;
+        # replacing those handlers swallows Ctrl+C after Uvicorn restores them.
 
     def set_sio(self, sio):
         """
@@ -85,6 +83,9 @@ class ProcessManager:
         """
         self.sio = sio
         self.lifecycle_manager.sio = sio
+        # The publisher is created before startup attaches Socket.IO. Keep its
+        # server reference in sync for both live aircraft and library updates.
+        self.lifecycle_manager.adsb_publisher.sio = sio
         self.recorder_manager.sio = sio
         self.audio_recorder_manager.sio = sio
 
@@ -174,6 +175,10 @@ class ProcessManager:
 
     # ==================== Process Lifecycle Methods ====================
 
+    def set_sdr_failure_handler(self, handler):
+        """Forward unexpected SDR worker failures to the observation lifecycle."""
+        self.lifecycle_manager.set_sdr_failure_handler(handler)
+
     async def get_center_frequency(self, sdr_id):
         """
         Get the current center frequency of an SDR worker process
@@ -186,7 +191,7 @@ class ProcessManager:
         """
         return await self.lifecycle_manager.get_center_frequency(sdr_id)
 
-    async def start_sdr_process(self, sdr_device, sdr_config, client_id):
+    async def start_sdr_process(self, sdr_device, sdr_config, client_id, force_takeover=False):
         """
         Start an SDR worker process
 
@@ -198,7 +203,9 @@ class ProcessManager:
         Returns:
             The device ID for the started process
         """
-        return await self.lifecycle_manager.start_sdr_process(sdr_device, sdr_config, client_id)
+        return await self.lifecycle_manager.start_sdr_process(
+            sdr_device, sdr_config, client_id, force_takeover=force_takeover
+        )
 
     async def stop_sdr_process(self, sdr_id, client_id=None):
         """
@@ -209,6 +216,10 @@ class ProcessManager:
             client_id: Client identifier (optional)
         """
         await self.lifecycle_manager.stop_sdr_process(sdr_id, client_id)
+
+    async def stop_sdr_join(self, sdr_id, client_id, sio=None):
+        """Release a joiner, stopping the worker only when no clients remain."""
+        return await self.lifecycle_manager.stop_sdr_join(sdr_id, client_id, sio=sio)
 
     async def update_configuration(self, sdr_id, config):
         """
@@ -537,23 +548,6 @@ class ProcessManager:
         return self.decoder_manager.get_active_decoder(sdr_id, session_id, vfo_number)
 
     # ==================== Utility Methods ====================
-
-    def _signal_handler(self, signum, frame):
-        """
-        Handle system signals for graceful shutdown
-
-        Args:
-            signum: Signal number
-            frame: Current stack frame
-        """
-        self.logger.info(f"Received signal {signum}, shutting down all SDR processes...")
-        for sdr_id in list(self.processes.keys()):
-            asyncio.create_task(self.stop_sdr_process(sdr_id))
-
-        # Stop performance monitor
-        if self.performance_monitor:
-            self.performance_monitor.stop()
-            self.logger.info("Stopped performance monitor")
 
     def shutdown(self):
         """

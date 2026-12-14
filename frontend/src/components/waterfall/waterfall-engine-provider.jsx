@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef } from 'react';
-import { useSelector } from 'react-redux';
+import { shallowEqual, useSelector } from 'react-redux';
 import { useSocket } from '../common/socket.jsx';
 import { getSmoothingConfig } from './smoothing-presets.js';
 import { getThemeConfig } from '../../themes/theme-configs.js';
@@ -36,6 +36,8 @@ export const WaterfallEngineProvider = ({ children }) => {
     const fftListenersRef = useRef(new Set());
     const workerMessageListenersRef = useRef(new Set());
     const headlessInitKeyRef = useRef('');
+    const secondaryCanvasesAttachedRef = useRef(false);
+    const attachedSecondaryCanvasNodesRef = useRef(null);
 
     const {
         waterfallRendererMode,
@@ -63,7 +65,7 @@ export const WaterfallEngineProvider = ({ children }) => {
         bandscopeSmoothing: state.waterfall.bandscopeSmoothing,
         bandscopeRateLimitEnabled: state.waterfall.bandscopeRateLimitEnabled,
         targetFPS: state.waterfall.targetFPS,
-    }));
+    }), shallowEqual);
 
     const selectedThemeName = useSelector(
         (state) => state.preferences?.preferences?.find((pref) => pref.name === 'theme')?.value || 'dark'
@@ -210,6 +212,22 @@ export const WaterfallEngineProvider = ({ children }) => {
 
         try {
             const waterfallOffscreenCanvas = waterfallCanvas.transferControlToOffscreen();
+            const attachedNodes = attachedSecondaryCanvasNodesRef.current;
+            const secondaryCanvasesAreUnchanged = secondaryCanvasesAttachedRef.current
+                && attachedNodes?.bandscopeCanvas === bandscopeCanvas
+                && attachedNodes?.dBAxisCanvas === dBAxisCanvas
+                && attachedNodes?.waterfallLeftMarginCanvas === waterfallLeftMarginCanvas;
+
+            // A waterfall-only canvas replacement can reuse the secondary
+            // canvases. Navigation remounts them too, so attach the full set.
+            if (secondaryCanvasesAreUnchanged) {
+                worker.postMessage({
+                    cmd: 'replaceWaterfallCanvas',
+                    waterfallCanvas: waterfallOffscreenCanvas,
+                    config,
+                }, [waterfallOffscreenCanvas]);
+                return true;
+            }
             const bandscopeOffscreenCanvas = bandscopeCanvas.transferControlToOffscreen();
             const dBAxisOffscreenCanvas = dBAxisCanvas.transferControlToOffscreen();
             const waterfallLeftMarginOffscreenCanvas = waterfallLeftMarginCanvas.transferControlToOffscreen();
@@ -227,15 +245,34 @@ export const WaterfallEngineProvider = ({ children }) => {
                 dBAxisOffscreenCanvas,
                 waterfallLeftMarginOffscreenCanvas,
             ]);
+            secondaryCanvasesAttachedRef.current = true;
+            attachedSecondaryCanvasNodesRef.current = {
+                bandscopeCanvas,
+                dBAxisCanvas,
+                waterfallLeftMarginCanvas,
+            };
 
             return true;
         } catch (error) {
+            // In React dev StrictMode, passive effects can be setup-cleanup-setup cycled
+            // on the same mounted canvas node. Offscreen transfer is one-shot per canvas,
+            // so a second transfer throws InvalidStateError. In that case the worker
+            // should keep using the already-transferred canvases.
+            if (
+                error?.name === 'InvalidStateError' &&
+                /more than one time/i.test(String(error?.message || ''))
+            ) {
+                console.warn('OffscreenCanvas already transferred for current canvas; reusing existing worker binding');
+                return true;
+            }
             console.error('Failed to attach OffscreenCanvas instances to waterfall worker:', error);
             return false;
         }
     }, [ensureWorker]);
 
     const detachCanvases = useCallback(() => {
+        secondaryCanvasesAttachedRef.current = false;
+        attachedSecondaryCanvasNodesRef.current = null;
         postWorkerMessage({ cmd: 'detachCanvases' });
     }, [postWorkerMessage]);
 
@@ -247,6 +284,8 @@ export const WaterfallEngineProvider = ({ children }) => {
             }
             workerRef.current = null;
             headlessInitKeyRef.current = '';
+            secondaryCanvasesAttachedRef.current = false;
+            attachedSecondaryCanvasNodesRef.current = null;
         };
     }, [ensureWorker]);
 

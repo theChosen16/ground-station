@@ -18,6 +18,8 @@ import logging
 from typing import Dict, Optional
 
 from constants import FramingType
+from constants.framing import FSK_DECODER_FRAMINGS
+from demodulators.loraconfig import lora_metadata, normalize_lora
 from pipeline.config.decoderconfig import DecoderConfig
 from satconfig.config import SatelliteConfigService
 
@@ -29,14 +31,15 @@ class DecoderConfigService:
     Centralized service for resolving decoder configurations.
 
     Consolidates parameter resolution logic that was previously duplicated
-    across GMSK, BPSK, AFSK, and GFSK decoders.
+    across GMSK, BPSK, APRS, and GFSK decoders.
 
     Resolution priority (highest to lowest):
     1. Manual overrides (passed via overrides parameter)
-    2. Satellite-specific configuration (gr-satellites database via SatelliteConfigService)
-    3. Transmitter metadata detection (SatNOGS DB description/mode fields)
-    4. Smart defaults (based on decoder type and baudrate)
-    5. Fallback defaults (conservative values that work for most cases)
+    2. Explicit settings on the selected transmitter record
+    3. Satellite-specific configuration (gr-satellites database via SatelliteConfigService)
+    4. Transmitter metadata detection (SatNOGS DB description/mode fields)
+    5. Smart defaults (based on decoder type and baudrate)
+    6. Fallback defaults (conservative values that work for most cases)
 
     Usage:
         config_service = DecoderConfigService()
@@ -65,7 +68,7 @@ class DecoderConfigService:
         Resolve decoder configuration from multiple sources.
 
         Args:
-            decoder_type: Decoder type ('gmsk', 'bpsk', 'afsk', 'gfsk')
+            decoder_type: Decoder type ('gmsk', 'bpsk', 'aprs', 'gfsk', 'fsk', 'geoscanimage', 'gnss')
             satellite: Satellite dict with 'norad_id', 'name', etc.
             transmitter: Transmitter dict with 'baud', 'deviation', 'mode', 'description', etc.
             overrides: Manual parameter overrides (highest priority)
@@ -89,8 +92,152 @@ class DecoderConfigService:
         transmitter = transmitter or {}
         overrides = overrides or {}
 
+        if decoder_type == "adsb":
+            interval = overrides.get("adsb_save_interval", 5)
+            capture = overrides.get("adsb_capture_messages", False)
+            if type(interval) is not int or not 0 <= interval <= 3600:
+                raise ValueError("ADS-B save interval must be an integer from 0 to 3600 seconds")
+            if type(capture) is not bool:
+                raise ValueError("ADS-B message capture must be a boolean")
+            return DecoderConfig(
+                baudrate=0,
+                framing="adsb",
+                config_source="manual",
+                adsb_save_interval=interval,
+                adsb_capture_messages=capture,
+            )
+
+        if decoder_type == "radiosonde":
+            # Sonde framing and symbol rate are fixed by the selected protocol;
+            # satellite metadata must not turn this into an AX.25 receiver.
+            rate = overrides.get("radiosonde_sample_rate", 48000)
+            if type(rate) is not int or rate not in (48000, 96000):
+                raise ValueError("Radiosonde sample rate must be 48000 or 96000")
+            family = overrides.get("radiosonde_type", "auto")
+            if not isinstance(family, str) or family not in ("auto", "rs41", "dfm", "m10m20"):
+                raise ValueError("Radiosonde type must be auto, rs41, dfm or m10m20")
+            save_interval = overrides.get("radiosonde_save_interval", 5)
+            if type(save_interval) is not int or not 0 <= save_interval <= 3600:
+                raise ValueError(
+                    "Radiosonde save interval must be an integer from 0 to 3600 seconds"
+                )
+            return DecoderConfig(
+                baudrate={"auto": 0, "rs41": 4800, "dfm": 2500, "m10m20": 9600}[family],
+                framing=family,
+                radiosonde_type=family,
+                config_source="manual" if overrides else "radiosonde_defaults",
+                radiosonde_sample_rate=rate,
+                radiosonde_save_interval=save_interval,
+                satellite=satellite or None,
+                transmitter=transmitter or None,
+            )
+
+        if decoder_type == "lora":
+            detected = lora_metadata(transmitter)
+            params = normalize_lora({**detected, **overrides})
+            return DecoderConfig(
+                baudrate=0,
+                framing="lora",
+                config_source=(
+                    "manual"
+                    if overrides
+                    else ("transmitter_metadata" if detected else "smart_default")
+                ),
+                satellite=satellite or None,
+                transmitter=transmitter or None,
+                **params,
+            )
+
+        # GNSS-SDR configuration is intentionally explicit and does not rely on
+        # satellite framing/metadata detection used by packet decoders.
+        if decoder_type == "gnss":
+            mode = transmitter.get("mode", "")
+            description = transmitter.get("description", "")
+
+            config = DecoderConfig(
+                baudrate=0,
+                framing="gnss",
+                config_source="transmitter_metadata" if (mode or description) else "smart_default",
+                gnss_sample_rate=4_000_000,
+                gnss_total_channels=24,
+                gnss_output_rate_ms=500,
+                gnss_doppler_max=6000,
+                gnss_enable_gps=True,
+                gnss_enable_galileo=False,
+                gnss_enable_glonass=False,
+                gnss_enable_beidou=False,
+                gnss_enable_qzss=False,
+            )
+
+            if overrides:
+                config = self._apply_overrides(config, overrides)
+
+            config.satellite = satellite if satellite else None
+            config.transmitter = transmitter if transmitter else None
+            return config
+
+        # Alferov/Geoscan image traffic is deliberately configured without
+        # SatNOGS/gr-satellites inference.  Those data sources have previously
+        # described this downlink inconsistently; only the user's parameters
+        # control this isolated receiver.
+        if decoder_type == "geoscanimage":
+            config = DecoderConfig(
+                baudrate=9600,
+                deviation=5000,
+                framing=FramingType.GEOSCAN,
+                config_source="geoscan_image_defaults",
+                framing_params={
+                    "frame_size": 74,
+                    "syncword_threshold": 4,
+                    "satellite_id": 9,
+                },
+            )
+            if overrides:
+                config = self._apply_overrides(config, overrides)
+            try:
+                config.baudrate = max(1, int(config.baudrate))
+            except (TypeError, ValueError):
+                config.baudrate = 9600
+            try:
+                config.deviation = (
+                    max(1, int(config.deviation)) if config.deviation is not None else 5000
+                )
+            except (TypeError, ValueError):
+                config.deviation = 5000
+            params = config.framing_params or {}
+            try:
+                frame_size = max(16, min(512, int(params.get("frame_size", 74))))
+            except (TypeError, ValueError):
+                frame_size = 74
+            try:
+                syncword_threshold = max(0, min(32, int(params.get("syncword_threshold", 4))))
+            except (TypeError, ValueError):
+                syncword_threshold = 4
+            try:
+                satellite_id = max(0, min(255, int(params.get("satellite_id", 9))))
+            except (TypeError, ValueError):
+                satellite_id = 9
+            config.framing_params = {
+                "frame_size": frame_size,
+                "syncword_threshold": syncword_threshold,
+                "satellite_id": satellite_id,
+            }
+            config.framing = FramingType.GEOSCAN
+            config.satellite = satellite if satellite else None
+            config.transmitter = transmitter if transmitter else None
+            return config
+
         norad_id = satellite.get("norad_id")
         baudrate = self._resolve_baudrate(transmitter, overrides)
+        # APRS is a dedicated Bell 202 decoder. Missing or malformed SatNOGS
+        # baud metadata must not inherit the generic 9600-baud fallback.
+        if decoder_type == "aprs" and "baudrate" not in overrides:
+            try:
+                baudrate = int(transmitter.get("baud") or 1200)
+            except (TypeError, ValueError):
+                baudrate = 1200
+            if baudrate <= 0:
+                baudrate = 1200
         downlink_freq = transmitter.get("downlink_low")
 
         # Try satellite-specific configuration first (highest priority after overrides)
@@ -117,6 +264,11 @@ class DecoderConfigService:
         # Apply manual overrides (highest priority)
         if overrides:
             detected_config = self._apply_overrides(detected_config, overrides)
+
+        if decoder_type == "aprs":
+            # A dedicated APRS decoder never enables the G3RUH descrambler,
+            # even if generic satellite metadata calls the framing AX.25.
+            detected_config.framing = FramingType.APRS
 
         # Populate satellite and transmitter metadata as complete dicts
         detected_config.satellite = satellite if satellite else None
@@ -161,6 +313,8 @@ class DecoderConfigService:
         # Digital packet modes
         if "AFSK" in mode_upper:
             return 1200  # APRS default
+        elif "GNSS" in mode_upper:
+            return 0  # GNSS-SDR path does not use baudrate
         elif "BPSK" in mode_upper or "GMSK" in mode_upper or "GFSK" in mode_upper:
             return 9600  # Common for digital modes
 
@@ -186,9 +340,29 @@ class DecoderConfigService:
             config_source = "transmitter_metadata" if (mode or description) else "smart_default"
         else:
             # Use framing and deviation from gr-satellites database
-            framing = sat_params.get("framing", FramingType.AX25)
+            framing = (
+                FramingType.APRS
+                if decoder_type == "aprs"
+                else sat_params.get("framing", FramingType.AX25)
+            )
             deviation = sat_params.get("deviation")
             config_source = "satellite_config"
+
+        # A saved transmitter definition is more specific than satellite-wide
+        # metadata, which may describe a different downlink on the same craft.
+        stored_framing = str(transmitter.get("framing") or "").strip().lower()
+        if decoder_type in {"fsk", "gmsk", "gfsk"} and stored_framing in FSK_DECODER_FRAMINGS:
+            framing = stored_framing
+            config_source = "transmitter_metadata"
+        if (
+            decoder_type in {"fsk", "gmsk", "gfsk", "aprs"}
+            and transmitter.get("deviation") is not None
+        ):
+            deviation = self._detect_deviation(decoder_type, transmitter, baudrate)
+            config_source = "transmitter_metadata"
+
+        if decoder_type == "aprs":
+            framing = FramingType.APRS
 
         config = DecoderConfig(
             baudrate=baudrate,
@@ -208,8 +382,10 @@ class DecoderConfigService:
             config.framing_params["frame_size"] = frame_size
 
         # Add decoder-specific parameters
-        if decoder_type == "afsk":
-            config.af_carrier = transmitter.get("af_carrier", 1700)  # APRS default
+        if decoder_type == "aprs":
+            config.af_carrier = int(
+                transmitter.get("af_carrier") or sat_params.get("af_carrier") or 1700
+            )
 
         # Populate satellite and transmitter metadata as complete dicts
         config.satellite = satellite if satellite else None
@@ -221,11 +397,16 @@ class DecoderConfigService:
         self, decoder_type: str, transmitter: Dict, baudrate: int
     ) -> DecoderConfig:
         """Detect configuration from transmitter metadata (mode, description fields)"""
-        mode = transmitter.get("mode", "").upper()
-        description = transmitter.get("description", "").upper()
+        mode = str(transmitter.get("mode") or "").upper()
+        description = str(transmitter.get("description") or "").upper()
 
         # Detect framing protocol
-        framing = self._detect_framing(mode, description)
+        framing = (
+            FramingType.APRS if decoder_type == "aprs" else self._detect_framing(mode, description)
+        )
+        stored_framing = str(transmitter.get("framing") or "").strip().lower()
+        if decoder_type in {"fsk", "gmsk", "gfsk"} and stored_framing in FSK_DECODER_FRAMINGS:
+            framing = stored_framing
 
         # Detect deviation (FSK modes)
         deviation = self._detect_deviation(decoder_type, transmitter, baudrate)
@@ -236,7 +417,16 @@ class DecoderConfigService:
         config = DecoderConfig(
             baudrate=baudrate,
             framing=framing,
-            config_source="transmitter_metadata" if (mode or description) else "smart_default",
+            config_source=(
+                "transmitter_metadata"
+                if (
+                    mode
+                    or description
+                    or stored_framing
+                    or transmitter.get("deviation") is not None
+                )
+                else "smart_default"
+            ),
             deviation=deviation,
             differential=differential,
         )
@@ -248,7 +438,7 @@ class DecoderConfigService:
             config.framing_params["frame_size"] = 66
 
         # Add decoder-specific parameters
-        if decoder_type == "afsk":
+        if decoder_type == "aprs":
             config.af_carrier = self._detect_af_carrier(description, baudrate)
 
         return config
@@ -270,7 +460,7 @@ class DecoderConfigService:
             return str(FramingType.USP)
         elif "DOKA" in description_upper or "CCSDS" in description_upper:
             return str(FramingType.DOKA)
-        elif "G3RUH" in description_upper or "APRS" in description_upper:
+        elif "G3RUH" in description_upper:
             return str(FramingType.AX25)
         elif "AX.25" in description_upper or "AX25" in description_upper:
             return str(FramingType.AX25)
@@ -290,18 +480,18 @@ class DecoderConfigService:
 
     def _detect_deviation(
         self, decoder_type: str, transmitter: Dict, baudrate: int
-    ) -> Optional[int]:
+    ) -> Optional[float]:
         """Detect frequency deviation for FSK modes"""
         # Explicit deviation in transmitter dict (highest priority)
         if "deviation" in transmitter:
             deviation = transmitter["deviation"]
             if deviation is not None:
-                return int(deviation)
+                return float(deviation)
             return None
 
         # Smart defaults based on decoder type and baudrate
-        if decoder_type == "afsk":
-            return 500 if baudrate == 1200 else 2400  # Bell 202 or G3RUH
+        if decoder_type == "aprs":
+            return 500
         elif decoder_type in ["fsk", "gmsk", "gfsk"]:
             # FSK-family decoders REQUIRE deviation (cannot be None)
             # Return smart defaults based on baudrate
@@ -321,13 +511,8 @@ class DecoderConfigService:
         return None
 
     def _detect_af_carrier(self, description: str, baudrate: int) -> int:
-        """Detect audio frequency carrier for AFSK"""
-        if "APRS" in description:
-            return 1700  # Bell 202 APRS
-        elif baudrate == 1200:
-            return 1700  # Likely Bell 202
-        else:
-            return 1200  # Generic packet radio
+        """Detect the Bell 202 audio carrier used inside the FM signal."""
+        return 1700
 
     def _apply_overrides(self, config: DecoderConfig, overrides: Dict) -> DecoderConfig:
         """Apply manual overrides to configuration"""
@@ -342,6 +527,9 @@ class DecoderConfigService:
         if "differential" in overrides:
             config.differential = overrides["differential"]
 
+        if "sstv_mode" in overrides:
+            config.sstv_mode = str(overrides["sstv_mode"] or "auto").strip().lower()
+
         # LoRa-specific overrides
         if "sf" in overrides:
             config.sf = overrides["sf"]
@@ -355,6 +543,26 @@ class DecoderConfigService:
             config.preamble_len = overrides["preamble_len"]
         if "fldro" in overrides:
             config.fldro = overrides["fldro"]
+
+        # GNSS-specific overrides
+        if "gnss_sample_rate" in overrides:
+            config.gnss_sample_rate = overrides["gnss_sample_rate"]
+        if "gnss_total_channels" in overrides:
+            config.gnss_total_channels = overrides["gnss_total_channels"]
+        if "gnss_output_rate_ms" in overrides:
+            config.gnss_output_rate_ms = overrides["gnss_output_rate_ms"]
+        if "gnss_doppler_max" in overrides:
+            config.gnss_doppler_max = overrides["gnss_doppler_max"]
+        if "gnss_enable_gps" in overrides:
+            config.gnss_enable_gps = overrides["gnss_enable_gps"]
+        if "gnss_enable_galileo" in overrides:
+            config.gnss_enable_galileo = overrides["gnss_enable_galileo"]
+        if "gnss_enable_glonass" in overrides:
+            config.gnss_enable_glonass = overrides["gnss_enable_glonass"]
+        if "gnss_enable_beidou" in overrides:
+            config.gnss_enable_beidou = overrides["gnss_enable_beidou"]
+        if "gnss_enable_qzss" in overrides:
+            config.gnss_enable_qzss = overrides["gnss_enable_qzss"]
 
         # Framing-specific overrides
         if "framing_params" in overrides and isinstance(overrides["framing_params"], dict):

@@ -20,27 +20,125 @@
 
 import { createSlice } from '@reduxjs/toolkit';
 import {createAsyncThunk} from '@reduxjs/toolkit';
-import {calculateElevationCurvesForPasses} from '../../utils/elevation-curve-calculator.js';
 import {
     DEFAULT_TRACKER_ID,
     RIG_STATES,
     ROTATOR_STATES,
     resolveTrackerId,
-    TRACKER_COMMAND_SCOPES,
-    TRACKER_COMMAND_STATUS,
 } from './tracking-constants.js';
 import {
     deleteTrackerInstance,
     fetchTrackerInstances,
     setTrackerInstances,
 } from './tracker-instances-slice.jsx';
+import { buildTargetKeyFromTrackingState } from './celestial-target-utils.js';
+
+import {callTrackerApi, commandPatch, commandScopes, mergeCommand, isCommandOutstanding, pruneCommandHistory} from './tracker-command-state.js';
+
+const MAP_ENGINE_LEAFLET = 'leaflet';
+const MAP_ENGINE_MAPLIBRE = 'maplibre';
+const MAP_ENGINE_MAPLIBRE_GLOBE = 'maplibre-globe';
+const MAP_ENGINE_PLANETARIUM = 'planetarium';
+export const TARGET_VIEW_MODE_SOLAR_SYSTEM = 'solar-system';
+export const TARGET_VIEW_MODE_PLANETARIUM = 'planetarium';
+export const TARGET_VIEW_MODE_OPTIONS = [
+    {id: TARGET_VIEW_MODE_SOLAR_SYSTEM, name: 'Solar System'},
+    {id: TARGET_VIEW_MODE_PLANETARIUM, name: 'Planetarium'},
+];
+const LEAFLET_MIN_ZOOM = 0;
+const MAPLIBRE_MIN_ZOOM = -6;
+const MAP_MAX_ZOOM = 10;
+const MAPLIBRE_TO_LEAFLET_ZOOM_OFFSET = 1;
+const MAPLIBRE_UNSUPPORTED_TILE_LAYER_IDS = new Set([
+    'nasa_aster_color_relief_4326',
+    'nasa_aster_greyscale_relief_4326',
+    'nasa_blue_marble_4326',
+    'nasa_blue_marble_next_generation_4326',
+    'nasa_blue_marble_reference_4326',
+    'nasa_blue_marble_shaded_relief_4326',
+    'nasa_modis_aqua_true_color_4326',
+    'nasa_modis_terra_true_color_4326',
+    'nasa_osm_land_mask_4326',
+    'nasa_osm_land_water_map_4326',
+    'nasa_viirs_city_lights_2012_4326',
+    'nasa_viirs_noaa20_true_color_4326',
+    'nasa_viirs_noaa21_true_color_4326',
+    'nasa_viirs_snpp_true_color_4326',
+]);
+
+const normalizeMapEngine = (mapEngine) => {
+    const normalizedMapEngine = String(mapEngine || '').trim().toLowerCase();
+    if (
+        normalizedMapEngine === MAP_ENGINE_MAPLIBRE
+        || normalizedMapEngine === MAP_ENGINE_MAPLIBRE_GLOBE
+        || normalizedMapEngine === MAP_ENGINE_PLANETARIUM
+    ) {
+        return normalizedMapEngine;
+    }
+    return MAP_ENGINE_LEAFLET;
+};
+
+const isMapLibreEngine = (mapEngine) => {
+    const normalizedMapEngine = normalizeMapEngine(mapEngine);
+    return normalizedMapEngine === MAP_ENGINE_MAPLIBRE || normalizedMapEngine === MAP_ENGINE_MAPLIBRE_GLOBE;
+};
+
+const toZoomFamilyMapEngine = (mapEngine) => (
+    // MapLibre 2D and globe share the same zoom domain, so only Leaflet needs conversion offset.
+    isMapLibreEngine(mapEngine) ? MAP_ENGINE_MAPLIBRE : MAP_ENGINE_LEAFLET
+);
+
+const getMinZoomForEngine = (mapEngine) => (
+    isMapLibreEngine(mapEngine) ? MAPLIBRE_MIN_ZOOM : LEAFLET_MIN_ZOOM
+);
+
+const clampMapZoomForEngine = (zoomLevel, mapEngine) => {
+    const parsedZoom = Number(zoomLevel);
+    const minZoom = getMinZoomForEngine(mapEngine);
+    if (!Number.isFinite(parsedZoom)) {
+        return minZoom;
+    }
+    return Math.min(MAP_MAX_ZOOM, Math.max(minZoom, parsedZoom));
+};
+
+const convertMapZoomForEngine = (zoomLevel, fromEngine, toEngine) => {
+    const normalizedFrom = normalizeMapEngine(fromEngine);
+    const normalizedTo = normalizeMapEngine(toEngine);
+    const zoomFamilyFrom = toZoomFamilyMapEngine(normalizedFrom);
+    const zoomFamilyTo = toZoomFamilyMapEngine(normalizedTo);
+    if (zoomFamilyFrom === zoomFamilyTo) {
+        return clampMapZoomForEngine(zoomLevel, normalizedTo);
+    }
+
+    const normalizedZoom = clampMapZoomForEngine(zoomLevel, normalizedFrom);
+    if (zoomFamilyFrom === MAP_ENGINE_MAPLIBRE && zoomFamilyTo === MAP_ENGINE_LEAFLET) {
+        return clampMapZoomForEngine(normalizedZoom + MAPLIBRE_TO_LEAFLET_ZOOM_OFFSET, normalizedTo);
+    }
+    if (zoomFamilyFrom === MAP_ENGINE_LEAFLET && zoomFamilyTo === MAP_ENGINE_MAPLIBRE) {
+        return clampMapZoomForEngine(normalizedZoom - MAPLIBRE_TO_LEAFLET_ZOOM_OFFSET, normalizedTo);
+    }
+    return normalizedZoom;
+};
+
+const resolveCompatibleTileLayerId = (tileLayerID, mapEngine) => {
+    const normalizedMapEngine = normalizeMapEngine(mapEngine);
+    const normalizedTileLayerID = String(tileLayerID || 'satellite');
+    if (isMapLibreEngine(normalizedMapEngine) && MAPLIBRE_UNSUPPORTED_TILE_LAYER_IDS.has(normalizedTileLayerID)) {
+        return 'satellite';
+    }
+    return normalizedTileLayerID;
+};
+
+const normalizeTargetViewMode = (viewMode) => (
+    viewMode === TARGET_VIEW_MODE_PLANETARIUM ? TARGET_VIEW_MODE_PLANETARIUM : TARGET_VIEW_MODE_SOLAR_SYSTEM
+);
 
 const normalizeSource = (source) => {
     if (typeof source !== 'string') {
         return 'manual';
     }
     const lowered = source.toLowerCase();
-    if (lowered === 'manual' || lowered === 'satdump' || lowered === 'satnogs' || lowered === 'gr-satellites') {
+    if (lowered === 'manual' || lowered === 'satdump' || lowered === 'satnogs' || lowered === 'gr-satellites' || lowered === 'tinygs') {
         return lowered;
     }
     return 'manual';
@@ -51,6 +149,27 @@ const normalizeTransmitters = (transmitters = []) =>
         ...tx,
         source: normalizeSource(tx.source),
     }));
+
+const syncObservationSelections = (trackerId, view, trackingState) => {
+    if (!String(trackerId).startsWith('obs-') || !trackingState) return;
+    // OBS slots are configured by the scheduler, so their dropdowns follow the
+    // backend's desired state rather than a locally staged hardware choice.
+    if (trackingState.rig_id != null) view.selectedRadioRig = trackingState.rig_id;
+    if (trackingState.rotator_id != null) view.selectedRotator = trackingState.rotator_id;
+    if (trackingState.transmitter_id != null) view.selectedTransmitter = trackingState.transmitter_id;
+    if (trackingState.rig_vfo != null) view.selectedRigVFO = trackingState.rig_vfo;
+    if (trackingState.vfo1 != null) view.selectedVFO1 = trackingState.vfo1;
+    if (trackingState.vfo2 != null) view.selectedVFO2 = trackingState.vfo2;
+};
+
+const syncActiveObservationSelections = (state, view) => {
+    state.selectedRadioRig = view.selectedRadioRig;
+    state.selectedRotator = view.selectedRotator;
+    state.selectedTransmitter = view.selectedTransmitter;
+    state.selectedRigVFO = view.selectedRigVFO;
+    state.selectedVFO1 = view.selectedVFO1;
+    state.selectedVFO2 = view.selectedVFO2;
+};
 
 const normalizeGroupOfSats = (sats = []) =>
     sats.map((sat) => {
@@ -87,6 +206,19 @@ const normalizeSatelliteData = (satelliteData = {}) => ({
     coverage: normalizeCoveragePoints(satelliteData.coverage),
     transmitters: normalizeTransmitters(satelliteData.transmitters || []),
 });
+
+const mergeSatelliteDetails = (previous = {}, incoming = {}) => {
+    // Preserve catalog metadata for the same target, but never carry orbital
+    // fields from a previous target into a newly streamed satellite.
+    const sameTarget = incoming.target_key && previous.target_key
+        ? String(previous.target_key) === String(incoming.target_key)
+        : (previous.norad_id != null && incoming.norad_id != null
+            && String(previous.norad_id) === String(incoming.norad_id));
+    return {
+        ...(sameTarget ? previous : cloneDefaultSatelliteData().details),
+        ...incoming,
+    };
+};
 
 const transmitterIdentity = (tx = {}) =>
     String(
@@ -131,6 +263,11 @@ const cloneDefaultSatelliteData = () => ({
         countries: '',
         tle1: "",
         tle2: "",
+        orbit_format: "",
+        orbit_model_kind: "",
+        orbit_central_body: "earth",
+        orbit_epoch: null,
+        orbit_payload: null,
         launched: null,
         deployed: null,
         decayed: null,
@@ -200,6 +337,9 @@ const resolveFallbackTrackerSlotId = (state) => {
 const createDefaultTrackerView = () => ({
     trackingState: cloneDefaultTrackingState(),
     satelliteData: cloneDefaultSatelliteData(),
+    contextData: {},
+    contextKey: '',
+    contextRevision: 0,
     rotatorData: cloneDefaultRotatorData(),
     rigData: cloneDefaultRigData(),
     lastRotatorEvent: '',
@@ -275,6 +415,9 @@ const normalizeTargetType = (trackingState = {}) => {
     if (explicitTargetType === 'satellite' || explicitTargetType === 'mission' || explicitTargetType === 'body') {
         return explicitTargetType;
     }
+    if (String(trackingState?.mission_id || '').trim()) {
+        return 'mission';
+    }
     if (String(trackingState?.command || '').trim()) {
         return 'mission';
     }
@@ -310,24 +453,96 @@ export const sendNudgeCommand = createAsyncThunk(
             tracker_id: trackerId,
         };
         return new Promise((resolve, reject) => {
-            socket.emit('data_submission', 'nudge-rotator', payload, (response) => {
-                if (response.success) {
-                    resolve(response.data);
-                } else {
-                    reject(rejectWithValue("Failed to send nudge command"));
-                }
-            });
+            socket.emit("api.call", {
+  cmd: 'nudge-rotator',
+  data: payload
+}, response => {
+  if (response.success) {
+    resolve(response.data);
+  } else {
+    reject(rejectWithValue("Failed to send nudge command"));
+  }
+});
         });
     }
 );
 
+async function submitCommand(socket, cmd, data, operation, dispatch, rejectWithValue, serverOffset = 0, serverEpoch = null) {
+    dispatch(setTrackerCommandStatus({...operation, status: 'sending'}));
+    try {
+        if (!serverEpoch) {
+            // A control can become available before reconnect bootstrap finishes.
+            // Fetch the epoch before sending a command to the current backend.
+            const sentAt = Date.now();
+            const snapshot = await callTrackerApi(socket, 'get-tracker-commands', {});
+            serverEpoch = snapshot.epoch;
+            serverOffset = snapshot.server_time * 1000 - (sentAt + Date.now()) / 2;
+            dispatch(reconcileTrackerCommands({...snapshot, serverOffset}));
+        }
+        if (!serverEpoch) throw {message: 'Tracker status unavailable; refresh before sending a command', uncertain: false};
+        operation.accept_before = (Date.now() + serverOffset) / 1000 + 10;
+        operation.epoch = serverEpoch;
+        if (data.operation) data.operation.accept_before = operation.accept_before;
+        else {
+            data.accept_before = operation.accept_before;
+            data.epoch = serverEpoch;
+        }
+        const response = await callTrackerApi(socket, cmd, data);
+        if (response?.command) {
+            dispatch(setTrackerCommandStatus(response.command));
+            if (response.command.snapshot) dispatch(setHardwareSnapshot(response.command.snapshot));
+        }
+        return response;
+    } catch (error) {
+        dispatch(setTrackerCommandStatus({...operation, status: error.uncertain ? 'unknown' : 'failed', reason: error.message}));
+        return rejectWithValue(error);
+    }
+}
+
+export const moveRotatorToPosition = createAsyncThunk(
+    'targetSatTrack/moveRotatorToPosition',
+    async ({socket, trackerId, rotatorId, az, el}, {getState, dispatch, rejectWithValue, requestId}) => {
+        const operation = {command_id: requestId, tracker_id: trackerId, action: 'move',
+            scope: 'rotator', scopes: ['rotator'], device_ids: {rotator: rotatorId}, position: {az, el}};
+        const state = getState().targetSatTrack;
+        return submitCommand(socket, 'move-rotator', {...operation, az, el}, operation, dispatch, rejectWithValue, state.trackerServerOffset || 0, state.trackerServerEpoch);
+    }
+);
+
+export const stopRotator = createAsyncThunk(
+    'targetSatTrack/stopRotator',
+    async ({socket, trackerId, rotatorId}, {getState, dispatch, rejectWithValue, requestId}) => {
+        const supersedes = Object.values(getState().targetSatTrack.trackerCommandsById || {})
+            .filter(cmd => cmd.trackerId === trackerId && cmd.scopes?.includes('rotator') && isCommandOutstanding(cmd))
+            .map(cmd => cmd.commandId);
+        const operation = {command_id: requestId, tracker_id: trackerId, action: 'stop', scope: 'rotator',
+            scopes: ['rotator'], device_ids: {rotator: rotatorId}, requested_state: {rotator_state: 'stopped'}, supersedes};
+        const state = getState().targetSatTrack;
+        return submitCommand(socket, 'stop-rotator', operation, operation, dispatch, rejectWithValue, state.trackerServerOffset || 0, state.trackerServerEpoch);
+    }
+);
+
+export const fetchTrackerCommands = createAsyncThunk(
+    'targetSatTrack/fetchTrackerCommands',
+    async ({socket}, {dispatch}) => {
+        const sentAt = Date.now();
+        const snapshot = await callTrackerApi(socket, 'get-tracker-commands', {});
+        snapshot.serverOffset = snapshot.server_time * 1000 - (sentAt + Date.now()) / 2;
+        dispatch(reconcileTrackerCommands(snapshot));
+        Object.values(snapshot.trackers || {}).forEach(value => dispatch(setHardwareSnapshot(value)));
+        return snapshot;
+    }
+);
 
 export const setTargetMapSetting = createAsyncThunk(
     'targetSatTrack/setTargetMapSetting',
-    async ({socket, key}, {getState, rejectWithValue}) => {
+    async ({socket, key, overrides = {}}, {getState, rejectWithValue}) => {
         const state = getState();
         const mapSettings = {
             lockOnTarget: state['targetSatTrack']['lockOnTarget'],
+            enableMapDragging: state['targetSatTrack']['enableMapDragging'],
+            enableMapZooming: state['targetSatTrack']['enableMapZooming'],
+            autoSwitchPlanetariumByVisibility: state['targetSatTrack']['autoSwitchPlanetariumByVisibility'] ?? false,
             showPastOrbitPath: state['targetSatTrack']['showPastOrbitPath'],
             showFutureOrbitPath: state['targetSatTrack']['showFutureOrbitPath'],
             showSatelliteCoverage: state['targetSatTrack']['showSatelliteCoverage'],
@@ -341,16 +556,30 @@ export const setTargetMapSetting = createAsyncThunk(
             satelliteCoverageColor: state['targetSatTrack']['satelliteCoverageColor'],
             orbitProjectionDuration: state['targetSatTrack']['orbitProjectionDuration'],
             tileLayerID: state['targetSatTrack']['tileLayerID'],
+            mapEngine: state['targetSatTrack']['mapEngine'],
+            targetViewMode: normalizeTargetViewMode(state['targetSatTrack']['targetViewMode']),
+            targetViewEnableDragging: state['targetSatTrack']['targetViewEnableDragging'] ?? true,
+            targetViewEnableZooming: state['targetSatTrack']['targetViewEnableZooming'] ?? true,
+            ...overrides,
         };
+        mapSettings.targetViewMode = normalizeTargetViewMode(mapSettings.targetViewMode);
+        mapSettings.targetViewEnableDragging = Boolean(mapSettings.targetViewEnableDragging);
+        mapSettings.targetViewEnableZooming = Boolean(mapSettings.targetViewEnableZooming);
 
         return await new Promise((resolve, reject) => {
-            socket.emit('data_submission', 'set-map-settings', {name: key, value: mapSettings}, (response) => {
-                if (response.success) {
-                    resolve(response.data);
-                } else {
-                    reject(rejectWithValue('Failed to set the mapping settings in the backend'));
-                }
-            });
+            socket.emit("api.call", {
+  cmd: 'set-map-settings',
+  data: {
+    name: key,
+    value: mapSettings
+  }
+}, response => {
+  if (response.success) {
+    resolve(response.data);
+  } else {
+    reject(rejectWithValue('Failed to set the mapping settings in the backend'));
+  }
+});
         });
     }
 );
@@ -360,13 +589,16 @@ export const getTargetMapSettings = createAsyncThunk(
     'targetSatTrack/getTargetMapSettings',
     async ({socket}, {rejectWithValue}) => {
         return new Promise((resolve, reject) => {
-            socket.emit('data_request', 'get-map-settings', 'target-map-settings', (response) => {
-                if (response.success) {
-                    resolve(response.data['value']);
-                } else {
-                    reject(rejectWithValue("Failed getting the target map settings from backend"));
-                }
-            });
+            socket.emit("api.call", {
+  cmd: 'get-map-settings',
+  data: 'target-map-settings'
+}, response => {
+  if (response.success) {
+    resolve(response.data['value']);
+  } else {
+    reject(rejectWithValue("Failed getting the target map settings from backend"));
+  }
+});
         });
     }
 );
@@ -383,13 +615,18 @@ export const getTrackingStateFromBackend = createAsyncThunk(
             return null;
         }
         return new Promise((resolve, reject) => {
-            socket.emit('data_request', 'get-tracking-state', { tracker_id: trackerId }, (response) => {
-                if (response.success) {
-                    resolve(response.data);
-                } else {
-                    reject(rejectWithValue("Failed getting tracking state from backend"));
-                }
-            });
+            socket.emit("api.call", {
+  cmd: 'get-tracking-state',
+  data: {
+    tracker_id: trackerId
+  }
+}, response => {
+  if (response.success) {
+    resolve(response.data);
+  } else {
+    reject(rejectWithValue("Failed getting tracking state from backend"));
+  }
+});
         });
     }
 );
@@ -397,103 +634,39 @@ export const getTrackingStateFromBackend = createAsyncThunk(
 
 export const setTrackingStateInBackend = createAsyncThunk(
     'targetSatTrack/setTrackingStateBackend',
-    async ({socket, data}, {getState, dispatch, rejectWithValue}) => {
+    async ({socket, data, changes: explicitChanges, action: explicitAction}, {getState, dispatch, rejectWithValue, requestId}) => {
         const state = getState();
-        const currentTrackingState = state?.targetSatTrack?.trackingState || {};
-        const trackerId = resolveTrackerId(
-            data?.tracker_id,
-            resolveFallbackTrackerSlotId(state)
-        );
-        if (!trackerId) {
-            return rejectWithValue({ message: 'tracker_id is required' });
-        }
-        const {
-            norad_id,
-            target_type,
-            target_name,
-            command,
-            body_id,
-            rotator_state,
-            rig_state,
-            group_id,
-            rig_id,
-            rotator_id,
-            transmitter_id,
-            rig_vfo,
-            vfo1,
-            vfo2,
-        } = data;
-        const resolvedTargetName = Object.prototype.hasOwnProperty.call(data || {}, 'target_name')
-            ? target_name
-            : currentTrackingState?.target_name;
-        const trackState = {
-            'name': 'satellite-tracking',
-            'tracker_id': trackerId,
-            'value': {
-                'norad_id': norad_id,
-                'target_type': target_type,
-                'target_name': resolvedTargetName,
-                'command': command,
-                'body_id': body_id,
-                'rotator_state': rotator_state,
-                'rig_state': rig_state,
-                'group_id': group_id,
-                'rotator_id': rotator_id,
-                'rig_id': rig_id,
-                'transmitter_id': transmitter_id,
-                'rig_vfo': rig_vfo,
-                'vfo1': vfo1,
-                'vfo2': vfo2,
+        const trackerId = resolveTrackerId(data?.tracker_id, resolveFallbackTrackerSlotId(state));
+        if (!trackerId) return rejectWithValue({message: 'tracker_id is required'});
+        const view = state.targetSatTrack.trackerViews?.[trackerId];
+        const current = view?.trackingState || (state.targetSatTrack.trackerId === trackerId ? state.targetSatTrack.trackingState : {}) || {};
+        const changes = explicitChanges || commandPatch(data, current);
+        if (['norad_id', 'target_type', 'target_key', 'mission_id', 'command', 'body_id', 'target_name'].some(key => key in changes)) {
+            for (const key of ['target_type', 'target_key', 'target_name', 'mission_id', 'command', 'body_id', 'norad_id', 'group_id']) {
+                if (data[key] !== undefined) changes[key] = data[key];
             }
-        };
-        const changedKeys = Object.keys(trackState.value).filter(
-            (key) => trackState.value[key] !== currentTrackingState[key]
-        );
-        const rotatorKeys = ['rotator_state', 'rotator_id'];
-        const rigKeys = ['rig_state', 'rig_id', 'transmitter_id', 'rig_vfo', 'vfo1', 'vfo2'];
-        const targetKeys = ['norad_id', 'group_id', 'target_type', 'target_name', 'command', 'body_id'];
-        const hasRotatorChanges = changedKeys.some((key) => rotatorKeys.includes(key));
-        const hasRigChanges = changedKeys.some((key) => rigKeys.includes(key));
-        const hasTargetChanges = changedKeys.some((key) => targetKeys.includes(key));
-        let commandScope = TRACKER_COMMAND_SCOPES.TRACKING;
-        if (hasRotatorChanges && !hasRigChanges && !hasTargetChanges) {
-            commandScope = TRACKER_COMMAND_SCOPES.ROTATOR;
-        } else if (!hasRotatorChanges && hasRigChanges && !hasTargetChanges) {
-            commandScope = TRACKER_COMMAND_SCOPES.RIG;
-        } else if (!hasRotatorChanges && !hasRigChanges && hasTargetChanges) {
-            commandScope = TRACKER_COMMAND_SCOPES.TARGET;
         }
-        return new Promise((resolve, reject) => {
-            socket.emit('data_submission', 'set-tracking-state', trackState, (response) => {
-                if (response.success) {
-                    const trackingState = response?.data?.value || response?.data || data;
-                    const commandId = response?.data?.command_id || null;
-                    const resolvedScope = response?.data?.command_scope || commandScope;
-                    const resolvedTrackerId = resolveTrackerId(
-                        response?.data?.tracker_id,
-                        trackerId,
-                    );
-                    const requestedState = {
-                        rotatorState: response?.data?.requested_state?.rotator_state ?? trackState.value.rotator_state,
-                        rigState: response?.data?.requested_state?.rig_state ?? trackState.value.rig_state,
-                    };
-                    resolve({
-                        trackingState,
-                        commandId,
-                        commandScope: resolvedScope,
-                        requestedState,
-                        trackerId: resolvedTrackerId,
-                    });
-                } else {
-                    reject(
-                        rejectWithValue({
-                            ...(response || {}),
-                            message: response?.message || response?.error || 'Failed updating tracking state',
-                        })
-                    );
-                }
-            });
-        });
+        const scopes = commandScopes(changes);
+        const desired = changes.rotator_state || changes.rig_state;
+        const action = explicitAction || ({connected: 'connect', disconnected: 'disconnect', tracking: 'track', stopped: 'stop', parked: 'park'})[desired] || 'configure';
+        const exists = state.trackerInstances?.instances?.some(item => item.tracker_id === trackerId);
+        const operation = {command_id: requestId, tracker_id: trackerId, action, scopes,
+            scope: scopes.length === 1 ? scopes[0] : 'tracking', requested_state: changes,
+            supersedes: action === 'stop' ? Object.values(state.targetSatTrack.trackerCommandsById || {})
+                .filter(command => command.trackerId === trackerId && command.scopes?.some(scope => scopes.includes(scope)) && isCommandOutstanding(command))
+                .map(command => command.commandId) : [],
+            // Local defaults describe a slot before it exists on the server, so
+            // they cannot be used as optimistic-concurrency preconditions.
+            expected_state: exists
+                ? Object.fromEntries(Object.keys(changes).filter(key => current[key] !== undefined).map(key => [key, current[key]]))
+                : {},
+            device_ids: Object.fromEntries(scopes.filter(scope => scope !== 'target' && !(`${scope}_id` in changes)).map(scope => [scope, current[`${scope}_id`]]))};
+        // A brand new tracker still needs its complete initial state.
+        const value = exists ? {...changes} : {...data, ...changes};
+        delete value.tracker_id;
+        const latest = getState().targetSatTrack;
+        const response = await submitCommand(socket, 'set-tracking-state', {tracker_id: trackerId, value, operation}, operation, dispatch, rejectWithValue, latest.trackerServerOffset || 0, latest.trackerServerEpoch);
+        return response;
     }
 );
 
@@ -506,23 +679,22 @@ export const swapTargetRotatorsInBackend = createAsyncThunk(
             return rejectWithValue({ message: 'trackerAId and trackerBId are required' });
         }
         return new Promise((resolve, reject) => {
-            socket.emit(
-                'data_submission',
-                'swap-target-rotators',
-                { tracker_a_id, tracker_b_id },
-                (response) => {
-                    if (response?.success) {
-                        resolve(response?.data || {});
-                    } else {
-                        reject(
-                            rejectWithValue({
-                                ...(response || {}),
-                                message: response?.message || response?.error || 'Failed swapping rotators',
-                            })
-                        );
-                    }
-                }
-            );
+            socket.emit("api.call", {
+  cmd: 'swap-target-rotators',
+  data: {
+    tracker_a_id,
+    tracker_b_id
+  }
+}, response => {
+  if (response?.success) {
+    resolve(response?.data || {});
+  } else {
+    reject(rejectWithValue({
+      ...(response || {}),
+      message: response?.message || response?.error || 'Failed swapping rotators'
+    }));
+  }
+});
         });
     }
 );
@@ -530,19 +702,22 @@ export const swapTargetRotatorsInBackend = createAsyncThunk(
 
 export const fetchNextPasses = createAsyncThunk(
     'targetSatTrack/fetchNextPasses',
-    async ({socket, noradId, hours, forceRecalculate = false}, {getState, rejectWithValue}) => {
+    async ({socket, noradId, hours, forceRecalculate = false}, {rejectWithValue}) => {
         return new Promise((resolve, reject) => {
-            socket.emit('data_request', 'fetch-next-passes', {
-                'norad_id': noradId,
-                'hours': hours,
-                'force_recalculate': forceRecalculate
-            }, (response) => {
-                if (response.success) {
-                    resolve(response.data);
-                } else {
-                    reject(rejectWithValue("Failed getting next passes"));
-                }
-            });
+            socket.emit("api.call", {
+  cmd: 'fetch-next-passes',
+  data: {
+    'norad_id': noradId,
+    'hours': hours,
+    'force_recalculate': forceRecalculate
+  }
+}, response => {
+  if (response.success) {
+    resolve(response.data);
+  } else {
+    reject(rejectWithValue("Failed getting next passes"));
+  }
+});
         });
     }
 );
@@ -555,27 +730,31 @@ export const fetchFleetPassSummaries = createAsyncThunk(
                 .filter((tracker) => tracker && typeof tracker === 'object')
                 .map((tracker) => ({
                     tracker_id: tracker.tracker_id,
+                    target_type: tracker.target_type,
                     norad_id: tracker.norad_id,
+                    command: tracker.command,
+                    body_id: tracker.body_id,
                     min_elevation: tracker.min_elevation ?? 0,
                 }))
             : [];
 
         return new Promise((resolve, reject) => {
-            socket.emit(
-                'data_request',
-                'fetch-next-pass-summary-for-trackers',
-                {
-                    trackers: normalizedTrackers,
-                    hours,
-                },
-                (response) => {
-                    if (response?.success) {
-                        resolve(response?.data || { summaries: {}, computed_at_ms: Date.now() });
-                    } else {
-                        reject(rejectWithValue(response?.message || "Failed getting fleet pass summaries"));
-                    }
-                }
-            );
+            socket.emit("api.call", {
+  cmd: 'fetch-next-pass-summary-for-trackers',
+  data: {
+    trackers: normalizedTrackers,
+    hours
+  }
+}, response => {
+  if (response?.success) {
+    resolve(response?.data || {
+      summaries: {},
+      computed_at_ms: Date.now()
+    });
+  } else {
+    reject(rejectWithValue(response?.message || "Failed getting fleet pass summaries"));
+  }
+});
         });
     }
 );
@@ -585,13 +764,16 @@ export const fetchSatelliteGroups = createAsyncThunk(
     'targetSatTrack/fetchSatelliteGroups',
     async ({ socket }, { rejectWithValue }) => {
         return new Promise((resolve, reject) => {
-            socket.emit('data_request', 'get-satellite-groups', null, (response) => {
-                if (response.success) {
-                    resolve(response.data);
-                } else {
-                    reject(rejectWithValue(response.message));
-                }
-            });
+            socket.emit("api.call", {
+  cmd: 'get-satellite-groups',
+  data: null
+}, response => {
+  if (response.success) {
+    resolve(response.data);
+  } else {
+    reject(rejectWithValue(response.message));
+  }
+});
         });
     }
 );
@@ -604,14 +786,19 @@ export const fetchSatellitesByGroupId = createAsyncThunk(
             return rejectWithValue('Missing group id for target satellites fetch');
         }
         return new Promise((resolve, reject) => {
-                socket.emit('data_request', 'get-satellites-for-group-id', groupId, (response) => {
-                if (response.success) {
-                    const satellites = response.data;
-                    resolve({ satellites });
-                } else {
-                    reject(rejectWithValue(response.message));
-                }
-            });
+                socket.emit("api.call", {
+  cmd: 'get-satellites-for-group-id',
+  data: groupId
+}, response => {
+  if (response.success) {
+    const satellites = response.data;
+    resolve({
+      satellites
+    });
+  } else {
+    reject(rejectWithValue(response.message));
+  }
+});
         });
     }
 );
@@ -622,13 +809,16 @@ export const fetchSatellite = createAsyncThunk(
     async ({ socket, noradId }, { rejectWithValue }) => {
         try {
             return await new Promise((resolve, reject) => {
-                socket.emit('data_request', 'get-satellite', noradId, (response) => {
-                    if (response.success) {
-                        resolve(response.data);
-                    } else {
-                        reject(new Error('Failed to fetch satellites'));
-                    }
-                });
+                socket.emit("api.call", {
+  cmd: 'get-satellite',
+  data: noradId
+}, response => {
+  if (response.success) {
+    resolve(response.data);
+  } else {
+    reject(new Error('Failed to fetch satellites'));
+  }
+});
             });
         } catch (error) {
             return rejectWithValue(error.message);
@@ -640,9 +830,8 @@ export const fetchSatellite = createAsyncThunk(
 const targetSatTrackSlice = createSlice({
     name: 'targetSatTrack',
     initialState: {
-        rotatorConnecting: false,
-        rotatorDisconnecting: false,
         trackerCommandsById: {},
+        trackerServerEpoch: null,
         trackerId: DEFAULT_TRACKER_ID,
         trackerViews: {},
         groupId: "",
@@ -662,6 +851,8 @@ const targetSatTrackSlice = createSlice({
         loading: false,
         error: null,
         lockOnTarget: true,
+        enableMapDragging: false,
+        enableMapZooming: false,
         showPastOrbitPath: true,
         showFutureOrbitPath: true,
         showSatelliteCoverage: true,
@@ -676,9 +867,14 @@ const targetSatTrackSlice = createSlice({
         daySidePolygon: [],
         pastOrbitLineColor: '#33c833',
         futureOrbitLineColor: '#e4971e',
-        satelliteCoverageColor: '#112eed',
+        satelliteCoverageColor: '#FFFFFF',
         orbitProjectionDuration: 60*24,
         tileLayerID: 'satellite',
+        mapEngine: MAP_ENGINE_MAPLIBRE,
+        autoSwitchPlanetariumByVisibility: false,
+        targetViewMode: TARGET_VIEW_MODE_SOLAR_SYSTEM,
+        targetViewEnableDragging: true,
+        targetViewEnableZooming: true,
         mapZoomLevel: 2,
         sunPos: null,
         moonPos: null,
@@ -694,13 +890,13 @@ const targetSatTrackSlice = createSlice({
         selectedVFO1: "uplink",
         selectedVFO2: "downlink",
         openMapSettingsDialog: false,
-        openPassesTableSettingsDialog: false,
         passesTableColumnVisibility: {
             status: true,
             event_start: true,
             event_end: true,
             duration: true,
             progress: true,
+            pass_tags: true,
             distance_at_start: false,
             distance_at_end: false,
             distance_at_peak: false,
@@ -716,6 +912,7 @@ const targetSatTrackSlice = createSlice({
         availableTransmitters: [],
         transmitterSyncLock: {
             noradId: null,
+            targetKey: null,
             expiresAtMs: 0,
         },
         rotatorData: cloneDefaultRotatorData(),
@@ -757,19 +954,42 @@ const targetSatTrackSlice = createSlice({
             }
 
             const trackerView = state.trackerViews[incomingTrackerId] || createDefaultTrackerView();
+            const incomingContextKey = action.payload?.context_key;
+            const incomingRevision = Number(action.payload?.context_revision) || 0;
+            if (incomingRevision && incomingRevision < (trackerView.contextRevision || 0)) return;
+            if (incomingContextKey && trackerView.contextKey !== incomingContextKey
+                && incomingRevision && incomingRevision <= (trackerView.contextRevision || 0)) return;
+            if (incomingContextKey && trackerView.contextKey !== incomingContextKey) {
+                // A target transition must not display the previous target's
+                // orbit or transmitter list while the new context is arriving.
+                trackerView.contextData = {};
+                trackerView.satelliteData = cloneDefaultSatelliteData();
+                trackerView.contextKey = incomingContextKey;
+                if (isActiveTracker) state.satelliteData = cloneDefaultSatelliteData();
+            }
+            if (incomingContextKey) {
+                trackerView.contextRevision = Math.max(trackerView.contextRevision || 0, incomingRevision);
+            }
 
                 if (action.payload['tracking_state']) {
-                    trackerView.trackingState = action.payload['tracking_state'];
-                    trackerView.satelliteId = resolveSatelliteIdFromTrackingState(action.payload['tracking_state']);
-                    trackerView.groupId = resolveGroupIdFromTrackingState(action.payload['tracking_state']);
-                    if (action.payload['tracking_state']?.rig_vfo != null) {
-                        trackerView.selectedRigVFO = action.payload['tracking_state'].rig_vfo;
+                    // Sequenced observations carry authoritative desired state.
+                    // A delayed sky event must not restore an earlier mode.
+                    if (!trackerView.hardwareSequence) trackerView.trackingState = action.payload['tracking_state'];
+                    if (!trackerView.hardwareSequence) {
+                        syncObservationSelections(incomingTrackerId, trackerView, action.payload['tracking_state']);
                     }
-                    if (action.payload['tracking_state']?.vfo1 != null) {
-                        trackerView.selectedVFO1 = action.payload['tracking_state'].vfo1;
-                    }
-                    if (action.payload['tracking_state']?.vfo2 != null) {
-                        trackerView.selectedVFO2 = action.payload['tracking_state'].vfo2;
+                    if (!trackerView.hardwareSequence || !incomingTrackerId.startsWith('obs-')) {
+                        trackerView.satelliteId = resolveSatelliteIdFromTrackingState(action.payload['tracking_state']);
+                        trackerView.groupId = resolveGroupIdFromTrackingState(action.payload['tracking_state']);
+                        if (action.payload['tracking_state']?.rig_vfo != null) {
+                            trackerView.selectedRigVFO = action.payload['tracking_state'].rig_vfo;
+                        }
+                        if (action.payload['tracking_state']?.vfo1 != null) {
+                            trackerView.selectedVFO1 = action.payload['tracking_state'].vfo1;
+                        }
+                        if (action.payload['tracking_state']?.vfo2 != null) {
+                            trackerView.selectedVFO2 = action.payload['tracking_state'].vfo2;
+                        }
                     }
                 }
 
@@ -784,10 +1004,9 @@ const targetSatTrackSlice = createSlice({
                 const hasNextPass = Object.prototype.hasOwnProperty.call(rawSatelliteData, 'nextPass');
 
                 if (hasDetails) {
-                    trackerView.satelliteData.details = {
-                        ...(trackerView.satelliteData.details || {}),
-                        ...(normalizedSatelliteData.details || {}),
-                    };
+                    trackerView.satelliteData.details = mergeSatelliteDetails(
+                        trackerView.satelliteData.details, normalizedSatelliteData.details,
+                    );
                 }
                 if (hasPosition) {
                     trackerView.satelliteData.position = normalizedSatelliteData.position;
@@ -800,6 +1019,9 @@ const targetSatTrackSlice = createSlice({
                 }
                 if (hasTransmitters) {
                     trackerView.satelliteData.transmitters = normalizedSatelliteData.transmitters;
+                    if (incomingTrackerId.startsWith('obs-')) {
+                        trackerView.availableTransmitters = normalizedSatelliteData.transmitters;
+                    }
                 }
                 if (hasNextPass) {
                     trackerView.satelliteData.nextPass = rawSatelliteData.nextPass;
@@ -817,7 +1039,7 @@ const targetSatTrackSlice = createSlice({
                 }
             }
 
-            if (action.payload['rotator_data']) {
+            if (action.payload['rotator_data'] && !trackerView.hardwareSequence) {
                 trackerView.rotatorData = action.payload['rotator_data'];
                 trackerView.lastRotatorEvent = deriveLastRotatorEvent(
                     action.payload['rotator_data'],
@@ -825,7 +1047,7 @@ const targetSatTrackSlice = createSlice({
                 );
             }
 
-            if (action.payload['rig_data']) {
+            if (action.payload['rig_data'] && !trackerView.hardwareSequence) {
                 trackerView.rigData = action.payload['rig_data'];
                 if (Array.isArray(trackerView.rigData?.transmitters)) {
                     trackerView.rigData.transmitters = normalizeTransmitters(trackerView.rigData.transmitters);
@@ -838,14 +1060,15 @@ const targetSatTrackSlice = createSlice({
                 return;
             }
             if (action.payload['tracking_state']) {
-                state.trackingState = action.payload['tracking_state'];
+                if (!trackerView.hardwareSequence) state.trackingState = action.payload['tracking_state'];
+                if (incomingTrackerId.startsWith('obs-') && !trackerView.hardwareSequence) {
+                    syncActiveObservationSelections(state, trackerView);
+                }
                 // Keep selected target in sync with backend tracking updates so
-                // consumers (e.g. overview map crosshair) follow target changes immediately.
-                state.satelliteId = resolveSatelliteIdFromTrackingState(action.payload['tracking_state']);
-                state.groupId = resolveGroupIdFromTrackingState(action.payload['tracking_state']);
-                if (normalizeTargetType(action.payload['tracking_state']) !== 'satellite') {
-                    state.availableTransmitters = [];
-                    state.selectedTransmitter = 'none';
+                // consumers (e.g. earth view map crosshair) follow target changes immediately.
+                if (!trackerView.hardwareSequence || !incomingTrackerId.startsWith('obs-')) {
+                    state.satelliteId = resolveSatelliteIdFromTrackingState(action.payload['tracking_state']);
+                    state.groupId = resolveGroupIdFromTrackingState(action.payload['tracking_state']);
                 }
             }
 
@@ -860,10 +1083,9 @@ const targetSatTrackSlice = createSlice({
                 const hasNextPass = Object.prototype.hasOwnProperty.call(rawSatelliteData, 'nextPass');
 
                 if (hasDetails) {
-                    state.satelliteData.details = {
-                        ...(state.satelliteData.details || {}),
-                        ...(normalizedSatelliteData.details || {}),
-                    };
+                    state.satelliteData.details = mergeSatelliteDetails(
+                        state.satelliteData.details, normalizedSatelliteData.details,
+                    );
                 }
                 if (hasPosition) {
                     state.satelliteData.position = normalizedSatelliteData.position;
@@ -877,27 +1099,59 @@ const targetSatTrackSlice = createSlice({
 
                 if (hasTransmitters) {
                     const incomingTransmitters = normalizedSatelliteData.transmitters;
+                    if (incomingTrackerId.startsWith('obs-')) {
+                        state.availableTransmitters = trackerView.availableTransmitters;
+                    }
+                    const effectiveTrackingState = action.payload['tracking_state'] || state.trackingState || {};
                     const incomingNoradId = hasDetails
                         ? normalizedSatelliteData?.details?.norad_id
                         : state.satelliteData?.details?.norad_id;
-                    const lockMatchesSatellite = (
-                        state.transmitterSyncLock?.noradId != null
-                        && String(state.transmitterSyncLock.noradId) === String(incomingNoradId)
-                    );
-                    const lockActive = lockMatchesSatellite
+                    const incomingTargetKey = String(
+                        buildTargetKeyFromTrackingState({
+                            target_type: hasDetails
+                                ? normalizedSatelliteData?.details?.target_type
+                                : effectiveTrackingState?.target_type,
+                            mission_id: hasDetails
+                                ? normalizedSatelliteData?.details?.mission_id
+                                : effectiveTrackingState?.mission_id,
+                            command: hasDetails
+                                ? normalizedSatelliteData?.details?.command
+                                : effectiveTrackingState?.command,
+                            body_id: hasDetails
+                                ? normalizedSatelliteData?.details?.body_id
+                                : effectiveTrackingState?.body_id,
+                            target_key: hasDetails
+                                ? normalizedSatelliteData?.details?.target_key
+                                : effectiveTrackingState?.target_key,
+                            targetKey: hasDetails
+                                ? normalizedSatelliteData?.details?.targetKey
+                                : effectiveTrackingState?.targetKey,
+                        })
+                        || ''
+                    ).trim();
+                    const lockMatchesOwner = incomingTargetKey
+                        ? (
+                            state.transmitterSyncLock?.targetKey != null
+                            && String(state.transmitterSyncLock.targetKey) === incomingTargetKey
+                        )
+                        : (
+                            state.transmitterSyncLock?.noradId != null
+                            && String(state.transmitterSyncLock.noradId) === String(incomingNoradId)
+                        );
+                    const lockActive = lockMatchesOwner
                         && Number(state.transmitterSyncLock.expiresAtMs || 0) > Date.now();
 
                     if (!lockActive) {
                         state.satelliteData.transmitters = incomingTransmitters;
-                        if (lockMatchesSatellite) {
-                            state.transmitterSyncLock = { noradId: null, expiresAtMs: 0 };
+                        if (lockMatchesOwner) {
+                            state.transmitterSyncLock = { noradId: null, targetKey: null, expiresAtMs: 0 };
                         }
                     } else if (
                         sameTransmitterSet(incomingTransmitters, state.satelliteData.transmitters || [])
                     ) {
                         // Backend caught up with the latest manual edits; unlock and accept updates.
                         state.satelliteData.transmitters = incomingTransmitters;
-                        state.transmitterSyncLock = { noradId: null, expiresAtMs: 0 };
+                        state.transmitterSyncLock = { noradId: null, targetKey: null, expiresAtMs: 0 };
                     }
                 }
 
@@ -916,45 +1170,50 @@ const targetSatTrackSlice = createSlice({
                     state.satelliteId = detailTargetType === 'satellite'
                         ? (normalizedSatelliteData?.details?.norad_id ?? '')
                         : '';
-                    if (detailTargetType !== 'satellite') {
-                        state.availableTransmitters = [];
-                        state.selectedTransmitter = 'none';
-                    }
                 }
             }
 
             // Detect state change for the rotator and do stuff there
-            if (action.payload['rotator_data']) {
+            if (action.payload['rotator_data'] && !trackerView.hardwareSequence) {
                 // Update the whole rotatorData object
                 state.rotatorData = action.payload['rotator_data'];
-
-                if (state.rotatorData['connected'] === true) {
-                    if (action.payload['rotator_data']['connected'] === false) {
-                        state.rotatorDisconnecting = false;
-                    }
-
-                } else if (state.rotatorData['connected'] === false) {
-                    if (action.payload['rotator_data']['connected'] === true) {
-                        state.rotatorConnecting = false;
-                    }
-                }
-
-                // In case of error connecting or disconnecting, reset ui flags
-                if (state.rotatorData['error']) {
-                    state.rotatorConnecting = false;
-                    state.rotatorDisconnecting = false;
-                }
 
                 state.lastRotatorEvent = trackerView.lastRotatorEvent;
             }
 
             // Update the whole rig_data object
-            if (action.payload['rig_data']) {
+            if (action.payload['rig_data'] && !trackerView.hardwareSequence) {
                 state.rigData = action.payload['rig_data'];
                 if (Array.isArray(state.rigData?.transmitters)) {
                     state.rigData.transmitters = normalizeTransmitters(state.rigData.transmitters);
                 }
             }
+        },
+        setSatelliteContext(state, action) {
+            const trackerId = resolveTrackerId(action.payload?.tracker_id, DEFAULT_TRACKER_ID);
+            const trackerView = state.trackerViews[trackerId] || createDefaultTrackerView();
+            const key = action.payload?.context_key;
+            const revision = Number(action.payload?.context_revision) || 0;
+            if (!key || !revision) return;
+            if (trackerView.contextKey && revision < (trackerView.contextRevision || 0)) return;
+            if (trackerView.contextKey !== key && revision <= (trackerView.contextRevision || 0)) return;
+            // Existing consumers keep their merged satelliteData view. The
+            // separate context object changes only when slow fields change.
+            // Context may have been cached before a later rig or VFO selection.
+            // Only live telemetry and hardware snapshots can update tracking state.
+            const contextPayload = {...(action.payload || {})};
+            delete contextPayload.tracking_state;
+            targetSatTrackSlice.caseReducers.setSatelliteData(state, {...action, payload: contextPayload});
+            const updatedView = state.trackerViews[trackerId];
+            const incomingContextData = action.payload?.satellite_data || {};
+            updatedView.contextData = {
+                ...updatedView.contextData,
+                ...Object.fromEntries(
+                    ['details', 'paths', 'transmitters']
+                        .filter(field => Object.prototype.hasOwnProperty.call(incomingContextData, field))
+                        .map(field => [field, incomingContextData[field]]),
+                ),
+            };
         },
         setUITrackerValues(state, action) {
             const incomingTrackerId = resolveTrackerId(action.payload?.tracker_id, DEFAULT_TRACKER_ID);
@@ -1010,6 +1269,15 @@ const targetSatTrackSlice = createSlice({
         setLockOnTarget(state, action) {
             state.lockOnTarget = action.payload;
         },
+        setEnableMapDragging(state, action) {
+            state.enableMapDragging = action.payload;
+        },
+        setEnableMapZooming(state, action) {
+            state.enableMapZooming = action.payload;
+        },
+        setAutoSwitchPlanetariumByVisibility(state, action) {
+            state.autoSwitchPlanetariumByVisibility = Boolean(action.payload);
+        },
         setShowPastOrbitPath(state, action) {
             state.showPastOrbitPath = action.payload;
         },
@@ -1049,11 +1317,26 @@ const targetSatTrackSlice = createSlice({
         setOrbitProjectionDuration(state, action) {
             state.orbitProjectionDuration = action.payload;
         },
+        setMapEngine(state, action) {
+            const nextMapEngine = normalizeMapEngine(action.payload);
+            state.mapZoomLevel = convertMapZoomForEngine(state.mapZoomLevel, state.mapEngine, nextMapEngine);
+            state.mapEngine = nextMapEngine;
+            state.tileLayerID = resolveCompatibleTileLayerId(state.tileLayerID, state.mapEngine);
+        },
         setTileLayerID(state, action) {
-            state.tileLayerID = action.payload;
+            state.tileLayerID = resolveCompatibleTileLayerId(action.payload, state.mapEngine);
+        },
+        setTargetViewMode(state, action) {
+            state.targetViewMode = normalizeTargetViewMode(action.payload);
+        },
+        setTargetViewEnableDragging(state, action) {
+            state.targetViewEnableDragging = Boolean(action.payload);
+        },
+        setTargetViewEnableZooming(state, action) {
+            state.targetViewEnableZooming = Boolean(action.payload);
         },
         setMapZoomLevel(state, action) {
-            state.mapZoomLevel = action.payload;
+            state.mapZoomLevel = clampMapZoomForEngine(action.payload, state.mapEngine);
         },
         setSunPos(state, action) {
             state.sunPos = action.payload;
@@ -1176,9 +1459,6 @@ const targetSatTrackSlice = createSlice({
         setOpenMapSettingsDialog(state, action) {
             state.openMapSettingsDialog = action.payload;
         },
-        setOpenPassesTableSettingsDialog(state, action) {
-            state.openPassesTableSettingsDialog = action.payload;
-        },
         setPassesTableColumnVisibility(state, action) {
             state.passesTableColumnVisibility = action.payload;
         },
@@ -1206,20 +1486,31 @@ const targetSatTrackSlice = createSlice({
         },
         setTargetTransmitters(state, action) {
             const noradId = action.payload?.noradId;
+            const targetKey = String(action.payload?.targetKey || '').trim();
             const transmitters = normalizeTransmitters(action.payload?.transmitters || []);
             const lockDurationMs = Number(action.payload?.lockDurationMs ?? 5000);
             const updatedAtMs = Number(action.payload?.updatedAtMs ?? Date.now());
+            const activeTargetKey = String(buildTargetKeyFromTrackingState(state.trackingState || {}) || '').trim();
             if (
-                state.satelliteData?.details?.norad_id != null
-                && String(state.satelliteData.details.norad_id) === String(noradId)
+                targetKey
+                    ? activeTargetKey === targetKey
+                    : (
+                        state.satelliteData?.details?.norad_id != null
+                        && String(state.satelliteData.details.norad_id) === String(noradId)
+                    )
             ) {
                 state.satelliteData.transmitters = transmitters;
             }
-            if (state.satelliteId != null && String(state.satelliteId) === String(noradId)) {
+            if (
+                targetKey
+                    ? activeTargetKey === targetKey
+                    : (state.satelliteId != null && String(state.satelliteId) === String(noradId))
+            ) {
                 state.availableTransmitters = transmitters;
             }
             state.transmitterSyncLock = {
-                noradId: noradId ?? null,
+                noradId: targetKey ? null : (noradId ?? null),
+                targetKey: targetKey || null,
                 expiresAtMs: updatedAtMs + Math.max(lockDurationMs, 0),
             };
         },
@@ -1277,75 +1568,103 @@ const targetSatTrackSlice = createSlice({
         setActivePass: (state, action) => {
             state.activePass = action.payload;
         },
-        setRotatorConnecting: (state, action) => {
-            state.rotatorConnecting = action.payload;
-        },
-        setRotatorDisconnecting: (state, action) => {
-            state.rotatorDisconnecting = action.payload;
-        },
         setTrackerCommandStatus: (state, action) => {
-            const status = action.payload || {};
-            const incomingTrackerId = resolveTrackerId(status.tracker_id, DEFAULT_TRACKER_ID);
-            const statusValue = status.status;
-            if (!status.command_id || !statusValue) {
-                return;
+            mergeCommand(state, action.payload || {});
+            pruneCommandHistory(state);
+        },
+        setHardwareSnapshot: (state, action) => {
+            const data = action.payload || {};
+            const trackerId = data.tracker_id;
+            if (!trackerId || !data.sequence) return;
+            const view = state.trackerViews[trackerId] || createDefaultTrackerView();
+            if ((view.hardwareWorkerStartedAt || 0) > (data.worker_started_at || 0)) return;
+            view.hardwareWorkerStartedAt = data.worker_started_at;
+            if (view.hardwareGeneration === data.worker_generation && view.hardwareSequence >= data.sequence) return;
+            view.hardwareGeneration = data.worker_generation;
+            view.hardwareSequence = data.sequence;
+            view.hardwareReceivedAt = Date.now();
+            if (state.trackerServerOffset == null) state.trackerServerOffset = data.observed_at * 1000 - Date.now();
+            view.hardwareObservedAt = data.observed_at * 1000;
+            view.confirmedTrackingState = data.tracking_state;
+            if (data.desired_state) {
+                view.trackingState = data.desired_state;
+                view.satelliteId = resolveSatelliteIdFromTrackingState(data.desired_state);
+                view.groupId = resolveGroupIdFromTrackingState(data.desired_state);
+                syncObservationSelections(trackerId, view, data.desired_state);
             }
-            const currentTrackerCommand = state.trackerCommandsById?.[incomingTrackerId] || null;
+            if (data.rotator_data) {
+                view.rotatorData = data.rotator_data;
+                // Sequenced hardware snapshots are the live source once a
+                // tracker worker is running, so they must also drive the
+                // waterfall's rotator-event timeline.
+                view.lastRotatorEvent = deriveLastRotatorEvent(
+                    data.rotator_data,
+                    view.lastRotatorEvent
+                );
+            }
+            if (data.rig_data) {
+                view.rigData = data.rig_data;
+                if (trackerId.startsWith('obs-') && Array.isArray(data.rig_data.transmitters) && data.rig_data.transmitters.length) {
+                    view.availableTransmitters = normalizeTransmitters(data.rig_data.transmitters);
+                }
+            }
+            state.trackerViews[trackerId] = view;
+            if (state.trackerId === trackerId) {
+                state.rotatorData = view.rotatorData;
+                state.rigData = view.rigData;
+                state.lastRotatorEvent = view.lastRotatorEvent;
+                if (data.desired_state) {
+                    state.trackingState = data.desired_state;
+                    state.satelliteId = view.satelliteId;
+                    state.groupId = view.groupId;
+                    if (trackerId.startsWith('obs-')) syncActiveObservationSelections(state, view);
+                }
+                if (trackerId.startsWith('obs-')) state.availableTransmitters = view.availableTransmitters;
+            }
+        },
+        reconcileTrackerCommands: (state, action) => {
+            const snapshot = action.payload || {};
+            const restarted = Boolean(state.trackerServerEpoch && snapshot.epoch && state.trackerServerEpoch !== snapshot.epoch);
+            if (restarted) {
+                for (const command of Object.values(state.trackerCommandsById)) {
+                    if (!isCommandOutstanding(command)) {
+                        delete state.trackerCommandsById[command.commandId];
+                        continue;
+                    }
+                    command.status = 'unknown';
+                    command.reconciled = true;
+                    command.updatedAt = Date.now();
+                    command.reason = 'Backend restarted; previous command outcome unknown';
+                }
+            }
+            if (snapshot.epoch) state.trackerServerEpoch = snapshot.epoch;
+            if (Number.isFinite(snapshot.serverOffset)) state.trackerServerOffset = snapshot.serverOffset;
+            const ids = new Set((snapshot.commands || []).map(command => command.command_id));
+            for (const command of snapshot.commands || []) mergeCommand(state, command);
+            for (const command of Object.values(state.trackerCommandsById)) {
+                if (!isCommandOutstanding(command) || ids.has(command.commandId)) continue;
+                if (command.epoch && snapshot.epoch && command.epoch !== snapshot.epoch) {
+                    command.status = 'unknown';
+                    command.reconciled = true;
+                    command.updatedAt = Date.now();
+                    command.reason = 'Backend restarted; previous command outcome unknown';
+                } else if (snapshot.server_time > command.accept_before) {
+                    // The server may already have expired a completed result.
+                    // Absence cannot prove that the request was never accepted.
+                    command.status = 'unknown';
+                    command.reconciled = true;
+                    command.updatedAt = Date.now();
+                    command.reason = 'Command result unavailable; check current hardware state';
+                }
+            }
+            pruneCommandHistory(state);
+        },
+        markTrackerCommandsUnknown: (state) => {
+            for (const command of Object.values(state.trackerCommandsById)) {
+                if (isCommandOutstanding(command)) command.status = 'unknown';
+            }
+        },
 
-            if (statusValue === TRACKER_COMMAND_STATUS.SUBMITTED) {
-                const submittedAt = Date.now();
-                const submittedCommand = {
-                    commandId: status.command_id,
-                    scope: status.scope || TRACKER_COMMAND_SCOPES.TRACKING,
-                    status: statusValue,
-                    reason: null,
-                    requestedState: {
-                        rotatorState: status.requested_state?.rotator_state ?? currentTrackerCommand?.requestedState?.rotatorState ?? null,
-                        rigState: status.requested_state?.rig_state ?? currentTrackerCommand?.requestedState?.rigState ?? null,
-                    },
-                    submittedAt,
-                    startedAt: null,
-                    finishedAt: null,
-                    updatedAt: submittedAt,
-                };
-                state.trackerCommandsById[incomingTrackerId] = submittedCommand;
-                return;
-            }
-
-            if (!currentTrackerCommand || currentTrackerCommand.commandId !== status.command_id) {
-                return;
-            }
-
-            if (statusValue === TRACKER_COMMAND_STATUS.STARTED) {
-                const startedAt = Date.now();
-                const startedCommand = {
-                    ...currentTrackerCommand,
-                    status: TRACKER_COMMAND_STATUS.STARTED,
-                    startedAt,
-                    updatedAt: startedAt,
-                };
-                state.trackerCommandsById[incomingTrackerId] = startedCommand;
-                return;
-            }
-
-            if (
-                statusValue === TRACKER_COMMAND_STATUS.SUCCEEDED
-                || statusValue === TRACKER_COMMAND_STATUS.FAILED
-            ) {
-                const finishedAt = Date.now();
-                const finishedCommand = {
-                    ...currentTrackerCommand,
-                    status: statusValue,
-                    reason: status.reason || null,
-                    finishedAt,
-                    updatedAt: finishedAt,
-                };
-                state.trackerCommandsById[incomingTrackerId] = finishedCommand;
-                state.rotatorConnecting = false;
-                state.rotatorDisconnecting = false;
-                return;
-            }
-        }
     },
     extraReducers: (builder) => {
         builder
@@ -1353,32 +1672,8 @@ const targetSatTrackSlice = createSlice({
                 state.loading = true;
                 state.error = null;
             })
-            .addCase(setTrackingStateInBackend.fulfilled, (state, action) => {
+            .addCase(setTrackingStateInBackend.fulfilled, (state) => {
                 state.loading = false;
-                state.trackingState = action.payload?.trackingState || state.trackingState;
-                state.satelliteId = resolveSatelliteIdFromTrackingState(state.trackingState);
-                state.groupId = resolveGroupIdFromTrackingState(state.trackingState);
-                if (normalizeTargetType(state.trackingState) !== 'satellite') {
-                    state.availableTransmitters = [];
-                    state.selectedTransmitter = 'none';
-                }
-                state.trackerId = resolveTrackerId(action.payload?.trackerId, state.trackerId);
-                if (action.payload?.commandId) {
-                    const submittedAt = Date.now();
-                    const commandTrackerId = resolveTrackerId(action.payload?.trackerId, state.trackerId);
-                    const submittedCommand = {
-                        commandId: action.payload.commandId,
-                        scope: action.payload.commandScope || TRACKER_COMMAND_SCOPES.TRACKING,
-                        status: TRACKER_COMMAND_STATUS.SUBMITTED,
-                        reason: null,
-                        requestedState: action.payload.requestedState || null,
-                        submittedAt,
-                        startedAt: null,
-                        finishedAt: null,
-                        updatedAt: submittedAt,
-                    };
-                    state.trackerCommandsById[commandTrackerId] = submittedCommand;
-                }
                 state.error = null;
             })
             .addCase(setTrackingStateInBackend.rejected, (state, action) => {
@@ -1517,10 +1812,6 @@ const targetSatTrackSlice = createSlice({
                     state.selectedVFO2 = incomingTrackingState.vfo2 ?? state.selectedVFO2;
                     state.groupId = resolveGroupIdFromTrackingState(incomingTrackingState);
                     state.satelliteId = resolveSatelliteIdFromTrackingState(incomingTrackingState);
-                    if (normalizeTargetType(incomingTrackingState) !== 'satellite') {
-                        state.availableTransmitters = [];
-                        state.selectedTransmitter = 'none';
-                    }
                 }
 
                 state.error = null;
@@ -1575,7 +1866,7 @@ const targetSatTrackSlice = createSlice({
                 state.loading = true;
                 state.error = null;
             })
-            .addCase(setTargetMapSetting.fulfilled, (state, action) => {
+            .addCase(setTargetMapSetting.fulfilled, (state) => {
                 state.loading = false;
                 state.error = null;
             })
@@ -1591,8 +1882,14 @@ const targetSatTrackSlice = createSlice({
                 state.loading = false;
                 // Handle null/undefined payload for first-time users
                 if (action.payload) {
+                    const mapEngine = normalizeMapEngine(action.payload['mapEngine']);
+                    state.mapZoomLevel = convertMapZoomForEngine(state.mapZoomLevel, state.mapEngine, mapEngine);
+                    state.mapEngine = mapEngine;
                     state.lockOnTarget = action.payload['lockOnTarget'] ?? true;
-                    state.tileLayerID = action.payload['tileLayerID'];
+                    state.enableMapDragging = action.payload['enableMapDragging'] ?? false;
+                    state.enableMapZooming = action.payload['enableMapZooming'] ?? false;
+                    state.autoSwitchPlanetariumByVisibility = action.payload['autoSwitchPlanetariumByVisibility'] ?? false;
+                    state.tileLayerID = resolveCompatibleTileLayerId(action.payload['tileLayerID'], mapEngine);
                     state.showPastOrbitPath = action.payload['showPastOrbitPath'];
                     state.showFutureOrbitPath = action.payload['showFutureOrbitPath'];
                     state.showSatelliteCoverage = action.payload['showSatelliteCoverage'];
@@ -1605,6 +1902,9 @@ const targetSatTrackSlice = createSlice({
                     state.futureOrbitLineColor = action.payload['futureOrbitLineColor'];
                     state.satelliteCoverageColor = action.payload['satelliteCoverageColor'];
                     state.orbitProjectionDuration = action.payload['orbitProjectionDuration'];
+                    state.targetViewMode = normalizeTargetViewMode(action.payload['targetViewMode']);
+                    state.targetViewEnableDragging = action.payload['targetViewEnableDragging'] ?? true;
+                    state.targetViewEnableZooming = action.payload['targetViewEnableZooming'] ?? true;
                 }
             })
             .addCase(getTargetMapSettings.rejected, (state, action) => {
@@ -1615,7 +1915,7 @@ const targetSatTrackSlice = createSlice({
                 state.loading = true;
                 state.error = null;
             })
-            .addCase(sendNudgeCommand.fulfilled, (state, action) => {
+            .addCase(sendNudgeCommand.fulfilled, (state) => {
                 state.loading = false;
                 state.error = null;
             })
@@ -1628,11 +1928,15 @@ const targetSatTrackSlice = createSlice({
 
 export const {
     setSatelliteData,
+    setSatelliteContext,
     setSatellitePasses,
     updateSatellitePassesWithElevationCurves,
     setSatelliteId,
     setSatGroupId,
     setLockOnTarget,
+    setEnableMapDragging,
+    setEnableMapZooming,
+    setAutoSwitchPlanetariumByVisibility,
     setShowPastOrbitPath,
     setShowFutureOrbitPath,
     setShowSatelliteCoverage,
@@ -1646,6 +1950,7 @@ export const {
     setFutureOrbitLineColor,
     setSatelliteCoverageColor,
     setOrbitProjectionDuration,
+    setMapEngine,
     setTileLayerID,
     setMapZoomLevel,
     setSunPos,
@@ -1666,7 +1971,6 @@ export const {
     setVFO1,
     setVFO2,
     setOpenMapSettingsDialog,
-    setOpenPassesTableSettingsDialog,
     setPassesTableColumnVisibility,
     setPassesTablePageSize,
     setPassesTableSortModel,
@@ -1690,10 +1994,14 @@ export const {
     setSettingsDialogOpen,
     setAutoDBRange,
     setActivePass,
-    setRotatorConnecting,
-    setRotatorDisconnecting,
     setTrackerCommandStatus,
+    setHardwareSnapshot,
+    reconcileTrackerCommands,
+    markTrackerCommandsUnknown,
     setUITrackerValues,
+    setTargetViewMode,
+    setTargetViewEnableDragging,
+    setTargetViewEnableZooming,
 } = targetSatTrackSlice.actions;
 
 export default targetSatTrackSlice.reducer;

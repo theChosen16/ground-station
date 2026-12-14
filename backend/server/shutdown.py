@@ -1,56 +1,43 @@
 import asyncio
-import os
 from typing import Optional
 
 import tracker.runner
 from audio.audiobroadcaster import AudioBroadcaster
 from audio.audiostreamer import WebAudioStreamer
 from common.logger import logger
-from observations.events import observation_sync
 from server import runtimestate
 from session.service import active_sdr_clients, session_service
+from tracking.passpool import shutdown_worker_pool
 
 # Globals used by audio threads
 audio_consumer: Optional[WebAudioStreamer] = None
 audio_broadcaster: Optional[AudioBroadcaster] = None
+SESSION_CLEANUP_TIMEOUT_SECONDS = 10
+SDR_PROCESS_CLEANUP_TIMEOUT_SECONDS = 15
+
+
+async def cleanup_trackers(message_tasks: tuple[asyncio.Task, ...]) -> None:
+    """Drain tracker output during graceful exit, then retire readers before writers."""
+    supervisor = tracker.runner.get_tracker_supervisor()
+    try:
+        # Joining on the event loop prevents Queue feeder threads in exiting
+        # trackers from flushing. Keep their consumers and hardware IPC running.
+        await asyncio.to_thread(supervisor.wait_for_stop, 3.0)
+    finally:
+        for task in message_tasks:
+            task.cancel()
+        await asyncio.gather(*message_tasks, return_exceptions=True)
+        # A forced stop can leave a partial message in the shared pipe. No
+        # reader may call get_nowait() after this: it can block in recv_bytes().
+        await asyncio.to_thread(tracker.runner.stop_all_tracker_processes, timeout=0)
 
 
 def cleanup_everything():
     """Cleanup function to stop all processes and threads."""
     logger.info("Cleaning up all processes and threads...")
 
-    # Stop all running observations first
-    try:
-        if observation_sync and observation_sync.executor:
-            logger.info("Stopping all running observations...")
-            # Get all scheduled APScheduler jobs for observations
-            jobs = observation_sync.scheduler.get_jobs()
-            observation_ids = set()
-            for job in jobs:
-                if job.id.startswith("obs_"):
-                    # Extract observation_id from job_id format: "obs_{observation_id}_{start|stop}"
-                    parts = job.id.split("_")
-                    if len(parts) >= 3:
-                        obs_id = "_".join(parts[1:-1])  # Handle observation IDs with underscores
-                        observation_ids.add(obs_id)
-
-            # Stop each observation
-            for obs_id in observation_ids:
-                try:
-                    event_loop = asyncio.get_event_loop()
-                    if event_loop.is_running():
-                        asyncio.create_task(observation_sync.executor.stop_observation(obs_id))
-                    else:
-                        event_loop.run_until_complete(
-                            observation_sync.executor.stop_observation(obs_id)
-                        )
-                    logger.info(f"Stopped observation: {obs_id}")
-                except Exception as e:
-                    logger.warning(f"Error stopping observation {obs_id}: {e}")
-
-            logger.info("All observations stopped")
-    except Exception as e:  # pragma: no cover
-        logger.warning(f"Error stopping observations: {e}")
+    # Also runs when startup fails or a forced exit skips the ASGI lifespan.
+    shutdown_worker_pool()
 
     # Terminate tracker processes
     try:
@@ -62,25 +49,6 @@ def cleanup_everything():
             logger.info("Tracker processes stopped")
     except Exception as e:  # pragma: no cover - best effort cleanup
         logger.warning(f"Error stopping tracker: {e}")
-
-    # Clean up all SDR sessions
-    try:
-        if active_sdr_clients:
-            logger.info(f"Cleaning up {len(active_sdr_clients)} SDR sessions...")
-            session_ids = list(active_sdr_clients.keys())
-            for sid in session_ids:
-                try:
-                    event_loop = asyncio.get_event_loop()
-                    if event_loop.is_running():
-                        asyncio.create_task(session_service.cleanup_session(sid))
-                    else:
-                        event_loop.run_until_complete(session_service.cleanup_session(sid))
-                    logger.info(f"Cleaned up SDR session: {sid}")
-                except Exception as e:  # pragma: no cover - best effort cleanup
-                    logger.warning(f"Error cleaning up SDR session {sid}: {e}")
-            logger.info("All SDR sessions cleaned up")
-    except Exception as e:  # pragma: no cover
-        logger.warning(f"Error during SDR sessions cleanup: {e}")
 
     # Stop audio threads
     try:
@@ -105,15 +73,57 @@ def cleanup_everything():
     except Exception as e:  # pragma: no cover
         logger.warning(f"Error stopping transcription consumers: {e}")
 
-    logger.info("Cleanup complete")
+    logger.info("Tracker, audio and transcription cleanup complete")
 
 
-def signal_handler(signum, frame):
-    """Handle SIGINT and SIGTERM signals."""
-    logger.info(f"\nReceived signal {signum}, initiating shutdown...")
-    cleanup_everything()
-    logger.info("Forcing exit...")
-    os._exit(0)
+async def cleanup_sessions() -> None:
+    """Await cleanup for every remaining SDR session during ASGI shutdown."""
+    if not active_sdr_clients:
+        return
+
+    session_ids = list(active_sdr_clients.keys())
+    logger.info("Cleaning up %s remaining SDR session(s)...", len(session_ids))
+    for session_id in session_ids:
+        try:
+            await asyncio.wait_for(
+                session_service.cleanup_session(session_id),
+                timeout=SESSION_CLEANUP_TIMEOUT_SECONDS,
+            )
+            logger.info("Cleaned up SDR session: %s", session_id)
+        except asyncio.TimeoutError:
+            logger.error(
+                "Timed out after %ss cleaning SDR session %s",
+                SESSION_CLEANUP_TIMEOUT_SECONDS,
+                session_id,
+            )
+        except Exception as error:  # pragma: no cover - best effort cleanup
+            logger.warning("Error cleaning up SDR session %s: %s", session_id, error)
+    logger.info("All SDR sessions cleaned up")
+
+
+async def cleanup_sdr_processes() -> None:
+    """Stop SDR workers that remain after session cleanup."""
+    process_manager = runtimestate.process_manager
+    if not process_manager:
+        return
+
+    # Joiners do not have entries in active_sdr_clients. A failed or timed-out
+    # session cleanup can also leave a worker in the process map.
+    for sdr_id in list(process_manager.processes.keys()):
+        try:
+            await asyncio.wait_for(
+                process_manager.stop_sdr_process(sdr_id),
+                timeout=SDR_PROCESS_CLEANUP_TIMEOUT_SECONDS,
+            )
+            logger.info("Stopped remaining SDR process: %s", sdr_id)
+        except asyncio.TimeoutError:
+            logger.error(
+                "Timed out after %ss stopping remaining SDR process %s",
+                SDR_PROCESS_CLEANUP_TIMEOUT_SECONDS,
+                sdr_id,
+            )
+        except Exception as error:  # pragma: no cover - best effort cleanup
+            logger.warning("Error stopping remaining SDR process %s: %s", sdr_id, error)
 
 
 def stop_tracker():

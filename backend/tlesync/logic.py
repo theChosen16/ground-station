@@ -15,6 +15,7 @@
 
 import asyncio
 import json
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Dict, List
@@ -23,19 +24,32 @@ import requests
 from sqlalchemy import select
 
 from common.arguments import arguments
+from common.asynctasks import spawn
 from common.common import *  # noqa: F401,F403
 from common.exceptions import SynchronizationErrorMainTLESource
 from crud.orbitalsources import fetch_orbital_source
-from db.models import Satellites
+from db.models import SatelliteOrbits, Satellites, Transmitters
 from handlers.entities.transmitterimport import (
     import_gr_satellites_transmitters,
     import_satdump_transmitters,
 )
+from tlesync.celestrak import celestrak_error_details, is_celestrak_url
 from tlesync.source_adapters import (
     async_fetch_source_orbit_records,
     build_space_track_norad_source_batches,
 )
+from tlesync.sourcestate import (
+    CELESTRAK_RATE_LIMIT_NOOP_MESSAGE,
+    all_enabled_sources_are_rate_limited,
+    get_source_sync_state,
+    is_celestrak_rate_limited,
+    mark_celestrak_success,
+    mark_source_failure,
+    mark_source_success,
+    suspend_celestrak_source,
+)
 from tlesync.state import SatelliteSyncState
+from tlesync.tinygs import fetch_tinygs_transmitters
 from tlesync.utils import (
     async_fetch,
     create_final_success_message,
@@ -43,12 +57,14 @@ from tlesync.utils import (
     create_progress_tracker,
     create_satellite_from_tle_data,
     create_satellite_orbit_from_source_data,
-    create_transmitter_from_satnogs_data,
+    create_transmitter_from_metadata_data,
     detect_duplicate_satellites,
     detect_satellite_modifications,
     detect_transmitter_modifications,
     get_satellite_by_norad_id,
     get_transmitter_info_by_norad_id,
+    normalize_external_transmitter_id,
+    orbit_fingerprint,
     query_existing_data,
     resolve_sync_source_urls,
     update_satellite_group_with_removal_detection,
@@ -56,8 +72,8 @@ from tlesync.utils import (
 )
 from tracker.runner import get_all_tracker_managers
 
-DEFAULT_SATELLITE_METADATA_URL = "http://db.satnogs.org/api/satellites/?format=json"
-DEFAULT_TRANSMITTER_METADATA_URL = "http://db.satnogs.org/api/transmitters/?format=json"
+DEFAULT_SATELLITE_METADATA_URL = "https://db.satnogs.org/api/satellites/?format=json"
+DEFAULT_TRANSMITTER_METADATA_URL = "https://db.satnogs.org/api/transmitters/?format=json"
 
 # Global state to track satellite synchronization progress
 sync_state = create_initial_sync_state()
@@ -153,7 +169,8 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
             "fetch_orbital_sources": 15,  # Fetching orbital data from sources
             "fetch_satnogs_satellites": 10,  # Fetching satellite metadata from configured API(s)
             "fetch_satnogs_transmitters": 10,  # Fetching transmitter metadata from configured API(s)
-            "process_satellites": 40,  # Processing satellite data
+            "fetch_tinygs_transmitters": 5,  # Fetching TinyGS radio configurations
+            "process_satellites": 35,  # Processing satellite data
             "process_transmitters": 25,  # Processing transmitter data
         }
 
@@ -174,8 +191,12 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
         )
         satnogs_satellite_data: List[Dict[str, Any]] = []
         satnogs_transmitter_data: List[Dict[str, Any]] = []
+        tinygs_transmitter_data: List[Dict[str, Any]] = []
+        tinygs_metadata_fetched = False
         celestrak_list: List[Dict[str, Any]] = []
         group_assignments: Dict[str, List[int]] = {}
+        rate_limited_celestrak_sources: List[str] = []
+        successful_celestrak_source_ids: List[uuid.UUID] = []
 
         orbital_sources_reply = await fetch_orbital_source(dbsession)
         all_sources = orbital_sources_reply.get("data", [])
@@ -200,16 +221,54 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
             sync_state["last_update"] = datetime.now(timezone.utc).isoformat()
             sync_state_manager.set_state(sync_state)
             await _emit(sync_state)
-            return
+            return False
 
         # Use a single ThreadPoolExecutor for all async_fetch calls
         with ThreadPoolExecutor(max_workers=1) as pool:
+            # A failed CelesTrak request stops CelesTrak traffic for this run,
+            # but must not prevent independent providers from refreshing.
+            celestrak_requests_stopped = False
             # Fetch ephemeris from configured orbit sources.
             for i, tle_source in enumerate(sources):
                 tle_source_name = tle_source["name"]
                 tle_source_identifier = tle_source["identifier"]
                 tle_source_url = tle_source["url"]
+                is_celestrak_source = is_celestrak_url(tle_source_url)
+                source_id = uuid.UUID(str(tle_source["id"]))
                 group_assignments[tle_source_identifier] = []
+
+                if is_celestrak_source:
+                    if celestrak_requests_stopped:
+                        logger.warning(
+                            "Skipping CelesTrak source '%s' after an earlier CelesTrak error.",
+                            tle_source_name,
+                        )
+                        continue
+
+                    source_state = await get_source_sync_state(dbsession, source_id)
+                    if source_state and source_state.suspended_at:
+                        error_msg = (
+                            f"CelesTrak source '{tle_source_name}' is suspended and requires human "
+                            f"review: {source_state.suspension_reason or 'previous request failed'}"
+                        )
+                        logger.error(error_msg)
+                        sync_state["errors"].append(error_msg)
+                        sync_state["success"] = False
+                        sync_state["message"] = error_msg
+                        sync_state_manager.set_state(sync_state)
+                        await _emit(sync_state)
+                        celestrak_requests_stopped = True
+                        continue
+                    if is_celestrak_rate_limited(source_state):
+                        rate_limited_celestrak_sources.append(tle_source_name)
+                        logger.info(
+                            "Skipping CelesTrak source '%s': its successful GP response is less than two hours old.",
+                            tle_source_name,
+                        )
+                        sync_state["completed_sources"].append(
+                            f"{tle_source_name} (cached: GP data is less than two hours old)"
+                        )
+                        continue
 
                 # Update active sources in state and progress
                 progress_state = update_progress(
@@ -238,6 +297,10 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
 
                     celestrak_list = celestrak_list + satellite_data
                     logger.info(f"Fetched {len(satellite_data)} orbits from {tle_source_url}")
+                    if is_celestrak_source:
+                        successful_celestrak_source_ids.append(source_id)
+                    else:
+                        await mark_source_success(dbsession, source_id)
 
                 except SynchronizationErrorMainTLESource as e:
                     error_msg = f'Failed to fetch data from {tle_source["url"]}: {e.message}'
@@ -251,6 +314,11 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
                     sync_state_manager.set_state(sync_state)
 
                     await _emit(sync_state)
+                    if is_celestrak_source:
+                        await suspend_celestrak_source(dbsession, source_id, e.message, None)
+                        celestrak_requests_stopped = True
+                        break
+                    await mark_source_failure(dbsession, source_id, e.message, None)
                     continue
 
                 except requests.exceptions.RequestException as e:
@@ -265,6 +333,23 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
                     sync_state_manager.set_state(sync_state)
 
                     await _emit(sync_state)
+                    if is_celestrak_source:
+                        details = celestrak_error_details(e)
+                        await suspend_celestrak_source(
+                            dbsession,
+                            source_id,
+                            details["reason"],
+                            details["http_status"],
+                        )
+                        celestrak_requests_stopped = True
+                        continue
+                    response = getattr(e, "response", None)
+                    await mark_source_failure(
+                        dbsession,
+                        source_id,
+                        str(e),
+                        getattr(response, "status_code", None),
+                    )
                     continue
                 except Exception as e:
                     error_msg = f'Failed to parse orbit data from {tle_source["url"]}: {e}'
@@ -277,6 +362,13 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
                     sync_state_manager.set_state(sync_state)
 
                     await _emit(sync_state)
+                    if is_celestrak_source:
+                        # Invalid CelesTrak source settings are also suspended.
+                        # Retrying them automatically would recreate the same bad request.
+                        await suspend_celestrak_source(dbsession, source_id, str(e), None)
+                        celestrak_requests_stopped = True
+                        continue
+                    await mark_source_failure(dbsession, source_id, str(e), None)
                     continue
 
                 # Update progress, completed sources, and emit event
@@ -297,6 +389,7 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
                         satellite_ids=group_assignments[tle_source_identifier],
                         group_name=tle_source_name,
                         logger=logger,
+                        show_on_earth_view=tle_source.get("show_on_earth_view", True),
                     )
 
                     if removed_data["satellites"] or removed_data["transmitters"]:
@@ -339,6 +432,22 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
             completed_phases.add("fetch_orbital_sources")
 
             if not celestrak_list:
+                if all_enabled_sources_are_rate_limited(
+                    len(rate_limited_celestrak_sources), len(sources)
+                ):
+                    message = CELESTRAK_RATE_LIMIT_NOOP_MESSAGE
+                    logger.info(message)
+                    sync_state["status"] = "complete"
+                    sync_state["progress"] = 100
+                    sync_state["success"] = True
+                    sync_state["message"] = message
+                    sync_state["active_sources"] = []
+                    sync_state["last_update"] = datetime.now(timezone.utc).isoformat()
+                    sync_state_manager.set_state(sync_state)
+                    await _emit(sync_state)
+                    await dbsession.close()
+                    return True
+
                 logger.error("No orbit data was fetched from any orbit source, aborting!")
                 # Update state for error
                 sync_state["status"] = "complete"
@@ -350,7 +459,7 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
                 sync_state_manager.set_state(sync_state)
 
                 await _emit(sync_state)
-                return
+                return False
 
             # Detect and handle duplicate satellites
             logger.info("Detecting duplicate satellites across orbital sources...")
@@ -397,6 +506,10 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
                 logger.info("Fetching satellite metadata (%s)", satellite_metadata_url)
                 try:
                     response = await async_fetch(satellite_metadata_url, pool)
+                    if response is None:
+                        raise requests.exceptions.RequestException(
+                            "No response from metadata source"
+                        )
                     if response.status_code != 200:
                         raise requests.exceptions.RequestException(
                             f"Unable to fetch data from {satellite_metadata_url}, "
@@ -460,6 +573,10 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
                 logger.info("Fetching transmitter metadata (%s)", transmitter_metadata_url)
                 try:
                     response = await async_fetch(transmitter_metadata_url, pool)
+                    if response is None:
+                        raise requests.exceptions.RequestException(
+                            "No response from metadata source"
+                        )
                     if response.status_code != 200:
                         raise requests.exceptions.RequestException(
                             f"Unable to fetch data from {transmitter_metadata_url}, "
@@ -496,6 +613,36 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
             if not transmitter_metadata_fetched:
                 sync_state["active_sources"] = []
                 sync_state_manager.set_state(sync_state)
+
+            progress_state = update_progress(
+                "fetch_tinygs_transmitters", 0, 1, "Fetching TinyGS radio configurations"
+            )
+            sync_state["active_sources"] = ["TinyGS Transmitters"]
+            sync_state_manager.set_state(sync_state)
+            await _emit(progress_state)
+            try:
+                tinygs_transmitter_data = await fetch_tinygs_transmitters(pool)
+                tinygs_metadata_fetched = True
+                logger.info("Fetched %s TinyGS downlinks", len(tinygs_transmitter_data))
+                sync_state["completed_sources"].append("TinyGS Transmitters")
+                completed_phases.add("fetch_tinygs_transmitters")
+                progress_state = update_progress(
+                    "fetch_tinygs_transmitters",
+                    1,
+                    1,
+                    f"Fetched {len(tinygs_transmitter_data)} TinyGS downlinks",
+                )
+                await _emit(progress_state)
+            except (requests.exceptions.RequestException, ValueError) as e:
+                # TinyGS is supplemental; a failed request must not discard SatNOGS data.
+                error_msg = f"Failed to fetch TinyGS transmitter metadata: {e}"
+                logger.warning(error_msg)
+                sync_state["errors"].append(error_msg)
+            finally:
+                sync_state["active_sources"] = []
+                sync_state_manager.set_state(sync_state)
+
+        transmitter_metadata_data = satnogs_transmitter_data + tinygs_transmitter_data
 
         # Begin processing satellites and transmitters
         progress_state = update_progress(
@@ -537,13 +684,13 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
             total_transmitters_to_process = 0
             for sat in celestrak_list:
                 norad_id = sat["norad_id"]
-                transmitters = get_transmitter_info_by_norad_id(norad_id, satnogs_transmitter_data)
+                transmitters = get_transmitter_info_by_norad_id(norad_id, transmitter_metadata_data)
                 total_transmitters_to_process += len(transmitters)
 
             # Add expected transmitters for manually-added satellites that are outside
             # the currently synchronized Celestrak set.
             for norad_id in manual_only_norad_ids:
-                transmitters = get_transmitter_info_by_norad_id(norad_id, satnogs_transmitter_data)
+                transmitters = get_transmitter_info_by_norad_id(norad_id, transmitter_metadata_data)
                 total_transmitters_to_process += len(transmitters)
 
             logger.info(
@@ -556,6 +703,7 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
                 )
 
             processed_transmitter_uuids = set(existing_data["transmitter_uuids"])
+            processed_tinygs_ids: set[str] = set()
 
             # Now process satellites
             for i, sat in enumerate(celestrak_list):
@@ -590,6 +738,14 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
                     satellite, satnogs_sat_info
                 )
 
+                existing_orbit = await dbsession.get(SatelliteOrbits, (norad_id, "earth"))
+                orbit = create_satellite_orbit_from_source_data(
+                    sat,
+                    norad_id,
+                    existing_orbit=existing_orbit,
+                )
+                satellite_data_for_comparison["orbit"] = orbit_fingerprint(orbit)
+
                 # Check if satellite was modified (not new but has changes)
                 if not is_new_satellite:
                     detect_satellite_modifications(
@@ -602,8 +758,7 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
 
                 # add to dbsession
                 await dbsession.merge(satellite)
-                orbit = create_satellite_orbit_from_source_data(sat, norad_id)
-                await dbsession.merge(orbit)
+                dbsession.add(orbit)
 
                 # commit session
                 await dbsession.commit()
@@ -614,20 +769,22 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
                         {"norad_id": norad_id, "name": satellite.name, "sat_id": satellite.sat_id}
                     )
 
-                # let's find transmitter info in the satnogs_transmitter_data list
-                satnogs_transmitter_info = get_transmitter_info_by_norad_id(
-                    norad_id, satnogs_transmitter_data
+                # Match both metadata providers to the orbit source's NORAD ID.
+                satellite_transmitters = get_transmitter_info_by_norad_id(
+                    norad_id, transmitter_metadata_data
                 )
 
-                for j, transmitter_info in enumerate(satnogs_transmitter_info):
-                    transmitter_uuid = transmitter_info.get("uuid", None)
+                for j, transmitter_info in enumerate(satellite_transmitters):
+                    transmitter_uuid = normalize_external_transmitter_id(
+                        transmitter_info.get("uuid", None)
+                    )
 
                     # Check if this is a new transmitter
                     is_new_transmitter = transmitter_uuid not in processed_transmitter_uuids
 
                     # Create transmitter object and get comparison data
                     transmitter, transmitter_data_for_comparison = (
-                        create_transmitter_from_satnogs_data(transmitter_info)
+                        create_transmitter_from_metadata_data(transmitter_info)
                     )
                     count_transmitters += 1
 
@@ -644,7 +801,7 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
 
                         # Every 20 transmitters, emit an update to avoid flooding
                         if count_transmitters % 20 == 0 or (
-                            i == total_satellites - 1 and j == len(satnogs_transmitter_info) - 1
+                            i == total_satellites - 1 and j == len(satellite_transmitters) - 1
                         ):
                             await _emit(progress_state)
 
@@ -665,6 +822,8 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
                     # commit session
                     await dbsession.commit()
                     processed_transmitter_uuids.add(transmitter_uuid)
+                    if transmitter.source == "tinygs":
+                        processed_tinygs_ids.add(transmitter.id)
 
                     # If this is a new transmitter, add it to the newly added list
                     if is_new_transmitter:
@@ -685,16 +844,18 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
             for norad_id in manual_only_norad_ids:
                 manual_satellite = manual_satellites_by_norad.get(norad_id)
                 satellite_name = manual_satellite.name if manual_satellite else f"NORAD {norad_id}"
-                satnogs_transmitter_info = get_transmitter_info_by_norad_id(
-                    norad_id, satnogs_transmitter_data
+                satellite_transmitters = get_transmitter_info_by_norad_id(
+                    norad_id, transmitter_metadata_data
                 )
 
-                for transmitter_info in satnogs_transmitter_info:
-                    transmitter_uuid = transmitter_info.get("uuid", None)
+                for transmitter_info in satellite_transmitters:
+                    transmitter_uuid = normalize_external_transmitter_id(
+                        transmitter_info.get("uuid", None)
+                    )
                     is_new_transmitter = transmitter_uuid not in processed_transmitter_uuids
 
                     transmitter, transmitter_data_for_comparison = (
-                        create_transmitter_from_satnogs_data(transmitter_info)
+                        create_transmitter_from_metadata_data(transmitter_info)
                     )
                     count_transmitters += 1
 
@@ -722,6 +883,8 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
                     await dbsession.merge(transmitter)
                     await dbsession.commit()
                     processed_transmitter_uuids.add(transmitter_uuid)
+                    if transmitter.source == "tinygs":
+                        processed_tinygs_ids.add(transmitter.id)
 
                     if is_new_transmitter:
                         sync_state["newly_added"]["transmitters"].append(
@@ -735,6 +898,31 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
                                 "mode": transmitter.mode,
                             }
                         )
+
+            # Reconcile only satellites covered by this orbital sync. A failed
+            # TinyGS fetch or missing orbit source must not erase older rows.
+            if tinygs_metadata_fetched:
+                covered_norads = celestrak_norad_ids | set(manual_only_norad_ids)
+                tinygs_rows = await dbsession.execute(
+                    select(Transmitters).where(
+                        Transmitters.source == "tinygs",
+                        Transmitters.norad_cat_id.in_(covered_norads),
+                    )
+                )
+                for old_profile in tinygs_rows.scalars().all():
+                    if old_profile.id in processed_tinygs_ids:
+                        continue
+                    sync_state["removed"]["transmitters"].append(
+                        {
+                            "uuid": old_profile.id,
+                            "description": old_profile.description,
+                            "norad_id": old_profile.norad_cat_id,
+                            "downlink_low": old_profile.downlink_low,
+                            "mode": old_profile.mode,
+                        }
+                    )
+                    await dbsession.delete(old_profile)
+                await dbsession.commit()
 
             # Mark processing phases as complete
             completed_phases.add("process_satellites")
@@ -771,23 +959,31 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
             satdump_result = await import_satdump_transmitters(session=dbsession)
             logger.info("SatDump transmitter import result: %s", satdump_result)
 
-            # Update final state - always set to 100% when complete
+            # Start the CelesTrak cooldown only after its records are safely persisted.
+            for source_id in successful_celestrak_source_ids:
+                await mark_celestrak_success(dbsession, source_id)
+
+            # A source error must never be rewritten as a successful sync after
+            # database processing has completed.
             sync_state["status"] = "complete"
             sync_state["progress"] = 100
-            sync_state["success"] = True
+            sync_state["success"] = sync_state.get("success") is not False
 
-            # Create a detailed success message
-            success_message = create_final_success_message(
-                count_sats, count_transmitters, sync_state
-            )
-
-            sync_state["message"] = success_message
+            if sync_state["success"]:
+                sync_state["message"] = create_final_success_message(
+                    count_sats, count_transmitters, sync_state
+                )
+            else:
+                sync_state["message"] = (
+                    "Orbital synchronization completed with errors. Human review is required."
+                )
             sync_state["active_sources"] = []
             sync_state["completed_sources"].append("Database Update")
             sync_state["last_update"] = datetime.now(timezone.utc).isoformat()
             sync_state_manager.set_state(sync_state)
 
             await _emit(sync_state)
+            return bool(sync_state["success"])
 
         except Exception as e:
             await dbsession.rollback()  # Rollback in case of error
@@ -804,53 +1000,61 @@ async def synchronize_satellite_data_internal(dbsession, logger, emit_callback):
             sync_state_manager.set_state(sync_state)
 
             await _emit(sync_state)
+            return False
 
         finally:
-            # Skip post-sync steps if the sync did not complete successfully.
-            if not sync_state.get("success"):
-                await dbsession.close()
-                return
-            satellite_norad_ids = {
-                sat.get("norad_id") for sat in sync_state.get("modified", {}).get("satellites", [])
-            }
-            satellite_norad_ids.update(
-                {
-                    sat.get("norad_id")
-                    for sat in sync_state.get("newly_added", {}).get("satellites", [])
-                }
-            )
-            satellite_norad_ids = {nid for nid in satellite_norad_ids if nid}
-
-            transmitter_norad_ids = {
-                tx.get("norad_id") for tx in sync_state.get("modified", {}).get("transmitters", [])
-            }
-            transmitter_norad_ids.update(
-                {
-                    tx.get("norad_id")
-                    for tx in sync_state.get("newly_added", {}).get("transmitters", [])
-                }
-            )
-            transmitter_norad_ids.update(
-                {tx.get("norad_id") for tx in sync_state.get("removed", {}).get("transmitters", [])}
-            )
-            transmitter_norad_ids = {nid for nid in transmitter_norad_ids if nid}
-
-            transmitters_by_norad: Dict[int, List[Dict[str, Any]]] = {}
-            if transmitter_norad_ids:
-                for transmitter in satnogs_transmitter_data:
-                    norad_id = transmitter.get("norad_cat_id")
-                    if norad_id in transmitter_norad_ids:
-                        normalized = dict(transmitter)
-                        if "id" not in normalized:
-                            normalized["id"] = normalized.get("uuid")
-                        transmitters_by_norad.setdefault(norad_id, []).append(normalized)
-
-            # Fire-and-forget notifications so cleanup doesn't block on tracker IPC.
-            if satellite_norad_ids or transmitter_norad_ids:
-                asyncio.create_task(
-                    _notify_tracker_manager(
-                        satellite_norad_ids, transmitter_norad_ids, transmitters_by_norad
+            # No return in here: it would discard a cancellation or an error raised
+            # above, and the caller would see an ordinary failed sync instead.
+            try:
+                # Skip post-sync steps if the sync did not complete successfully.
+                if sync_state.get("success"):
+                    satellite_norad_ids = {
+                        sat.get("norad_id")
+                        for sat in sync_state.get("modified", {}).get("satellites", [])
+                    }
+                    satellite_norad_ids.update(
+                        {
+                            sat.get("norad_id")
+                            for sat in sync_state.get("newly_added", {}).get("satellites", [])
+                        }
                     )
-                )
-            # Always close the session when you're done
-            await dbsession.close()
+                    satellite_norad_ids = {nid for nid in satellite_norad_ids if nid}
+
+                    transmitter_norad_ids = {
+                        tx.get("norad_id")
+                        for tx in sync_state.get("modified", {}).get("transmitters", [])
+                    }
+                    transmitter_norad_ids.update(
+                        {
+                            tx.get("norad_id")
+                            for tx in sync_state.get("newly_added", {}).get("transmitters", [])
+                        }
+                    )
+                    transmitter_norad_ids.update(
+                        {
+                            tx.get("norad_id")
+                            for tx in sync_state.get("removed", {}).get("transmitters", [])
+                        }
+                    )
+                    transmitter_norad_ids = {nid for nid in transmitter_norad_ids if nid}
+
+                    transmitters_by_norad: Dict[int, List[Dict[str, Any]]] = {}
+                    if transmitter_norad_ids:
+                        for transmitter in transmitter_metadata_data:
+                            norad_id = transmitter.get("norad_cat_id")
+                            if norad_id in transmitter_norad_ids:
+                                normalized = dict(transmitter)
+                                if "id" not in normalized:
+                                    normalized["id"] = normalized.get("uuid")
+                                transmitters_by_norad.setdefault(norad_id, []).append(normalized)
+
+                    # Fire-and-forget notifications so cleanup doesn't block on tracker IPC.
+                    if satellite_norad_ids or transmitter_norad_ids:
+                        spawn(
+                            _notify_tracker_manager(
+                                satellite_norad_ids, transmitter_norad_ids, transmitters_by_norad
+                            )
+                        )
+            finally:
+                # Always close the session when you're done
+                await dbsession.close()

@@ -18,25 +18,29 @@
  */
 
 import React, { useEffect, useState } from 'react';
+import CapsButton from '../common/capsbutton.jsx';
 import { Box, Typography, CircularProgress, Alert, Link, Button } from '@mui/material';
 import { Lightbulb as LightbulbIcon, Info as InfoIcon } from '@mui/icons-material';
 import { useSocket } from '../common/socket.jsx';
+import { useTranslation } from 'react-i18next';
+import {formatLoraConfig} from '../../utils/lora-config.js';
 
 /**
  * DecoderConfigSuggestion component
  *
- * Displays suggested decoder configuration retrieved from gr-satellites database
- * when a transmitter is selected. Shows a summary of the recommended parameters
- * with attribution to Daniel Estévez's gr-satellites project.
+ * Displays the resolved decoder configuration for a selected transmitter.
+ * Satellite catalog settings are attributed when they supplied the values.
  *
  * @param {Object} props
- * @param {string} props.decoderType - The decoder type (gmsk, bpsk, afsk, etc.)
+ * @param {string} props.decoderType - The decoder type (gmsk, bpsk, aprs, etc.)
  * @param {Object} props.satellite - Satellite object with norad_id and name
  * @param {Object} props.transmitter - Transmitter object with baud, mode, description, etc.
  * @param {boolean} props.show - Whether to show the suggestion (when transmitter is selected)
  * @param {Function} props.onApply - Callback function to apply the configuration to the form
+ * @param {string} [props.applyLabel] - Optional label when the containing form has its own Apply button
  */
-export const DecoderConfigSuggestion = ({ decoderType, satellite, transmitter, show, onApply }) => {
+export const DecoderConfigSuggestion = ({ decoderType, satellite, transmitter, show, onApply, applyLabel }) => {
+    const { t } = useTranslation('common');
     const { socket } = useSocket();
     const [loading, setLoading] = useState(false);
     const [config, setConfig] = useState(null);
@@ -45,6 +49,12 @@ export const DecoderConfigSuggestion = ({ decoderType, satellite, transmitter, s
     // Use stable IDs instead of full objects in dependencies
     const satelliteId = satellite?.norad_id;
     const transmitterId = transmitter?.id;
+    const transmitterBaud = transmitter?.baud;
+    const transmitterDeviation = transmitter?.deviation;
+    const transmitterFraming = transmitter?.framing;
+    const transmitterMode = transmitter?.mode;
+    const transmitterDescription = transmitter?.description;
+    const transmitterLoraConfig = JSON.stringify(transmitter?.lora_config ?? null);
 
     useEffect(() => {
         // Only fetch if we should show and have required data
@@ -58,30 +68,30 @@ export const DecoderConfigSuggestion = ({ decoderType, satellite, transmitter, s
             setLoading(true);
             setError(null);
 
-            socket.emit(
-                'data_request',
-                'get-decoder-config',
-                {
-                    decoder_type: decoderType,
-                    satellite: satellite || undefined,
-                    transmitter: transmitter || undefined,
-                },
-                (response) => {
-                    console.log('[DecoderConfigSuggestion] Backend response:', response);
-                    setLoading(false);
-                    if (response.success) {
-                        console.log('[DecoderConfigSuggestion] Config data:', response.data);
-                        setConfig(response.data);
-                    } else {
-                        console.error('[DecoderConfigSuggestion] Error:', response.error);
-                        setError(response.error || 'Failed to fetch decoder configuration');
-                    }
-                }
-            );
+            socket.emit("api.call", {
+  cmd: 'get-decoder-config',
+  data: {
+    decoder_type: decoderType,
+    satellite: satellite || undefined,
+    transmitter: transmitter || undefined
+  }
+}, response => {
+  console.log('[DecoderConfigSuggestion] Backend response:', response);
+  setLoading(false);
+  if (response.success) {
+    console.log('[DecoderConfigSuggestion] Config data:', response.data);
+    setConfig(response.data);
+  } else {
+    console.error('[DecoderConfigSuggestion] Error:', response.error);
+    setError(response.error || 'Failed to fetch decoder configuration');
+  }
+});
         };
 
         fetchConfig();
-    }, [socket, decoderType, satelliteId, transmitterId, show]);
+    }, [socket, decoderType, satelliteId, transmitterId, transmitterBaud,
+        transmitterDeviation, transmitterFraming, transmitterMode, transmitterDescription,
+        transmitterLoraConfig, show]);
 
     const handleApply = () => {
         if (config && onApply) {
@@ -116,7 +126,7 @@ export const DecoderConfigSuggestion = ({ decoderType, satellite, transmitter, s
             >
                 <CircularProgress size={16} />
                 <Typography variant="body2" color="text.secondary">
-                    Loading decoder configuration...
+                    {t('decoder_config_suggestion.loading_decoder_configuration', { defaultValue: 'Loading decoder configuration...' })}
                 </Typography>
             </Box>
         );
@@ -146,12 +156,12 @@ export const DecoderConfigSuggestion = ({ decoderType, satellite, transmitter, s
             }
         }
 
-        // Deviation (FSK, GMSK, GFSK, AFSK)
+        // Deviation (FSK, GMSK, GFSK, APRS Bell 202 tones)
         if (config.deviation !== null && config.deviation !== undefined) {
             parts.push(`${config.deviation} Hz deviation`);
         }
 
-        // AF Carrier (AFSK specific)
+        // AF carrier (APRS Bell 202 specific)
         if (config.af_carrier) {
             parts.push(`${config.af_carrier} Hz carrier`);
         }
@@ -161,15 +171,8 @@ export const DecoderConfigSuggestion = ({ decoderType, satellite, transmitter, s
             parts.push('Differential');
         }
 
-        // LoRa specific
-        if (config.sf) {
-            parts.push(`SF${config.sf}`);
-        }
-        if (config.bw) {
-            parts.push(`BW${config.bw / 1000}k`);
-        }
-        if (config.cr) {
-            parts.push(`CR4/${config.cr + 4}`);
+        if (decoderType === 'lora') {
+            parts.push(formatLoraConfig(config));
         }
 
         return parts.join(' • ');
@@ -181,7 +184,18 @@ export const DecoderConfigSuggestion = ({ decoderType, satellite, transmitter, s
             case 'satellite_config':
                 return 'Configuration from satellite database';
             case 'transmitter_metadata':
-                return 'Configuration detected from transmitter metadata (mode, description, baud rate)';
+                if (decoderType === 'lora' && config.transmitter?.lora_config) {
+                    const supplied = Object.keys(config.transmitter.lora_config)
+                        .map((key) => ({
+                            sf: 'SF', bw: 'bandwidth', cr: 'coding rate', sync_word: 'sync word',
+                            preamble_len: 'preamble', ldro_mode: 'LDRO', implicit_header: 'header mode',
+                            payload_length: 'payload length', has_crc: 'CRC', invert_iq: 'IQ polarity',
+                        })[key] || key)
+                        .join(', ');
+                    const source = config.transmitter.source === 'tinygs' ? 'TinyGS' : 'Transmitter';
+                    return `${source} profile supplies ${supplied}; other settings use decoder defaults`;
+                }
+                return 'Configuration from transmitter settings and metadata';
             case 'smart_default':
                 return 'Configuration estimated using smart defaults based on decoder type and baud rate';
             case 'manual':
@@ -246,7 +260,7 @@ export const DecoderConfigSuggestion = ({ decoderType, satellite, transmitter, s
                             color: 'text.primary',
                         }}
                     >
-                        Suggested configuration for this satellite
+                        {t('decoder_config_suggestion.suggested_configuration_for_this_satellite', { defaultValue: 'Suggested configuration for this satellite' })}
                         {config.transmitter?.mode && ` (${config.transmitter.mode})`}
                     </Typography>
                     <Typography
@@ -261,7 +275,7 @@ export const DecoderConfigSuggestion = ({ decoderType, satellite, transmitter, s
                     </Typography>
                 </Box>
                 {onApply && (
-                    <Button
+                    <CapsButton
                         size="small"
                         variant="contained"
                         onClick={handleApply}
@@ -283,8 +297,8 @@ export const DecoderConfigSuggestion = ({ decoderType, satellite, transmitter, s
                             },
                         }}
                     >
-                        Apply
-                    </Button>
+                        {applyLabel || t('decoder_config_suggestion.apply', { defaultValue: 'Apply' })}
+                    </CapsButton>
                 )}
             </Box>
 
@@ -337,7 +351,7 @@ export const DecoderConfigSuggestion = ({ decoderType, satellite, transmitter, s
                                     },
                                 }}
                             >
-                                Daniel Estévez
+                                {t('decoder_config_suggestion.daniel_est_vez', { defaultValue: 'Daniel Estévez' })}
                             </Link>
                         </>
                     ) : (

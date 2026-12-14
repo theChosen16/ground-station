@@ -7,21 +7,23 @@ import {
 import Typography from '@mui/material/Typography';
 import {
     Box,
+    Button,
     FormControl,
     InputLabel,
+    Menu,
     MenuItem,
     Select,
     TextField,
-    Button,
-    ButtonGroup,
-    Menu,
     ListSubheader,
 } from "@mui/material";
 import ArrowDropDownIcon from '@mui/icons-material/ArrowDropDown';
+import NearMeIcon from '@mui/icons-material/NearMe';
 
-import { preciseHumanizeFrequency, getFrequencyBand } from "../common/common.jsx";
+import { getFrequencyBand } from "../common/common.jsx";
 import FrequencyDisplay from "./frequency-dial.jsx";
+import TransmitterTargetLabel from './transmitter-target-label.jsx';
 import { useTranslation } from 'react-i18next';
+import CapsButton from '../common/capsbutton.jsx';
 
 const FrequencyControlAccordion = ({
                                        expanded,
@@ -29,8 +31,7 @@ const FrequencyControlAccordion = ({
                                        centerFrequency,
                                        onCenterFrequencyChange,
                                        availableTransmitters,
-                                       getProperTransmitterId,
-                                       onTransmitterChange,
+                                       onGoToTransmitter,
                                        selectedOffsetMode,
                                        onOffsetModeChange,
                                        selectedOffsetValue,
@@ -38,28 +39,30 @@ const FrequencyControlAccordion = ({
                                        isRecording,
                                        selectedSDRId,
                                        isStreaming,
+                                       readOnly = false,
 }) => {
     const { t } = useTranslation('waterfall');
-    const [anchorEl, setAnchorEl] = React.useState(null);
-    const buttonGroupRef = React.useRef(null);
-    const open = Boolean(anchorEl);
-
-    const handleClick = (event) => {
-        setAnchorEl(buttonGroupRef.current);
-    };
-
-    const handleClose = () => {
-        setAnchorEl(null);
-    };
-
-    const handleMenuItemClick = (transmitterId) => {
-        onTransmitterChange({ target: { value: transmitterId } });
-        handleClose();
-    };
-
-    const selectedTransmitter = availableTransmitters.find(t => t.id === getProperTransmitterId());
-    // Check if we're playing back a SigMF recording
+    const [menuAnchor, setMenuAnchor] = React.useState(null);
+    const [offsetMenuOpen, setOffsetMenuOpen] = React.useState(false);
+    // Recording, playback, and continuous viewers cannot retune the receiver.
     const isPlayingback = selectedSDRId === 'sigmf-playback' && isStreaming;
+    const controlsDisabled = readOnly || isRecording || isPlayingback;
+    const menuOpen = Boolean(menuAnchor) && !controlsDisabled;
+
+    React.useEffect(() => {
+        // Menus live in portals and must also close when a session becomes read only.
+        if (controlsDisabled) {
+            setMenuAnchor(null);
+            setOffsetMenuOpen(false);
+        }
+    }, [controlsDisabled]);
+
+    const handleMenuItemClick = (transmitter) => {
+        if (controlsDisabled) return;
+        // Different targets can publish the same transmitter ID; use the exact menu choice.
+        onGoToTransmitter(transmitter);
+        setMenuAnchor(null);
+    };
 
     // Group transmitters by band
     const groupedTransmitters = React.useMemo(() => {
@@ -104,109 +107,36 @@ const FrequencyControlAccordion = ({
                         onChange={onCenterFrequencyChange}
                         size={"small"}
                         hideHzDigits={true}
-                        disabled={isRecording || isPlayingback}
+                        disabled={controlsDisabled}
                     />
                 </Box>
 
-                {/* Split Button - New UI */}
-                <Box sx={{ mt: 1, mb: 0 }}>
-                    <Typography variant="caption" sx={{ display: 'block', mb: 0.5, color: 'text.secondary' }}>
-                        {t('frequency.go_to_transmitter')}
-                    </Typography>
-                    <ButtonGroup
-                        ref={buttonGroupRef}
+                <Box sx={{ mt: 1.5 }}>
+                    <CapsButton
+                        id="go-to-transmitter-button"
                         variant="contained"
                         fullWidth
-                        disabled={isRecording || isPlayingback}
-                        sx={{
-                            '& .MuiButton-root': {
-                                textTransform: 'none',
-                                fontSize: '0.875rem'
-                            }
-                        }}
+                        disabled={controlsDisabled || availableTransmitters.length === 0}
+                        startIcon={<NearMeIcon />}
+                        endIcon={<ArrowDropDownIcon />}
+                        onClick={(event) => setMenuAnchor(event.currentTarget)}
+                        aria-haspopup="menu"
+                        aria-controls={menuOpen ? 'go-to-transmitter-menu' : undefined}
+                        aria-expanded={menuOpen ? 'true' : undefined}
+                        sx={{ py: 1, fontWeight: 700, letterSpacing: 0.5, justifyContent: 'space-between' }}
                     >
-                        <Button
-                            onClick={handleClick}
-                            sx={{
-                                justifyContent: 'flex-start',
-                                px: 2,
-                                flex: 1
-                            }}
-                        >
-                            {selectedTransmitter ? (
-                                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, width: '100%' }}>
-                                    <Box
-                                        sx={{
-                                            width: 8,
-                                            height: 8,
-                                            borderRadius: '50%',
-                                            backgroundColor: selectedTransmitter.alive ? '#4caf50' : '#f44336',
-                                            boxShadow: selectedTransmitter.alive
-                                                ? '0 0 6px rgba(76, 175, 80, 0.6)'
-                                                : '0 0 6px rgba(244, 67, 54, 0.6)',
-                                        }}
-                                    />
-                                    <Box sx={{ textAlign: 'left', overflow: 'hidden' }}>
-                                        <Box sx={{ fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                                            {selectedTransmitter.description}
-                                        </Box>
-                                        <Box sx={{ fontSize: '0.75rem', opacity: 0.8 }}>
-                                            {[selectedTransmitter.trackerLabel, preciseHumanizeFrequency(selectedTransmitter.downlink_low)]
-                                                .filter(Boolean)
-                                                .join(' • ')}
-                                        </Box>
-                                    </Box>
-                                </Box>
-                            ) : (
-                                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, width: '100%' }}>
-                                    <Box sx={{ width: 8, height: 8 }} />
-                                    <Box sx={{ textAlign: 'left', overflow: 'hidden' }}>
-                                        <Box sx={{ fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                                            {t('frequency.no_frequency_selected')}
-                                        </Box>
-                                        <Box sx={{ fontSize: '0.75rem', opacity: 0.8 }}>
-                                            Tune or pick one
-                                        </Box>
-                                    </Box>
-                                </Box>
-                            )}
-                        </Button>
-                        <Button
-                            size="small"
-                            onClick={handleClick}
-                            sx={{ px: 0.5, minWidth: '32px', width: '32px' }}
-                        >
-                            <ArrowDropDownIcon fontSize="small" />
-                        </Button>
-                    </ButtonGroup>
+                        {t('frequency.go_to_transmitter')}
+                    </CapsButton>
                     <Menu
-                        anchorEl={anchorEl}
-                        open={open}
-                        onClose={handleClose}
-                        anchorOrigin={{
-                            vertical: 'bottom',
-                            horizontal: 'left',
-                        }}
-                        transformOrigin={{
-                            vertical: 'top',
-                            horizontal: 'left',
-                        }}
-                        PaperProps={{
-                            sx: {
-                                maxHeight: 400,
-                                minWidth: 300,
-                            }
-                        }}
+                        id="go-to-transmitter-menu"
+                        anchorEl={menuAnchor}
+                        open={menuOpen}
+                        onClose={() => setMenuAnchor(null)}
+                        anchorOrigin={{ vertical: 'bottom', horizontal: 'left' }}
+                        transformOrigin={{ vertical: 'top', horizontal: 'left' }}
+                        MenuListProps={{ 'aria-labelledby': 'go-to-transmitter-button' }}
+                        PaperProps={{ sx: { maxHeight: 400, minWidth: menuAnchor?.clientWidth || 300 } }}
                     >
-                        <MenuItem onClick={() => handleMenuItemClick('none')} sx={{ fontSize: '0.875rem' }}>
-                            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                                <Box sx={{ width: 8, height: 8 }} />
-                                <Box>
-                                    <Box sx={{ fontWeight: 600 }}>{t('frequency.no_frequency_selected')}</Box>
-                                    <Box sx={{ fontSize: '0.75rem', color: 'text.secondary' }}>Manual control</Box>
-                                </Box>
-                            </Box>
-                        </MenuItem>
                         {groupedTransmitters.map(({ band, transmitters: groupTx }) => [
                             <ListSubheader key={`header-${band}`} sx={{ fontSize: '0.75rem', fontWeight: 'bold', lineHeight: '32px' }}>
                                 {band}
@@ -214,29 +144,34 @@ const FrequencyControlAccordion = ({
                             ...groupTx.map((transmitter) => (
                                 <MenuItem
                                     key={transmitter.uiId || transmitter.id}
-                                    onClick={() => handleMenuItemClick(transmitter.id)}
+                                    disabled={controlsDisabled}
+                                    onClick={() => handleMenuItemClick(transmitter)}
                                     sx={{ fontSize: '0.875rem', pl: 3 }}
                                 >
-                                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, width: '100%' }}>
                                         <Box
                                             sx={{
                                                 width: 8,
                                                 height: 8,
                                                 borderRadius: '50%',
-                                                backgroundColor: transmitter.alive ? '#4caf50' : '#f44336',
-                                                boxShadow: transmitter.alive
-                                                    ? '0 0 6px rgba(76, 175, 80, 0.6)'
-                                                    : '0 0 6px rgba(244, 67, 54, 0.6)',
+                                                backgroundColor: transmitter.alive ? 'success.main' : 'error.main',
+                                                boxShadow: (theme) => transmitter.alive
+                                                    ? `0 0 6px ${theme.palette.success.main}99`
+                                                    : `0 0 6px ${theme.palette.error.main}99`,
+                                                flexShrink: 0,
                                             }}
                                         />
-                                        <Box>
+                                        <Box sx={{ flex: 1, minWidth: 0 }}>
                                             <Box sx={{ fontWeight: 600 }}>{transmitter.description}</Box>
-                                            <Box sx={{ fontSize: '0.75rem', color: 'text.secondary' }}>
-                                                {[
-                                                    transmitter.trackerLabel || null,
-                                                    `Source: ${transmitter.source || 'Unknown'}`,
-                                                    preciseHumanizeFrequency(transmitter.downlink_low),
-                                                ].filter(Boolean).join(' • ')}
+                                            <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.6, mt: 0.3, minWidth: 0, whiteSpace: 'nowrap', fontSize: '0.75rem', color: 'text.secondary' }}>
+                                                <TransmitterTargetLabel transmitter={transmitter} sx={{ flexShrink: 0, maxWidth: '50%' }} />
+                                                <Box component="span" sx={{ flexShrink: 0 }}>•</Box>
+                                                <Box component="span" sx={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                                    {[
+                                                        `${(transmitter.downlink_low / 1e6).toFixed(6)} MHz (${transmitter.mode})`,
+                                                        transmitter.source || 'Unknown',
+                                                    ].filter(Boolean).join(' • ')}
+                                                </Box>
                                             </Box>
                                         </Box>
                                     </Box>
@@ -246,58 +181,8 @@ const FrequencyControlAccordion = ({
                     </Menu>
                 </Box>
 
-                {/* Original Dropdown - Commented Out */}
-                {/*
-                <FormControl disabled={isRecording || isPlayingback}
-                             sx={{minWidth: 200, marginTop: 1, marginBottom: 0}} fullWidth variant="outlined"
-                             size="small">
-                    <InputLabel htmlFor="transmitter-select">{t('frequency.go_to_transmitter')}</InputLabel>
-                    <Select
-                        id="transmitter-select"
-                        value={getProperTransmitterId()}
-                        onChange={onTransmitterChange}
-                        size="small">
-                        <MenuItem value="none" sx={{ fontSize: '0.875rem' }}>
-                            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                                <Box sx={{ width: 8, height: 8 }} />
-                                <Box>
-                                    <Box sx={{ fontWeight: 600 }}>{t('frequency.no_frequency_selected')}</Box>
-                                    <Box sx={{ fontSize: '0.75rem', color: 'text.secondary' }}>Manual control</Box>
-                                </Box>
-                            </Box>
-                        </MenuItem>
-                        <MenuItem value="" disabled>
-                            <em>{t('frequency.select_transmitter')}</em>
-                        </MenuItem>
-                        {availableTransmitters.map((transmitter) => {
-                            return <MenuItem value={transmitter.id} key={transmitter.id} sx={{ fontSize: '0.875rem' }}>
-                                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                                    <Box
-                                        sx={{
-                                            width: 8,
-                                            height: 8,
-                                            borderRadius: '50%',
-                                            backgroundColor: transmitter.alive ? '#4caf50' : '#f44336',
-                                            boxShadow: transmitter.alive
-                                                ? '0 0 6px rgba(76, 175, 80, 0.6)'
-                                                : '0 0 6px rgba(244, 67, 54, 0.6)',
-                                        }}
-                                    />
-                                    <Box>
-                                        <Box sx={{ fontWeight: 600 }}>{transmitter['description']}</Box>
-                                        <Box sx={{ fontSize: '0.75rem', color: 'text.secondary' }}>
-                                            {preciseHumanizeFrequency(transmitter['downlink_low'])}
-                                        </Box>
-                                    </Box>
-                                </Box>
-                            </MenuItem>;
-                        })}
-                    </Select>
-                </FormControl>
-                */}
-
                 <FormControl
-                    disabled={isRecording || isPlayingback}
+                    disabled={controlsDisabled}
                     sx={{minWidth: 200, marginTop: 1, marginBottom: 0}}
                     fullWidth
                     variant="outlined"
@@ -305,6 +190,9 @@ const FrequencyControlAccordion = ({
                     <InputLabel htmlFor="frequency-offset-select">{t('frequency.frequency_offset')}</InputLabel>
                     <Select
                         id="frequency-offset-select"
+                        open={offsetMenuOpen && !controlsDisabled}
+                        onOpen={() => setOffsetMenuOpen(true)}
+                        onClose={() => setOffsetMenuOpen(false)}
                         value={selectedOffsetMode || "none"}
                         onChange={onOffsetModeChange}
                         label={t('frequency.frequency_offset')}
@@ -318,7 +206,7 @@ const FrequencyControlAccordion = ({
                         <MenuItem value="manual" sx={{ fontSize: '0.875rem' }}>
                             <Box>
                                 <Box sx={{ fontWeight: 600 }}>{t('frequency.manual')}</Box>
-                                <Box sx={{ fontSize: '0.75rem', color: 'text.secondary' }}>Custom value</Box>
+                                <Box sx={{ fontSize: '0.75rem', color: 'text.secondary' }}>{t('settings_frequency.custom_value', { defaultValue: 'Custom value' })}</Box>
                             </Box>
                         </MenuItem>
                         <MenuItem value="" disabled>
@@ -363,11 +251,11 @@ const FrequencyControlAccordion = ({
                     </Select>
                 </FormControl>
 
-                <FormControl disabled={selectedOffsetMode !== "manual" || isRecording || isPlayingback} sx={{minWidth: 200, marginTop: 1}}
+                <FormControl disabled={selectedOffsetMode !== "manual" || controlsDisabled} sx={{minWidth: 200, marginTop: 1}}
                              fullWidth variant="outlined"
                              size="small">
                     <TextField
-                        disabled={selectedOffsetMode !== "manual" || isRecording || isPlayingback}
+                        disabled={selectedOffsetMode !== "manual" || controlsDisabled}
                         label={t('frequency.manual_offset_hz')}
                         value={selectedOffsetValue}
                         variant="outlined"
@@ -394,15 +282,15 @@ function areFrequencyControlAccordionPropsEqual(prevProps, nextProps) {
         prevProps.centerFrequency === nextProps.centerFrequency &&
         prevProps.onCenterFrequencyChange === nextProps.onCenterFrequencyChange &&
         prevProps.availableTransmitters === nextProps.availableTransmitters &&
-        prevProps.getProperTransmitterId === nextProps.getProperTransmitterId &&
-        prevProps.onTransmitterChange === nextProps.onTransmitterChange &&
+        prevProps.onGoToTransmitter === nextProps.onGoToTransmitter &&
         prevProps.selectedOffsetMode === nextProps.selectedOffsetMode &&
         prevProps.onOffsetModeChange === nextProps.onOffsetModeChange &&
         prevProps.selectedOffsetValue === nextProps.selectedOffsetValue &&
         prevProps.onOffsetValueChange === nextProps.onOffsetValueChange &&
         prevProps.isRecording === nextProps.isRecording &&
         prevProps.selectedSDRId === nextProps.selectedSDRId &&
-        prevProps.isStreaming === nextProps.isStreaming
+        prevProps.isStreaming === nextProps.isStreaming &&
+        prevProps.readOnly === nextProps.readOnly
     );
 }
 

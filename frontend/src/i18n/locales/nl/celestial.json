@@ -1,0 +1,883 @@
+{
+  "common": {
+    "body": "Lichaam",
+    "mission": "Missie",
+    "error": "Fout",
+    "stale": "Muf",
+    "ok": "OK",
+    "yes": "Ja",
+    "no": "Nee",
+    "unknown": "Onbekend",
+    "never": "Nooit",
+    "loading": "Laden..."
+  },
+  "units": {
+    "deg": "gr",
+    "au": "AU",
+    "km_per_s": "km/sec",
+    "min": "min"
+  },
+  "errors": {
+    "unknown_error": "Onbekende fout"
+  },
+  "statusbar": {
+    "planets": "Planeten",
+    "moons": "Manen",
+    "tracked": "Bijgehouden"
+  },
+  "toolbar": {
+    "fit_all": "Past allemaal",
+    "zoom_in": "Inzoomen",
+    "zoom_out": "Uitzoomen",
+    "reset_zoom": "Zoom opnieuw instellen",
+    "center_on_sun": "Centrum op zo",
+    "refresh_scene": "Vernieuw de hemelse scène",
+    "show_labels": "Labels tonen",
+    "scroll_left": "Werkbalk naar links schuiven",
+    "scroll_right": "Werkbalk naar rechts schuiven",
+    "layout_options": "Indelingsopties",
+    "table_settings": "Tafelinstellingen",
+    "go_fullscreen": "Ga naar volledig scherm",
+    "exit_fullscreen": "Volledig scherm afsluiten"
+  },
+  "main_layout": {
+    "planetarium_title": "Planetarium",
+    "solar_system_layout_title": "Indeling van het zonnestelsel",
+    "monitored_title": "Gecontroleerde hemel",
+    "loading": "Laden...",
+    "loading_planetarium_vectors": "Planetariumvectoren laden...",
+    "loading_solar_vectors": "Zonnestelselvectoren laden...",
+    "updating": "Updaten..."
+  },
+  "layout_options": {
+    "title": "Opties voor lay-out van het zonnestelsel",
+    "apply": "Toepassen",
+    "reset_defaults": "Standaardwaarden opnieuw instellen",
+    "view_mode": {
+      "title": "Bekijk modus",
+      "subtitle": "Kies de primaire hemelse visualisatie voor dit eiland.",
+      "label": "Weergave",
+      "solar_system": "Zonnestelsel",
+      "planetarium": "Planetarium"
+    },
+    "map_interaction": {
+      "title": "Kaartinteractie",
+      "solar_subtitle": "Schakel gebarengestuurd pannen en zoomen in op de kaart van het zonnestelsel.",
+      "planetarium_subtitle": "Schakel gebarengestuurd pannen en zoomen in de viewport van het planetarium in."
+    },
+    "sections": {
+      "solar_scene_elements": {
+        "title": "Scène-elementen",
+        "subtitle": "Primaire zonnestelsellagen en labels."
+      },
+      "solar_tracked_targets": {
+        "title": "Gevolgde doelen",
+        "subtitle": "Gevolgde objecten en hun baan/label-overlays."
+      },
+      "solar_astronomy_background": {
+        "title": "Astronomie Achtergrond",
+        "subtitle": "Referentielagen achter de kaart."
+      },
+      "solar_guides_and_metadata": {
+        "title": "Gidsen en metadata",
+        "subtitle": "Contextuele markeringen, labels en scènemetagegevens."
+      },
+      "planetarium_sky_layers": {
+        "title": "Luchtlagen",
+        "subtitle": "Primaire overlays voor de viewport van het planetarium."
+      },
+      "planetarium_target_overlays": {
+        "title": "Doeloverlays",
+        "subtitle": "Volgoverlays en labels voor planeten en doelen."
+      }
+    },
+    "options": {
+      "enable_map_dragging": {
+        "label": "Schakel kaartslepen in",
+        "description": "Sta panning door klikken en slepen op de kaart toe. Wanneer uitgeschakeld, gebruik de bedieningselementen."
+      },
+      "enable_map_zooming": {
+        "label": "Schakel kaartzoomen in",
+        "description": "Sta wiel- en knijpzoomgebaren toe. Wanneer uitgeschakeld, gebruik dan de zoomknoppen."
+      },
+      "show_grid": {
+        "label": "Raster tonen",
+        "description": "Geef een referentieraster weer voor een snelle ruimtelijke oriëntatie."
+      },
+      "show_planets": {
+        "label": "Planeten tonen",
+        "description": "Geef planeten en grote lichamen van het zonnestelsel weer in de viewport."
+      },
+      "show_planet_labels": {
+        "label": "Toon planeetlabels",
+        "description": "Toon lichaamsnamen naast zichtbare planeten."
+      },
+      "show_planet_labels_for_planetarium": {
+        "description": "Toon labels voor planetaire lichamen."
+      },
+      "show_planet_orbits": {
+        "label": "Toon planeetbanen",
+        "description": "Teken orbitale ringen/paden voor de context van planetaire beweging."
+      },
+      "show_tracked_objects": {
+        "label": "Toon gevolgde objecten",
+        "description": "Geef momenteel gevolgde missie-/lichaamsmarkeringen weer."
+      },
+      "show_tracked_orbits": {
+        "label": "Toon gevolgde banen",
+        "description": "Overlay bemonsterde trajectpaden voor gevolgde doelen."
+      },
+      "show_tracked_labels": {
+        "label": "Toon bijgehouden labels",
+        "description": "Toon labels en telemetriecontext voor gevolgde doelen."
+      },
+      "show_bright_star_field": {
+        "label": "Toon helder sterrenveld",
+        "description": "Render een vector-ecliptische projectie uit de Bright Star Catalog."
+      },
+      "show_asteroid_zones": {
+        "label": "Toon asteroïdezones",
+        "description": "Geef belangrijke overlays van asteroïdengordelgebieden weer."
+      },
+      "show_asteroid_zone_labels": {
+        "label": "Toon asteroïdezonelabels",
+        "description": "Annoteer asteroïdegebieden met zonenamen."
+      },
+      "show_resonance_markers": {
+        "label": "Toon resonantiemarkeringen",
+        "description": "Geef de belangrijkste referentiemarkeringen voor orbitale resonantie weer."
+      },
+      "show_epoch_label": {
+        "label": "Toon tijdperklabel",
+        "description": "Toon de tijdstempel van de scène die wordt gebruikt voor de huidige posities."
+      },
+      "show_scale_label": {
+        "label": "Toon schaallabel",
+        "description": "Toon de huidige afstandsschaalreferentie van het kijkvenster."
+      },
+      "show_gesture_hint": {
+        "label": "Gebaarhint tonen",
+        "description": "Toon een korte hulphint voor kaartinteractiebedieningen."
+      },
+      "show_sky_grid": {
+        "label": "Toon luchtraster",
+        "description": "Teken azimut-/elevatierichtlijnen."
+      },
+      "show_horizon_compass": {
+        "label": "Toon horizonkompas",
+        "description": "Teken de horizonlijn met N/E/S/W-tekens."
+      },
+      "show_star_field": {
+        "label": "Toon sterrenveld",
+        "description": "Render heldere sterren uit de geladen hemelcatalogus."
+      },
+      "show_star_names": {
+        "label": "Toon sternamen",
+        "description": "Label helder genoemde sterren wanneer zoom dit toelaat."
+      },
+      "show_constellation_labels": {
+        "label": "Toon sterrenbeeldlabels",
+        "description": "Geef sterrenbeeldnamen weer op de hemelachtergrond."
+      },
+      "show_pass_curves": {
+        "label": "Laat pascurven zien",
+        "description": "Teken voorspelde passbogen voor zichtbare doelen."
+      },
+      "show_target_labels": {
+        "label": "Doellabels tonen",
+        "description": "Toon labels voor gevolgde doelen."
+      },
+      "show_rotator_crosshair": {
+        "label": "Laat het rotatorkruis zien",
+        "description": "Geef het dradenkruis van de live rotator weer, indien beschikbaar."
+      },
+      "show_hud_labels": {
+        "label": "HUD-labels tonen",
+        "description": "Toon uitlezingen van viewport en waarnemer/tijdstempel."
+      },
+      "show_unfocused_labels": {
+        "label": "Labels van niet-geselecteerde objecten tonen",
+        "description": "Toont labels van objecten die niet zijn geselecteerd."
+      }
+    }
+  },
+  "topbar": {
+    "projection": {
+      "past": "Verleden",
+      "future": "Toekomst",
+      "now": "Nu"
+    },
+    "actions": {
+      "manage": "Beheren",
+      "refresh": "Vernieuwen",
+      "refresh_all": "Alles vernieuwen",
+      "enable_target": "Doel inschakelen",
+      "disable_target": "Doel uitschakelen",
+      "clear_color": "Duidelijk"
+    },
+    "dialogs": {
+      "add_title": "Voeg bewaakt hemeldoel toe",
+      "manage_title": "Beheer bewaakte hemeldoelen",
+      "delete_title": "Verwijder het bewaakte doel",
+      "edit_title": "Bewerk het bewaakte hemeldoel"
+    },
+    "fields": {
+      "target_type": "Doeltype",
+      "mission_spacecraft": "Missie / ruimtevaartuig",
+      "solar_body": "Zonnelichaam",
+      "target": "Doel",
+      "target_placeholder": "Typ opdracht of kies uit catalogus",
+      "target_body": "Doellichaam",
+      "horizons_command": "Horizon Commando",
+      "display_name": "Weergavenaam",
+      "color": "Kleur",
+      "color_placeholder": "#06D6A0",
+      "pick_color": "Kies kleur",
+      "parent": "Bovenliggend object"
+    },
+    "helper": {
+      "using_static_catalog": "Statische catalogusinvoer gebruiken.",
+      "using_exact_command": "Met behulp van de exacte Horizons-opdracht.",
+      "selected_mission_not_active": "Geselecteerde missie is niet actief; Horizons-gegevens zijn mogelijk beperkt.",
+      "loading_spacecraft_catalog": "Ruimtevaartuigcatalogus laden...",
+      "loading_body_catalog": "Carrosseriecatalogus laden..."
+    },
+    "labels": {
+      "already_monitored": "Al gemonitord",
+      "static_body": "Statisch lichaam"
+    },
+    "table": {
+      "type": "Type",
+      "mission": "Missie",
+      "last_refresh": "Laatste vernieuwing"
+    },
+    "delete": {
+      "confirm": "Weet u zeker dat u dit bewaakte doel wilt verwijderen?",
+      "unknown_target": "Onbekend doelwit"
+    },
+    "empty": {
+      "no_targets": "Nog geen gemonitorde hemeldoelen."
+    },
+    "errors": {
+      "failed_load_spacecraft_catalog": "Kan ruimtevaartuigcatalogus niet laden.",
+      "failed_load_body_catalog": "Kan hemellichamencatalogus niet laden.",
+      "socket_unavailable": "Er is geen stopcontactaansluiting beschikbaar.",
+      "display_name_command_required": "Weergavenaam en opdracht zijn vereist.",
+      "command_already_monitored": "Deze opdracht staat al in de gecontroleerde lijst.",
+      "select_body_target": "Selecteer een lichaamsdoel.",
+      "body_already_monitored": "Deze instantie staat al in de gecontroleerde lijst.",
+      "display_name_required": "Weergavenaam is vereist.",
+      "command_required_for_mission": "Commando is vereist voor missiedoelen.",
+      "body_required_for_body_target": "Lichaamsdoel is vereist voor lichaamsdoelen.",
+      "invalid_hex_color": "De kleur moet een geldige hexadecimale waarde zijn, zoals #1A2B3C.",
+      "failed_update_target": "Kan het bewaakte doel niet updaten."
+    },
+    "feedback": {
+      "added_mission": "\"{{name}}\" toegevoegd met behulp van de opdracht \"{{command}}\".",
+      "added_body": "Lichaamsdoel \"{{name}}\" toegevoegd."
+    },
+    "mission_status": {
+      "active": "Actief",
+      "completed": "Voltooid",
+      "failed": "Mislukt"
+    },
+    "fallback": {
+      "target": "doel"
+    }
+  },
+  "passes": {
+    "title": "Hemelse passen",
+    "count_label_single": "doorgang ",
+    "count_label_plural": "gaat voorbij",
+    "table_settings": "Tafelinstellingen",
+    "refresh": "Verversingspassen",
+    "timeline_default_target_name": "Hemels doelwit",
+    "status": {
+      "visible": "Zichtbaar",
+      "passed": "Geslaagd",
+      "upcoming": "Aankomend",
+      "projection_expired": "Projectie verlopen"
+    },
+    "columns": {
+      "status": "Status",
+      "name": "Naam",
+      "type": "Type",
+      "peak_elevation": "Piekhoogte",
+      "progress": "Voortgang",
+      "duration": "Duur",
+      "start": "Begin",
+      "end": "Einde",
+      "start_azimuth": "Begin met Azimut",
+      "end_azimuth": "Einde Azimut",
+      "peak_azimuth": "Piek Azimut",
+      "cache": "Cache",
+      "stale": "Muf",
+      "source": "Bron",
+      "current_elevation": "Huidige verhoging"
+    },
+    "summary": {
+      "start": "Begin",
+      "end": "Einde"
+    },
+    "quick_filters": {
+      "all_tooltip": "Alle passen (Alt+1)",
+      "all_aria": "Alle passen",
+      "all_short": "Alle",
+      "live_tooltip": "Live passen (Alt+2)",
+      "live_aria": "Levende passen",
+      "live_short": "Live",
+      "next_30_tooltip": "Live of volgende 30 minuten (Alt+3)",
+      "next_30_aria": "Volgende 30 minuten",
+      "next_30_short": "Volgende 30 meter",
+      "highest_elevation_tooltip": "Hoogste hoogte eerst (Alt+4)",
+      "highest_elevation_aria": "Hoogste hoogte eerst",
+      "high_el_short": "Hoge El"
+    },
+    "settings": {
+      "title": "Celestial Passes-tabelinstellingen",
+      "rows_per_page": "Rijen per pagina",
+      "reset_values": "Waarden opnieuw instellen",
+      "close": "Dichtbij",
+      "categories": {
+        "basic": "Basis",
+        "time": "Tijd",
+        "metrics": "Statistieken",
+        "source": "Bron"
+      }
+    },
+    "projection_limit": "Projectiegrens",
+    "projection_expired": "Projectie verlopen",
+    "projection_time_remaining": "Resterende tijd tot de projectiegrens",
+    "projection_window_progress": "Voortgang van projectievenster"
+  },
+  "monitored": {
+    "no_color": "Geen kleur",
+    "columns": {
+      "name": "Naam",
+      "type": "Type",
+      "target_id": "Doel-ID",
+      "source": "Bron",
+      "source_mode": "Bronmodus",
+      "elevation": "Hoogte (graden)",
+      "azimuth": "Azimut (graden)",
+      "distance_from_sun_au": "Afstand vanaf de zon (AU)",
+      "speed_km_s": "Snelheid (km/s)",
+      "light_time_min": "Lichttijd (min)",
+      "last_refresh": "Laatste vernieuwing",
+      "refresh_age": "Ververs de leeftijd",
+      "projection_span": "Projectiebereik",
+      "cache": "Cache",
+      "stale": "Muf",
+      "samples": "Monsters",
+      "last_error": "Laatste fout"
+    },
+    "settings": {
+      "title": "Bewaakte hemeltafelinstellingen",
+      "rows_per_page": "Rijen per pagina",
+      "reset_values": "Waarden opnieuw instellen",
+      "close": "Dichtbij",
+      "categories": {
+        "identity": "Identiteit",
+        "state": "Staat",
+        "metrics": "Statistieken",
+        "projection": "Projectie"
+      }
+    },
+    "summary": {
+      "source": "Bron",
+      "mode": "Modus"
+    },
+    "projection": {
+      "title": "Tijdprojectie",
+      "edit_title": "Projectie bewerken",
+      "description": "Kies hoe ver vóór en ná nu wordt berekend.",
+      "exact_settings": "Nauwkeurige instellingen",
+      "past": "Verleden duur",
+      "future": "Toekomstige duur",
+      "step": "Monsterinterval",
+      "help": "Kleinere intervallen geven dichtere sporen. Zeer lange vensters zijn beperkt tot 1.000 monsters."
+    }
+  },
+  "info": {
+    "title": "Hemelse informatie",
+    "empty_hint": "Selecteer een lichaam of missie uit Monitored Celestial of Celestial Passes.",
+    "edit_transmitters": "Zenders bewerken",
+    "no_upcoming_pass": "Geen komende pas",
+    "status": {
+      "visible": "Zichtbaar",
+      "below_horizon": "Onder de Horizon"
+    },
+    "sections": {
+      "earth_relative": "Ten opzichte van de aarde",
+      "pass_window": "Passeer venster",
+      "data_source": "Gegevensbron"
+    },
+    "metrics": {
+      "target_type": "Doeltype",
+      "body_id": "Lichaams-ID",
+      "mission_command": "Missie Commando",
+      "elevation": "Hoogte",
+      "azimuth": "Azimut",
+      "distance_from_sun_au": "Afstand vanaf zon",
+      "distance_from_sun_km": "Afstand vanaf de zon (km)",
+      "speed": "Heliocentrische snelheid",
+      "light_time": "Lichttijd vanaf de zon",
+      "distance_from_earth": "Afstand vanaf de aarde",
+      "relative_speed": "Relatieve snelheid",
+      "range_rate": "Radiale snelheid",
+      "motion": "Beweging",
+      "one_way_light_time": "Enkele lichttijd",
+      "round_trip_light_time": "Lichttijd heen en terug",
+      "doppler_per_ghz": "Doppler per GHz",
+      "closest_approach": "Dichtste nadering in venster",
+      "closest_approach_time": "Tijd van dichtste nadering",
+      "total_passes": "Totaal aantal passen",
+      "active_pass": "Actieve pas",
+      "active_since": "Actief sinds",
+      "next_start": "Volgende begin",
+      "ends": "Eindigt",
+      "next_peak": "Volgende piek",
+      "source": "Bron",
+      "cache": "Cache",
+      "stale": "Muf",
+      "last_refresh": "Laatste vernieuwing"
+    },
+    "motion": {
+      "approaching": "Nadert",
+      "receding": "Verwijdert zich",
+      "steady": "Vrijwel stabiel"
+    }
+  },
+  "context": {
+    "copy_body_id": "Kopieer de body-ID",
+    "copy_mission_command": "Kopieer het missiecommando",
+    "copy_target_key": "Kopieer de doelsleutel",
+    "copy_target_summary": "Kopieer de doelsamenvatting",
+    "copy_pass_summary": "Kopieer het pasoverzicht"
+  },
+  "time": {
+    "relative": {
+      "in_less_than_minute": "binnen <1m",
+      "less_than_minute_ago": "<1m geleden",
+      "in_minutes": "over {{count}}m",
+      "minutes_ago": "{{count}}m geleden",
+      "in_hours": "over {{count}}u",
+      "hours_ago": "{{count}}u geleden",
+      "in_days": "over {{count}}d",
+      "days_ago": "{{count}}d geleden"
+    },
+    "duration": {
+      "minutes_seconds": "{{minutes}}m {{seconds}}s"
+    },
+    "age": {
+      "seconds": "{{count}}s",
+      "minutes": "{{count}}m",
+      "hours": "{{count}}u",
+      "days": "{{count}}d"
+    },
+    "projection_span": "{{past}}u / {{future}}u @ {{step}}m"
+  },
+  "canvas": {
+    "solar": {
+      "anchor_sun": "Zon",
+      "anchor_earth": "Aarde",
+      "anchor_galactic_center": "Galactisch Centrum",
+      "anchor_galactic_center_short": "Galactische Ctr",
+      "no_epoch": "Geen tijdperk",
+      "epoch": "Tijdperk: {{timestamp}}",
+      "scale": "Schaal: {{value}} / vierkant",
+      "touch_pan": "2-vingerpan",
+      "touch_pan_zoom": "Pannen/zoomen met 2 vingers",
+      "touch_pinch_zoom": "knijpzoom",
+      "mouse_drag": "sleuren",
+      "mouse_wheel": "wiel",
+      "mouse_drag_plus_wheel": "slepen + wiel",
+      "gesture_hint": "Aanraken: {{touch}} | Muis: {{mouse}}",
+      "gesture_disabled": "Kaartgebaren uitgeschakeld; werkbalkbesturingselementen gebruiken."
+    },
+    "planetarium": {
+      "aria_label": "Planetarium-hemelkaart",
+      "configure_location": "Configureer een grondstationlocatie om de lokale lucht weer te geven.",
+      "fallback_target": "Doel",
+      "target_below_horizon": "Doel onder de horizon",
+      "hud_view_label": "Az {{az}} / El {{el}} / FOV {{fov}}",
+      "cardinal": {
+        "north": "N",
+        "east": "E",
+        "south": "S",
+        "west": "W"
+      }
+    },
+    "moon_phase": {
+      "new_moon": "Nieuwe maan",
+      "waxing_crescent": "Wassende maansikkel",
+      "first_quarter": "Eerste kwartier",
+      "waxing_gibbous": "Wassende maan",
+      "full_moon": "Volle maan",
+      "waning_gibbous": "Afnemende maan",
+      "last_quarter": "Laatste kwartier",
+      "waning_crescent": "Afnemende maansikkel",
+      "fallback": "Maanfase",
+      "description": "{{label}}, {{percent}}% verlicht"
+    }
+  },
+  "admin": {
+    "common": {
+      "no_backend_connection": "Geen actieve backendverbinding.",
+      "unknown_error": "Onbekende fout",
+      "unknown_target": "Onbekend doel",
+      "not_available": "N.v.t.",
+      "cancel": "Annuleren",
+      "save": "Opslaan",
+      "command_failed": "Opdracht {{command}} mislukt."
+    },
+    "ephemeris": {
+      "title": "Hemelefemeriden synchroniseren",
+      "subtitle": "Hemelvectoren vernieuwen vanuit {{provider}}.",
+      "actions": {
+        "synchronize_now": "Nu synchroniseren",
+        "prune_expired": "Verlopen geschiedenis opschonen"
+      },
+      "labels": {
+        "status": "Status",
+        "last_update": "Laatst bijgewerkt: {{value}}",
+        "synchronization_progress": "Synchronisatievoortgang",
+        "cache_freshness": "Cacheversheid",
+        "preparing": "Voorbereiden…",
+        "output": "Uitvoer:",
+        "cause": "Oorzaak:",
+        "next_connection_attempt": "Volgende verbindingspoging:",
+        "last_failed_attempt": "Laatste mislukte poging:",
+        "failed_targets_one": "Gefaalde doelen ({{count}})",
+        "failed_targets_other": "Gefaalde doelen ({{count}})",
+        "provider_fetched": "Opgehaald bij provider: {{count}}",
+        "cache_reused": "Cache hergebruikt: {{count}}",
+        "stale_fallback": "Verouderde terugvalwaarde: {{count}}"
+      },
+      "status": {
+        "running": "Bezig",
+        "completed": "Voltooid",
+        "action_required": "Actie vereist",
+        "idle": "Inactief"
+      },
+      "periodic": {
+        "disabled": "Uitgeschakeld",
+        "enabled": "Ingeschakeld",
+        "title": "Periodieke synchronisatie",
+        "interval": "Interval",
+        "every_minutes_one": "Elke {{count}} minuut",
+        "every_minutes_other": "Elke {{count}} minuten",
+        "past_projection": "Verleden projectie",
+        "hours_one": "{{count}} uur",
+        "hours_other": "{{count}} uur",
+        "next_cache_expiry": "Volgende cache-verloop",
+        "last_failure": "Laatste fout",
+        "effective_projection": "Werkzame projectie",
+        "next_provider_refresh": "Volgende providerverversing",
+        "next_scheduler_run": "Volgende plannercontrole"
+      },
+      "output": {
+        "processed_target": "{{target}} verwerkt ({{processed}}/{{total}})",
+        "processing_target": "{{target}} wordt verwerkt ({{processed}}/{{total}})",
+        "preparing_sync": "Voorbereiden van de synchronisatie van hemellichaam-efemeriden…",
+        "stopped_with_errors": "Synchronisatie gestopt met fouten. Zie details hieronder.",
+        "cache_ready": "Ephemeridencache is gereed.",
+        "using_cached_data": "Gebruikt gecachete efemeriden zolang Horizons niet beschikbaar is.",
+        "ready": "Klaar om efemeriden te synchroniseren.",
+        "pruned_one": "{{count}} verlopen snapshot verwijderd.",
+        "pruned_other": "{{count}} verlopen snapshots verwijderd."
+      },
+      "horizons_unavailable": {
+        "title": "NASA JPL Horizons is niet beschikbaar",
+        "detail": "{{cause}} Opgeslagen gegevens blijven beschikbaar. Volgende automatische test: {{value}}."
+      },
+      "metrics": {
+        "stored_snapshots": "Opgeslagen snapshots",
+        "targets_one": "{{count}} doel",
+        "targets_other": "{{count}} doelen",
+        "fresh_snapshots": "Verse snapshots",
+        "newest": "Nieuwste: {{value}}",
+        "expired_snapshots": "Verlopen snapshots",
+        "with_errors_one": "{{count}} met fouten",
+        "with_errors_other": "{{count}} met fouten",
+        "ready_targets": "Gereede doelen",
+        "refresh_due_one": "{{count}} verversing nodig",
+        "refresh_due_other": "{{count}} verversingen nodig"
+      },
+      "targets": {
+        "title": "Inspectie van doelcache"
+      },
+      "failure": {
+        "default_summary": "De synchronisatie van de efemeriden kon niet worden voltooid.",
+        "count_summary": "{{refreshed}} van {{total}} doelen ververst; {{failed}} mislukt. Bestaande opgeslagen snapshots bleven behouden.",
+        "connection_title": "NASA JPL Horizons was niet bereikbaar",
+        "incomplete_title": "Synchronisatie van efemeriden onvolledig",
+        "reasons": {
+          "default": "NASA JPL Horizons kon het verzoek niet afhandelen.",
+          "unavailable": "NASA JPL Horizons is tijdelijk niet beschikbaar.",
+          "connect_timeout": "De verbinding met NASA JPL Horizons liep op tijd uit.",
+          "read_timeout": "NASA JPL Horizons reageerde niet voordat het verzoek verliep.",
+          "dns_failure": "De backend kon ssd.jpl.nasa.gov niet oplossen.",
+          "connection_failure": "De backend kon geen netwerkverbinding met ssd.jpl.nasa.gov maken.",
+          "tls_failure": "De beveiligde verbinding met NASA JPL Horizons kon niet worden opgezet.",
+          "rate_limited": "NASA JPL Horizons beperkt tijdelijk verzoeken.",
+          "server_error": "NASA JPL Horizons gaf een serverfout.",
+          "invalid_response": "NASA JPL Horizons gaf een ongeldige respons.",
+          "invalid_target": "Een of meer doelen hebben geen geldige Horizons-opdracht.",
+          "target_error": "NASA JPL Horizons leverde geen bruikbare efemeriden voor een of meer doelen."
+        }
+      }
+    },
+    "catalog": {
+      "custom": "Aangepast doel",
+      "columns": {
+        "name": "Naam",
+        "type": "Type",
+        "agency_parent": "Agentschap / Hoofdlichaam",
+        "status": "Status",
+        "catalog_status": "Catalogusstatus",
+        "identifier": "Horizons-opdracht / ID",
+        "monitoring": "Volgstatus",
+        "actions": "Acties"
+      },
+      "monitoring": {
+        "monitored": "Gevolgd",
+        "enabled": "Ingeschakeld",
+        "disabled": "Uitgeschakeld",
+        "not_monitored": "Niet gevolgd"
+      },
+      "actions": {
+        "working": "Bezig…",
+        "monitor": "Volgen",
+        "monitor_target": "{{name}} volgen",
+        "unmonitor": "Stoppen met volgen",
+        "unmonitor_target": "Stoppen met volgen van {{name}}"
+      },
+      "filters": {
+        "catalog": "Catalogus",
+        "all_entries": "Alle vermeldingen",
+        "solar_bodies": "Zonnestelsellichamen",
+        "spacecraft": "Ruimtesondes",
+        "status": "Status",
+        "all_statuses": "Alle statussen",
+        "monitoring": "Volgstatus",
+        "all_monitoring": "Alle volgstatussen",
+        "monitored": "Gevolgd",
+        "enabled": "Ingeschakeld",
+        "disabled": "Uitgeschakeld",
+        "not_monitored": "Niet gevolgd",
+        "clear_search": "Zoekopdracht wissen",
+        "clear_all": "Alles wissen",
+        "results_one": "{{count}} resultaat",
+        "results_other": "{{count}} resultaten",
+        "search": "Catalogus doorzoeken"
+      },
+      "empty": "Geen catalogusvermeldingen passen bij de filters.",
+      "info": {
+        "title": "Hemelcatalogus",
+        "description": "Bekijk zonnestelsellichamen en ruimtesondes en kies wat u wilt volgen."
+      },
+      "confirm": {
+        "title": "Stoppen met volgen bevestigen",
+        "question": "Stoppen met het volgen van {{target}}?",
+        "this_target": "dit doel",
+        "description": "Het doel verdwijnt uit de zonnestelselweergave en kan later opnieuw worden gevolgd."
+      },
+      "bodies": {
+        "earth": "Aarde",
+        "sun": "Zon",
+        "moon": "Maan",
+        "mercury": "Mercurius",
+        "venus": "Venus",
+        "mars": "Mars",
+        "ceres": "Ceres",
+        "jupiter": "Jupiter",
+        "io": "Io",
+        "europa": "Europa",
+        "ganymede": "Ganymedes",
+        "callisto": "Callisto",
+        "saturn": "Saturnus",
+        "enceladus": "Enceladus",
+        "rhea": "Rhea",
+        "titan": "Titan",
+        "iapetus": "Iapetus",
+        "uranus": "Uranus",
+        "miranda": "Miranda",
+        "ariel": "Ariel",
+        "umbriel": "Umbriel",
+        "titania": "Titania",
+        "oberon": "Oberon",
+        "neptune": "Neptunus",
+        "triton": "Triton",
+        "nereid": "Nereïde",
+        "proteus": "Proteus",
+        "pluto": "Pluto",
+        "charon": "Charon",
+        "haumea": "Haumea",
+        "makemake": "Makemake",
+        "eris": "Eris"
+      },
+      "parent_sun": "Zon",
+      "status": {
+        "active": "Actief",
+        "completed": "Voltooid",
+        "custom": "Aangepast",
+        "failed": "Mislukt",
+        "unknown": "Onbekend",
+        "available": "Beschikbaar"
+      },
+      "types": {
+        "spacecraft": "Ruimtesondes",
+        "moon": "Maan",
+        "star": "Ster",
+        "planet": "Planeet",
+        "dwarf-planet": "Dwergplaneet",
+        "body": "Zonnelichaam"
+      },
+      "unknown_agency": "Onbekende organisatie",
+      "feedback": {
+        "first_refresh_failed": "{{name}} wordt bewaakt, maar de eerste gegevensverversing mislukte: {{error}}",
+        "monitor_failed": "{{name}} kon niet worden bewaakt: {{error}}",
+        "monitored": "{{name}} wordt nu bewaakt en de gegevens zijn ververst.",
+        "unmonitored": "{{name}} wordt niet meer bewaakt."
+      },
+      "summary": "{{entries}} items getoond · {{monitored}} bewaakt"
+    },
+    "targets": {
+      "columns": {
+        "target": "Gevolgd",
+        "type": "Type",
+        "enabled": "Ingeschakeld",
+        "last_refresh": "Laatste vernieuwing",
+        "status": "Status"
+      },
+      "status": {
+        "refreshing": "Vernieuwen",
+        "refreshed": "Vernieuwd",
+        "refresh_failed": "Vernieuwen mislukt",
+        "ready": "Gereed",
+        "not_fetched": "Niet opgehaald"
+      },
+      "actions": {
+        "refresh": "Vernieuwen",
+        "edit": "Bewerken",
+        "edit_properties": "Eigenschappen bewerken",
+        "delete": "Verwijderen",
+        "refresh_selected": "Selectie vernieuwen",
+        "enable": "Inschakelen",
+        "disable": "Uitschakelen",
+        "vector_details": "Vectordetails"
+      },
+      "search": "Gevolgde items zoeken",
+      "empty": "Geen gevolgde items gevonden.",
+      "selected_count_one": "{{count}} geselecteerd",
+      "selected_count_other": "{{count}} geselecteerd",
+      "info": {
+        "title": "Gevolgde hemelobjecten",
+        "description": "Beheer de lichamen en ruimtesondes in de zonnestelselweergave."
+      },
+      "edit": {
+        "title": "Gevolgd hemelobject bewerken",
+        "display_name": "Weergavenaam",
+        "body_id": "Lichaam-ID",
+        "horizons_command": "Horizons-opdracht",
+        "color": "Kleur",
+        "pick_color": "Kleur van hemelobject kiezen"
+      },
+      "delete": {
+        "title": "Verwijderen van gevolgd item bevestigen",
+        "remove_count_one": "Dit hemelobject wordt uit de volglijst verwijderd.",
+        "remove_count_other": "{{count}} hemelobjecten worden uit de volglijst verwijderd.",
+        "description": "Verwijderde hemelobjecten verschijnen niet meer in de zonnestelselweergave."
+      },
+      "vectors": {
+        "close": "Dichtbij",
+        "now": "Nu",
+        "retry": "Opnieuw proberen",
+        "latest": "Nieuwste",
+        "title": "Vectorgegevens · {{name}}",
+        "target_type": "Soort hemellichaam",
+        "identifier": "Horizons-identificatie",
+        "server_time": "Huidige servertijd",
+        "load_failed": "Vectorgeschiedenis kon niet worden geladen.",
+        "empty": "Er zijn nog geen vastgelegde Horizons-vectoren voor dit bewaakte hemellichaam.",
+        "available": "Vectorgegevens beschikbaar",
+        "cache": "Databankcache",
+        "fresh": "Vers",
+        "expired": "Verlopen",
+        "current_time_covered": "Huidige tijd afgedekt",
+        "requested_window_covered": "Aangevraagd venster afgedekt",
+        "timeline": "Tijdlijn van dekking en geldigheid",
+        "timeline_aria": "Tijdlijn van monsterdekking van vectoren, aangevraagde vensters, synchronisatie, cache-verloop en huidige tijd",
+        "snapshot_number": "Snapshot {{number}}",
+        "samples": "monsters",
+        "synced": "Gesynchroniseerd",
+        "history": "Vastgelegde snapshots ({{count}})",
+        "latest_snapshot": "Laatste snapshot",
+        "coverage": "Monsterdekking",
+        "required_window": "Nu vereist venster",
+        "provider_envelope": "Providerkader",
+        "cache_expiry": "Cache-verloop",
+        "delete_snapshot": "Snapshot verwijderen",
+        "clear_expired": "Verlopen opschonen",
+        "clear_all": "Alle snapshots verwijderen",
+        "delete_failed": "De geselecteerde vector-snapshots konden niet worden verwijderd.",
+        "confirm_delete_title": "Snapshot verwijderen?",
+        "confirm_delete_message": "Verwijder de om {{time}} gesynchroniseerde snapshot? Het verwijderen van de laatste bruikbare snapshot kan dit bewaakte hemellichaam onbruikbaar maken.",
+        "confirm_clear_expired_title": "Verlopen snapshots opschonen?",
+        "confirm_clear_expired_message": "Verwijder de verlopen snapshotrecords ({{count}}) voor {{name}}? Verse snapshots blijven behouden.",
+        "confirm_clear_all_title": "Alle snapshots verwijderen?",
+        "confirm_clear_all_message": "Verwijder alle snapshots ({{count}}) voor {{name}}? Dit bewaakte hemellichaam kan onbruikbaar worden totdat de synchronisatie lukt.",
+        "diagnosis": {
+          "current_missing": "De laatste snapshot dekt de huidige servertijd niet. Huidige waarnemerberekeningen kunnen hem niet gebruiken.",
+          "window_short": "De huidige tijd is afgedekt, maar de monsters spannen het nu vereiste venster niet volledig.",
+          "cache_expired": "Het monsterwindow is voldoende, maar de databankcache is verlopen en wacht op een geslaagde verversing.",
+          "target_ready": "De bewaakte snapshot is vers en dekt het nu vereiste venster volledig."
+        },
+        "legend": {
+          "samples": "Horizons-monsterdekking",
+          "requested": "Vereist projectievenster",
+          "fresh_cache": "Levensduur verse cache",
+          "expired_cache": "Levensduur verlopen cache",
+          "synchronized": "Synchronisatietijd",
+          "current_time": "Huidige servertijd",
+          "expiry": "Cache-verloop"
+        }
+      },
+      "feedback": {
+        "updated": "Bewaakt hemellichaam bijgewerkt."
+      },
+      "errors": {
+        "name_identifier_required": "Naam en hemellichaam-identificatie zijn verplicht."
+      }
+    }
+  },
+  "horizons": {
+    "unavailable_title": "NASA JPL Horizons niet beschikbaar",
+    "service_message": "Automatische Horizons-verzoeken zijn gepauzeerd tot de volgende poging.",
+    "offline_message_one": "Toont een benaderde offlinepositie voor één lichaam. Overgangen en hemellichaam-tracking vereisen Horizons-gegevens.",
+    "offline_message_other": "Toont benaderde offlineposities voor {{count}} lichamen. Overgangen en hemellichaam-tracking vereisen Horizons-gegevens.",
+    "cached_message_one": "Toont verouderde cachegegevens voor één lichaam.",
+    "cached_message_other": "Toont verouderde cachegegevens voor {{count}} lichamen.",
+    "missing_message_one": "Geen bruikbare gegevens beschikbaar voor één lichaam.",
+    "missing_message_other": "Geen bruikbare gegevens beschikbaar voor {{count}} lichamen.",
+    "retry_now": "Nu opnieuw proberen",
+    "details": "Details",
+    "reason": "Reden",
+    "last_success": "Laatste geslaagde update",
+    "next_retry": "Volgende automatische poging",
+    "affected": "Getroffen lichamen",
+    "unknown_time": "onbekend",
+    "reasons": {
+      "unavailable": "dienst niet beschikbaar",
+      "connect_timeout": "verbinding liep op tijd uit",
+      "read_timeout": "reactie liep op tijd uit",
+      "dns_failure": "DNS-zoeken mislukt",
+      "connection_failure": "verbinding mislukt",
+      "tls_failure": "beveiligde verbinding mislukt",
+      "rate_limited": "verkeersbegrenzing van de dienst bereikt",
+      "server_error": "dienstfout",
+      "invalid_response": "ongeldige dienstrespons"
+    }
+  }
+}

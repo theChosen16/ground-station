@@ -18,7 +18,8 @@
  */
     
 
-import React, { useRef, useEffect, useState, useCallback } from 'react';
+import { getOverlayFrequencyRange, prepareOverlayCanvas } from './overlay-canvas.js';
+import React, { useRef, useEffect, useLayoutEffect } from 'react';
 import {preciseHumanizeFrequency} from "../common/common.jsx";
 import { shallowEqual, useDispatch, useSelector } from "react-redux";
 import {
@@ -26,16 +27,14 @@ import {
 } from "./waterfall-slice.jsx";
 import { useTheme } from '@mui/material/styles';
 import { getBookmarkSourceStyle, normalizeBookmarkSource } from './bookmark-source-styles.js';
+import { parseTargetSlotNumber } from '../target/celestial-target-utils.js';
 
 
 const BookmarkCanvas = ({
                             centerFrequency,
                             sampleRate,
                             containerWidth,
-                            transformTick = 0,
-                            interactionActive = false,
-                            allowInteractionMeasure = false,
-                            interactionMeasureTick = 0,
+                            viewport,
                             height,
                             bandOverlayHeight = 20,
                             onBookmarkClick = null
@@ -45,8 +44,7 @@ const BookmarkCanvas = ({
     const canvasRef = useRef(null);
     const bookmarkContainerRef = useRef(null);
     const rowAssignmentsRef = useRef(new Map());
-    const [actualWidth, setActualWidth] = useState(2048);
-    const lastMeasuredWidthRef = useRef(0);
+    const actualWidth = viewport?.width || containerWidth || 1;
 
     const {
         bookmarks,
@@ -73,21 +71,7 @@ const BookmarkCanvas = ({
     }), shallowEqual);
 
     // Calculate frequency range
-    const startFreq = centerFrequency - sampleRate / 2;
-    const endFreq = centerFrequency + sampleRate / 2;
-
-    const updateActualWidth = useCallback(() => {
-        // Get the actual client dimensions of the element
-        const rect = bookmarkContainerRef.current?.getBoundingClientRect();
-
-        // Only update if the width has changed significantly (avoid unnecessary redraws)
-        if (rect && Math.abs(rect.width - lastMeasuredWidthRef.current) > 1) {
-            if (rect.width > 0) {
-                lastMeasuredWidthRef.current = rect.width;
-                setActualWidth(rect.width);
-            }
-        }
-    }, []);
+    const { startFreq, endFreq } = getOverlayFrequencyRange(centerFrequency, sampleRate, viewport);
 
     // Function to add a bookmark at a specific frequency
     const makeBookMark = (frequency, label, color, metadata = {}) => {
@@ -98,21 +82,6 @@ const BookmarkCanvas = ({
             metadata,
         };
     };
-
-    // Update width when layout or transform-driven width changes
-    useEffect(() => {
-        if (interactionActive) {
-            return;
-        }
-        updateActualWidth();
-    }, [containerWidth, transformTick, interactionActive, updateActualWidth]);
-
-    useEffect(() => {
-        if (!interactionActive || !allowInteractionMeasure) {
-            return;
-        }
-        updateActualWidth();
-    }, [interactionActive, allowInteractionMeasure, interactionMeasureTick, updateActualWidth]);
 
     // Helper function to compare bookmarks arrays
     function areBookmarksEqual(bookmarksA, bookmarksB) {
@@ -288,20 +257,13 @@ const BookmarkCanvas = ({
         theme.palette.grey
     ]);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         const canvas = canvasRef.current;
         if (!canvas) {
             return;
         }
 
-        const ctx = canvas.getContext('2d', { willReadFrequently: true});
-
-        // Set canvas width based on actual measured width
-        canvas.width = actualWidth;
-        canvas.height = height;
-
-        // Clear the canvas with a transparent background
-        ctx.clearRect(0, 0, canvas.width, height);
+        const ctx = prepareOverlayCanvas(canvas, actualWidth, height, { willReadFrequently: true });
 
         // Calculate frequency range
         const freqRange = endFreq - startFreq;
@@ -319,6 +281,10 @@ const BookmarkCanvas = ({
             const maxAllowedLabelY = maxLabelBottomY - boxHeight;
             return Math.min(candidateLabelY, maxAllowedLabelY);
         };
+        // Keep bookmark labels aligned on predictable rows across all bookmark layers.
+        const mainLabelBaseY = clampLabelY(baseY + 35 + bookmarkLabelOffset + verticalSpacing);
+        const neighborLabelBaseY = mainLabelBaseY;
+        const dopplerLabelBaseY = clampLabelY(mainLabelBaseY - (verticalSpacing + 6));
 
         const getLabelAccentColor = (bookmark) => {
             const sourceStyle = getBookmarkSourceStyle(bookmark.metadata?.source, theme);
@@ -332,6 +298,87 @@ const BookmarkCanvas = ({
                 return 'Unknow...';
             }
             return `${normalized.slice(0, 6)}...`;
+        };
+
+        const getTrackerSlotLabel = (bookmark) => {
+            const slotNumber = parseTargetSlotNumber(bookmark.metadata?.tracker_id);
+            return slotNumber == null ? '' : `T${slotNumber}`;
+        };
+
+        // Mirror Earthview map-tooltip TargetNumberIcon style in canvas.
+        const getTrackerSlotBadgeMetrics = (trackerSlotLabel) => {
+            if (!trackerSlotLabel) {
+                return null;
+            }
+            const SLOT_BADGE_SCALE = 0.95;
+            const badgeHeight = 15 * SLOT_BADGE_SCALE;
+            const minWidth = 16 * SLOT_BADGE_SCALE;
+            const padX = 4 * SLOT_BADGE_SCALE;
+            const sideGap = 4 * SLOT_BADGE_SCALE;
+            const fontSize = Math.max(10, Math.round(badgeHeight * 0.68));
+            const fontFamily = theme.typography?.fontFamily || 'Arial';
+            ctx.save();
+            ctx.font = `900 ${fontSize}px ${fontFamily}`;
+            const textWidth = Math.ceil(ctx.measureText(trackerSlotLabel).width);
+            ctx.restore();
+            const badgeWidth = Math.max(minWidth, textWidth + (padX * 2));
+            return {
+                padX,
+                badgeHeight,
+                minWidth,
+                fontSize,
+                fontFamily,
+                textWidth,
+                badgeWidth,
+                borderRadius: 3 * SLOT_BADGE_SCALE,
+                leftReserve: badgeWidth + sideGap,
+            };
+        };
+
+        const drawTrackerSlotBadge = ({
+            boxLeft,
+            boxTop,
+            boxHeight,
+            trackerSlotLabel,
+            metrics,
+            faded = false,
+        }) => {
+            if (!trackerSlotLabel || !metrics) {
+                return;
+            }
+            const slotBadgePalette = theme.palette.badge?.targetSlot || {};
+            const badgeTop = boxTop + ((boxHeight - metrics.badgeHeight) / 2);
+            const badgeLeft = boxLeft + padding;
+            const badgeCenterY = badgeTop + (metrics.badgeHeight / 2);
+
+            ctx.save();
+            ctx.beginPath();
+            ctx.roundRect(
+                badgeLeft,
+                badgeTop,
+                metrics.badgeWidth,
+                metrics.badgeHeight,
+                metrics.borderRadius
+            );
+            ctx.fillStyle = slotBadgePalette.background || theme.palette.warning.main;
+            ctx.globalAlpha = faded ? 0.62 : 1.0;
+            ctx.shadowColor = slotBadgePalette.shadow || 'rgba(0, 0, 0, 0.2)';
+            ctx.shadowBlur = 3;
+            ctx.shadowOffsetX = 0;
+            ctx.shadowOffsetY = 1;
+            ctx.fill();
+
+            ctx.font = `900 ${metrics.fontSize}px ${metrics.fontFamily}`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillStyle = slotBadgePalette.text || theme.palette.common.black;
+            ctx.globalAlpha = faded ? 0.9 : 1.0;
+            ctx.fillText(
+                trackerSlotLabel,
+                badgeLeft + (metrics.badgeWidth / 2),
+                badgeCenterY
+            );
+            ctx.restore();
         };
 
         const CLUSTER_FREQUENCY_TOLERANCE_HZ = 500;
@@ -451,7 +498,7 @@ const BookmarkCanvas = ({
                 .filter((bookmark) => bookmark.frequency >= startFreq && bookmark.frequency <= endFreq)
                 .map((bookmark) => ({
                     bookmark,
-                    x: ((bookmark.frequency - startFreq) / freqRange) * canvas.width,
+                    x: ((bookmark.frequency - startFreq) / freqRange) * actualWidth,
                     key: getDrawKey(bookmark, layer),
                 }))
                 .sort((a, b) => {
@@ -537,7 +584,7 @@ const BookmarkCanvas = ({
                 }
 
                 // Calculate x position based on frequency
-                const x = ((bookmark.frequency - startFreq) / freqRange) * canvas.width;
+                const x = ((bookmark.frequency - startFreq) / freqRange) * actualWidth;
                 const sourceStyle = getBookmarkSourceStyle(bookmark.metadata?.source, theme);
 
                 // Check if this is an inactive transmitter for line styling
@@ -571,7 +618,7 @@ const BookmarkCanvas = ({
                 // Display label at top with alternating heights
                 if (bookmark.label) {
                     const labelOffset = (neighborRowAssignments.get(getDrawKey(bookmark, 'neighbor')) ?? 0) * verticalSpacing;
-                    const labelY = clampLabelY(baseY + labelOffset + 35 + bookmarkLabelOffset + verticalSpacing - 5);
+                    const labelY = clampLabelY(neighborLabelBaseY + labelOffset);
 
                     // Store the bottom edge of the label box (south edge)
                     labelBottomY = labelY + textHeight + padding * 2;
@@ -654,7 +701,7 @@ const BookmarkCanvas = ({
                 }
 
                 // Calculate x position based on frequency
-                const x = ((bookmark.frequency - startFreq) / freqRange) * canvas.width;
+                const x = ((bookmark.frequency - startFreq) / freqRange) * actualWidth;
                 const sourceStyle = getBookmarkSourceStyle(bookmark.metadata?.source, theme);
 
                 // Check if this is an inactive transmitter for line styling
@@ -698,7 +745,7 @@ const BookmarkCanvas = ({
                 // For regular bookmarks and neighbor transmitters - display at top with alternating heights
                 if (bookmark.label && !isDopplerShift) {
                     const labelOffset = (mainRowAssignments.get(getDrawKey(bookmark, 'main')) ?? 0) * verticalSpacing;
-                    const labelY = clampLabelY(baseY + labelOffset + 35 + bookmarkLabelOffset + verticalSpacing);
+                    const labelY = clampLabelY(mainLabelBaseY + labelOffset);
 
                     // Store the bottom edge of the label box (south edge)
                     labelBottomY = labelY + textHeight + padding * 2;
@@ -713,11 +760,9 @@ const BookmarkCanvas = ({
                     ctx.textAlign = 'center';
 
                     // Add semi-transparent background
-                    const typeIndicatorWidth = 6;
-                    const typeIndicatorGap = 3;
-                    const typeIndicatorInset = 2;
-                    const typeIndicatorReserve = typeIndicatorInset + typeIndicatorWidth + typeIndicatorGap;
-                    const leftReserve = typeIndicatorReserve;
+                    const trackerSlotLabel = getTrackerSlotLabel(bookmark);
+                    const slotBadgeMetrics = getTrackerSlotBadgeMetrics(trackerSlotLabel);
+                    const leftReserve = slotBadgeMetrics ? slotBadgeMetrics.leftReserve : 0;
                     const displayLabel = bookmark.label;
                     const textMetrics = ctx.measureText(displayLabel);
                     const textWidth = textMetrics.width;
@@ -748,16 +793,17 @@ const BookmarkCanvas = ({
                     ctx.stroke();
                     ctx.globalAlpha = 1.0;
 
-                    // Type color indicator inside label (left stripe)
-                    ctx.fillStyle = getLabelAccentColor(bookmark);
-                    ctx.globalAlpha = isInactive ? 0.5 : 0.9;
-                    ctx.fillRect(
-                        boxLeft + typeIndicatorInset,
-                        boxTop + typeIndicatorInset,
-                        typeIndicatorWidth,
-                        boxHeight - (typeIndicatorInset * 2)
-                    );
-                    ctx.globalAlpha = 1.0;
+                    // Draw T# badge with the same visual style as Earthview map tooltip labels.
+                    if (trackerSlotLabel) {
+                        drawTrackerSlotBadge({
+                            boxLeft,
+                            boxTop,
+                            boxHeight,
+                            trackerSlotLabel,
+                            metrics: slotBadgeMetrics,
+                            faded: isInactive,
+                        });
+                    }
 
                     // Draw the text
                     ctx.shadowBlur = 2;
@@ -792,17 +838,15 @@ const BookmarkCanvas = ({
                     ctx.textAlign = 'center';
 
                     const dopplerLabelOffset = (dopplerRowAssignments.get(getDrawKey(bookmark, 'doppler')) ?? 0) * verticalSpacing;
-                    const dopplerLabelY = clampLabelY(50 + bookmarkLabelOffset - padding - textHeight + dopplerLabelOffset + verticalSpacing - 30);
+                    const dopplerLabelY = clampLabelY(dopplerLabelBaseY + dopplerLabelOffset);
 
                     // Store the bottom edge of the doppler label box (south edge)
                     labelBottomY = dopplerLabelY + textHeight + padding * 2;
 
                     // Add semi-transparent background
-                    const typeIndicatorWidth = 6;
-                    const typeIndicatorGap = 3;
-                    const typeIndicatorInset = 2;
-                    const typeIndicatorReserve = typeIndicatorInset + typeIndicatorWidth + typeIndicatorGap;
-                    const leftReserve = typeIndicatorReserve;
+                    const trackerSlotLabel = getTrackerSlotLabel(bookmark);
+                    const slotBadgeMetrics = getTrackerSlotBadgeMetrics(trackerSlotLabel);
+                    const leftReserve = slotBadgeMetrics ? slotBadgeMetrics.leftReserve : 0;
                     const displayLabel = bookmark.label;
                     const textMetrics = ctx.measureText(displayLabel);
                     const textWidth = textMetrics.width;
@@ -833,16 +877,17 @@ const BookmarkCanvas = ({
                     ctx.stroke();
                     ctx.globalAlpha = 1.0;
 
-                    // Type color indicator inside label (left stripe)
-                    ctx.fillStyle = getLabelAccentColor(bookmark);
-                    ctx.globalAlpha = 0.9;
-                    ctx.fillRect(
-                        boxLeft + typeIndicatorInset,
-                        boxTop + typeIndicatorInset,
-                        typeIndicatorWidth,
-                        boxHeight - (typeIndicatorInset * 2)
-                    );
-                    ctx.globalAlpha = 1.0;
+                    // Draw T# badge with the same visual style as Earthview map tooltip labels.
+                    if (trackerSlotLabel) {
+                        drawTrackerSlotBadge({
+                            boxLeft,
+                            boxTop,
+                            boxHeight,
+                            trackerSlotLabel,
+                            metrics: slotBadgeMetrics,
+                            faded: false,
+                        });
+                    }
 
                     // Draw the text
                     ctx.shadowBlur = 2;
@@ -872,7 +917,7 @@ const BookmarkCanvas = ({
                 ctx.shadowBlur = 0;
             });
         }
-    }, [bookmarks, centerFrequency, sampleRate, actualWidth, height, theme]);
+    }, [bookmarks, startFreq, endFreq, actualWidth, height, theme, viewport]);
 
     return (
         <div

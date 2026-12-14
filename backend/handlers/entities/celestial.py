@@ -13,12 +13,20 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, cast
 
+import crud.celestialvectors as crud_celestial_vectors
 import crud.locations as crud_locations
 import crud.monitoredcelestial as crud_monitored
 from celestial.bodycatalog import get_celestial_body, list_celestial_bodies
-from celestial.horizons import fetch_celestial_vectors
-from celestial.scene import build_celestial_scene, build_celestial_tracks, build_solar_system_scene
+from celestial.horizons import fetch_celestial_vectors, get_horizons_status
+from celestial.scene import (
+    build_celestial_scene,
+    build_celestial_tracks,
+    build_solar_system_scene,
+    refresh_celestial_vector_snapshots_cache,
+)
 from celestial.spacecraftindex import get_spacecraft_index, search_spacecraft_index
+from celestial.status import build_celestial_ephemeris_status, emit_celestial_ephemeris_status
+from common.targetkey import build_target_key, normalize_target_key
 from db import AsyncSessionLocal
 
 _monitored_refresh_lock = asyncio.Lock()
@@ -31,12 +39,12 @@ def _find_static_spacecraft_match(query: str) -> Optional[Dict[str, Any]]:
 
     for entry in get_spacecraft_index():
         if needle == str(entry.get("command") or "").strip().lower():
-            return cast(Dict[str, Any], entry)
+            return entry
         if needle == str(entry.get("display_name") or "").strip().lower():
-            return cast(Dict[str, Any], entry)
+            return entry
         aliases = entry.get("aliases") or []
         if any(needle == str(alias).strip().lower() for alias in aliases):
-            return cast(Dict[str, Any], entry)
+            return entry
     return None
 
 
@@ -56,6 +64,11 @@ async def _validate_monitored_target_payload(data: Dict[str, Any]) -> Dict[str, 
         body = get_celestial_body(body_id)
         if not body:
             return {"success": False, "error": f"Unknown body_id '{body_id}'"}
+        if body.get("monitorable") is False:
+            return {
+                "success": False,
+                "error": f"Body '{body.get('name') or body_id}' cannot be monitored",
+            }
         return {
             "success": True,
             "data": {
@@ -145,6 +158,9 @@ async def _build_scene_payload(data: Optional[Dict], logger: Any) -> Dict[str, A
                     "body_id": body_id,
                     "name": item.get("display_name") or body_id,
                     "color": item.get("color"),
+                    "past_hours": item.get("projection_past_hours"),
+                    "future_hours": item.get("projection_future_hours"),
+                    "step_minutes": item.get("projection_step_minutes"),
                 }
             )
             continue
@@ -157,10 +173,68 @@ async def _build_scene_payload(data: Optional[Dict], logger: Any) -> Dict[str, A
                 "command": item.get("command"),
                 "name": item.get("display_name") or item.get("command"),
                 "color": item.get("color"),
+                "past_hours": item.get("projection_past_hours"),
+                "future_hours": item.get("projection_future_hours"),
+                "step_minutes": item.get("projection_step_minutes"),
             }
         )
 
     return payload
+
+
+def _empty_celestial_tracks_payload() -> Dict[str, Any]:
+    """Build a complete empty payload that clears retained browser track state."""
+    return {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "frame": "heliocentric-ecliptic",
+        "center": "sun",
+        "units": {
+            "position": "au",
+            "velocity": "au/day",
+        },
+        "celestial": [],
+        "celestial_passes": [],
+        "observer_bodies": [],
+    }
+
+
+async def _broadcast_current_cached_celestial_tracks(
+    sio: Any,
+    logger: Any,
+    projection: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Broadcast enabled monitored targets from cache, including an empty state."""
+    payload = await _build_scene_payload(projection, logger)
+    targets_obj = payload.get("celestial")
+    targets = targets_obj if isinstance(targets_obj, list) else []
+    if not targets:
+        # An explicit empty payload removes tracks and passes retained by clients.
+        await sio.emit("celestial-tracks-update", _empty_celestial_tracks_payload())
+        return
+
+    tracks = await build_celestial_tracks(
+        data=payload,
+        logger=logger,
+        force_refresh=False,
+        allow_network_fetch=False,
+        register_targets=False,
+        use_computed_cache=False,
+    )
+    if not tracks.get("success"):
+        logger.debug(f"Cached celestial tracks broadcast skipped: {tracks.get('error')}")
+        return
+
+    scene_data_obj = tracks.get("data")
+    scene_data = scene_data_obj if isinstance(scene_data_obj, dict) else {}
+    rows_obj = scene_data.get("celestial")
+    rows = rows_obj if isinstance(rows_obj, list) else []
+
+    # Avoid replacing a valid browser state with temporary cache misses.
+    has_usable_position = any(
+        isinstance(row, dict) and isinstance(row.get("sky_position"), dict) for row in rows
+    )
+    if rows and has_usable_position:
+        await sio.emit("celestial-tracks-update", scene_data)
 
 
 async def _load_stream_observer_location() -> Optional[Dict[str, Any]]:
@@ -214,49 +288,77 @@ def _build_partial_row_emitter(
 async def get_celestial_scene(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
 ) -> Dict[str, Any]:
-    """Fetch current celestial scene for one-time UI render data."""
+    """Fetch current celestial scene, cache-only unless explicitly allowed."""
     logger.debug(f"Fetching celestial scene, data: {data}")
     payload = await _build_scene_payload(data, logger)
+    allow_network_fetch = bool(payload.get("allow_network_fetch"))
     scene = await build_celestial_scene(
         data=payload,
         logger=logger,
         force_refresh=False,
-        # Scene reads should resolve the requested projection window, not only cache-only fallbacks.
-        allow_network_fetch=True,
+        allow_network_fetch=allow_network_fetch,
     )
-    return cast(Dict[str, Any], scene)
+    return scene
 
 
 async def get_solar_system_scene(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
 ) -> Dict[str, Any]:
-    """Fetch fast offline solar system scene."""
+    """Fetch solar system scene, cache-only unless the caller explicitly allows network."""
     logger.debug(f"Fetching solar system scene, data: {data}")
-    scene = await build_solar_system_scene(data=cast(Optional[Dict[str, Any]], data), logger=logger)
-    return cast(Dict[str, Any], scene)
+    payload = cast(Optional[Dict[str, Any]], data)
+    allow_network_fetch = bool(
+        payload.get("allow_network_fetch") if isinstance(payload, dict) else False
+    )
+    request_id = str(payload.get("request_id") or "") if isinstance(payload, dict) else ""
+
+    async def emit_body(row: Dict[str, Any], index: int, total: int) -> None:
+        await sio.emit(
+            "solar-system-body-update",
+            {
+                "request_id": request_id,
+                "body": row,
+                "progress": {
+                    "current": index,
+                    "total": total,
+                    "percent": (float(index) / float(total) * 100.0) if total else 100.0,
+                },
+            },
+            to=sid,
+        )
+
+    scene = await build_solar_system_scene(
+        data=payload,
+        logger=logger,
+        allow_network_fetch=allow_network_fetch,
+        per_body_callback=emit_body if allow_network_fetch and request_id else None,
+    )
+    return scene
 
 
 async def get_celestial_tracks(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
 ) -> Dict[str, Any]:
-    """Fetch Horizons-backed celestial tracks only."""
+    """Fetch celestial tracks, cache-only unless explicitly allowed."""
     logger.debug(f"Fetching celestial tracks, data: {data}")
     payload = await _build_scene_payload(data, logger)
-    observer_location = await _load_stream_observer_location()
-    emit_partial_row = _build_partial_row_emitter(
-        sio=sio,
-        payload=payload,
-        observer_location=observer_location,
-    )
+    allow_network_fetch = bool(payload.get("allow_network_fetch"))
+    emit_partial_row = None
+    if allow_network_fetch:
+        observer_location = await _load_stream_observer_location()
+        emit_partial_row = _build_partial_row_emitter(
+            sio=sio,
+            payload=payload,
+            observer_location=observer_location,
+        )
     tracks = await build_celestial_tracks(
         data=payload,
         logger=logger,
         force_refresh=False,
-        # Projection changes (e.g. 1d -> 1m) must fetch matching vectors on cache miss.
-        allow_network_fetch=True,
+        allow_network_fetch=allow_network_fetch,
         per_row_callback=emit_partial_row,
     )
-    return cast(Dict[str, Any], tracks)
+    return tracks
 
 
 async def refresh_celestial_now(
@@ -280,16 +382,15 @@ async def refresh_celestial_now(
         await sio.emit("solar-system-scene-update", scene_data)
         await sio.emit("celestial-tracks-update", scene_data)
         await sio.emit("celestial-scene-update", scene_data)
-    return cast(Dict[str, Any], scene)
+    return scene
 
 
 async def refresh_monitored_celestial_now(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
 ) -> Dict[str, Any]:
     """Force-refresh monitored celestial targets and persist refresh metadata."""
-    if _monitored_refresh_lock.locked():
-        return {"success": False, "error": "Monitored celestial refresh already in progress"}
-
+    # A monitor action can overlap a scene refresh that started just before it.
+    # Queue behind that refresh so normal contention is not reported as a data failure.
     async with _monitored_refresh_lock:
         payload: Dict[str, Any] = dict(data) if isinstance(data, dict) else {}
         ids_obj = payload.get("ids")
@@ -327,6 +428,9 @@ async def refresh_monitored_celestial_now(
                         "body_id": body_id,
                         "name": item.get("display_name") or body_id,
                         "color": item.get("color"),
+                        "past_hours": item.get("projection_past_hours"),
+                        "future_hours": item.get("projection_future_hours"),
+                        "step_minutes": item.get("projection_step_minutes"),
                     }
                 )
                 continue
@@ -339,6 +443,9 @@ async def refresh_monitored_celestial_now(
                     "command": command,
                     "name": item.get("display_name") or command,
                     "color": item.get("color"),
+                    "past_hours": item.get("projection_past_hours"),
+                    "future_hours": item.get("projection_future_hours"),
+                    "step_minutes": item.get("projection_step_minutes"),
                 }
             )
 
@@ -361,7 +468,7 @@ async def refresh_monitored_celestial_now(
             per_row_callback=emit_partial_row,
         )
         if not tracks.get("success"):
-            return cast(Dict[str, Any], tracks)
+            return tracks
 
         refreshed_at = datetime.now(timezone.utc)
         scene_data_obj = tracks.get("data")
@@ -377,11 +484,9 @@ async def refresh_monitored_celestial_now(
         updates = []
         for target in targets:
             target_type = str(target.get("target_type") or "mission").strip().lower()
-            target_key = (
-                f"body:{str(target.get('body_id') or '').strip().lower()}"
-                if target_type == "body"
-                else f"mission:{str(target.get('command') or '').strip()}"
-            )
+            target_key = normalize_target_key(target.get("target_key")) or ""
+            if not target_key.startswith(f"{target_type}:"):
+                target_key = ""
             row = by_target_key.get(target_key)
             error = row.get("error") if isinstance(row, dict) else "No data returned"
             updates.append(
@@ -404,7 +509,7 @@ async def refresh_monitored_celestial_now(
 
         if not selected_ids:
             await sio.emit("celestial-tracks-update", tracks.get("data", {}))
-        return cast(Dict[str, Any], tracks)
+        return tracks
 
 
 async def get_monitored_celestial(
@@ -502,6 +607,15 @@ async def delete_monitored_celestial(
     async with AsyncSessionLocal() as dbsession:
         result = await crud_monitored.delete_monitored_celestial(dbsession, ids)
 
+    if result.get("success"):
+        try:
+            # Clear deleted tracks and their pass events for every connected client.
+            await _broadcast_current_cached_celestial_tracks(sio, logger)
+        except Exception as exc:
+            # The database mutation succeeded; a broadcast problem must not make
+            # the client retry the deletion and report a false failure.
+            logger.warning(f"Failed to broadcast celestial tracks after deletion: {exc}")
+
     return {
         "success": result.get("success", False),
         "data": result.get("data"),
@@ -544,8 +658,20 @@ async def get_spacecraft_index_entries(
             requested_limit = data.get("limit")
             if isinstance(requested_limit, int) and requested_limit > 0:
                 limit = min(requested_limit, 1000)
-        entries = get_spacecraft_index()[:limit]
-        return {"success": True, "data": entries, "error": None}
+        rows = []
+        for entry in get_spacecraft_index()[:limit]:
+            command = str(entry.get("command") or "").strip()
+            target_key = build_target_key(target_type="mission", command=command)
+            if not target_key:
+                continue
+            rows.append(
+                {
+                    **entry,
+                    "target_type": "mission",
+                    "target_key": target_key,
+                }
+            )
+        return {"success": True, "data": rows, "error": None}
     except Exception as exc:
         logger.error(f"Failed loading spacecraft index: {exc}")
         return {"success": False, "error": str(exc), "data": []}
@@ -567,7 +693,19 @@ async def search_spacecraft_index_entries(
             if isinstance(requested_limit, int) and requested_limit > 0:
                 limit = min(requested_limit, 100)
 
-        rows = search_spacecraft_index(query=query, limit=limit)
+        rows = []
+        for row in search_spacecraft_index(query=query, limit=limit):
+            command = str(row.get("command") or "").strip()
+            target_key = build_target_key(target_type="mission", command=command)
+            if not target_key:
+                continue
+            rows.append(
+                {
+                    **row,
+                    "target_type": "mission",
+                    "target_key": target_key,
+                }
+            )
         return {"success": True, "data": rows, "error": None}
     except Exception as exc:
         logger.error(f"Failed searching spacecraft index: {exc}")
@@ -579,37 +717,246 @@ async def get_celestial_body_catalog(
 ) -> Dict[str, Any]:
     """Return static celestial body catalog entries."""
     try:
-        return {"success": True, "data": list_celestial_bodies(), "error": None}
+        rows = []
+        for row in list_celestial_bodies():
+            target_key = build_target_key(target_type="body", body_id=row.get("body_id"))
+            if target_key:
+                rows.append({**row, "target_type": "body", "target_key": target_key})
+        return {"success": True, "data": rows, "error": None}
     except Exception as exc:
         logger.error(f"Failed loading celestial body catalog: {exc}")
         return {"success": False, "error": str(exc), "data": []}
+
+
+async def get_celestial_ephemeris_status(
+    sio: Any, data: Optional[Dict], logger: Any, sid: str
+) -> Dict[str, Any]:
+    """Return Horizons availability, cache health, and periodic sync settings."""
+    response: Dict[str, Any] = await build_celestial_ephemeris_status(logger)
+    return response
+
+
+async def get_celestial_vector_snapshot_history(
+    sio: Any, data: Optional[Dict], logger: Any, sid: str
+) -> Dict[str, Any]:
+    """Return compact persisted-vector history for one canonical target key."""
+    payload = data if isinstance(data, dict) else {}
+    requested_key = payload.get("target_key")
+    target_key = normalize_target_key(requested_key)
+    # API boundaries accept only the persisted identity. Quietly normalizing a
+    # legacy spelling here would make identity mistakes difficult to diagnose.
+    if not isinstance(requested_key, str) or requested_key != target_key:
+        return {
+            "success": False,
+            "data": None,
+            "error": "target_key must be a canonical mission: or body: key",
+        }
+
+    requested_limit = payload.get("limit", 24)
+    try:
+        limit = int(requested_limit)
+    except (TypeError, ValueError):
+        return {"success": False, "data": None, "error": "limit must be an integer"}
+
+    def optional_int(name: str) -> Optional[int]:
+        value = payload.get(name)
+        if value is None:
+            return None
+        return int(value)
+
+    try:
+        requested_past_hours = optional_int("past_hours")
+        requested_future_hours = optional_int("future_hours")
+        requested_step_minutes = optional_int("step_minutes")
+    except (TypeError, ValueError):
+        return {"success": False, "data": None, "error": "projection values must be integers"}
+
+    async with AsyncSessionLocal() as dbsession:
+        result: Dict[str, Any] = (
+            await crud_celestial_vectors.fetch_celestial_vector_snapshot_history(
+                dbsession,
+                target_key,
+                limit=limit,
+                requested_past_hours=requested_past_hours,
+                requested_future_hours=requested_future_hours,
+                requested_step_minutes=requested_step_minutes,
+            )
+        )
+    return result
+
+
+async def delete_celestial_vector_snapshot(
+    sio: Any, data: Optional[Dict], logger: Any, sid: str
+) -> Dict[str, Any]:
+    """Delete one persisted vector snapshot belonging to a canonical target."""
+    payload = data if isinstance(data, dict) else {}
+    requested_key = payload.get("target_key")
+    target_key = normalize_target_key(requested_key)
+    if not isinstance(requested_key, str) or requested_key != target_key:
+        return {
+            "success": False,
+            "data": None,
+            "error": "target_key must be a canonical mission: or body: key",
+        }
+
+    snapshot_id = payload.get("snapshot_id")
+    if not isinstance(snapshot_id, str) or not snapshot_id.strip():
+        return {"success": False, "data": None, "error": "snapshot_id is required"}
+
+    async with AsyncSessionLocal() as dbsession:
+        return cast(
+            Dict[str, Any],
+            await crud_celestial_vectors.delete_celestial_vector_snapshots(
+                dbsession,
+                target_key,
+                snapshot_id=snapshot_id,
+            ),
+        )
+
+
+async def clear_celestial_vector_snapshots(
+    sio: Any, data: Optional[Dict], logger: Any, sid: str
+) -> Dict[str, Any]:
+    """Clear expired or all persisted vector snapshots for one target."""
+    payload = data if isinstance(data, dict) else {}
+    requested_key = payload.get("target_key")
+    target_key = normalize_target_key(requested_key)
+    if not isinstance(requested_key, str) or requested_key != target_key:
+        return {
+            "success": False,
+            "data": None,
+            "error": "target_key must be a canonical mission: or body: key",
+        }
+
+    expired_only = payload.get("expired_only", False)
+    if not isinstance(expired_only, bool):
+        return {"success": False, "data": None, "error": "expired_only must be a boolean"}
+
+    async with AsyncSessionLocal() as dbsession:
+        return cast(
+            Dict[str, Any],
+            await crud_celestial_vectors.delete_celestial_vector_snapshots(
+                dbsession,
+                target_key,
+                expired_only=expired_only,
+            ),
+        )
+
+
+async def prune_celestial_vector_snapshots(
+    sio: Any, data: Optional[Dict], logger: Any, sid: str
+) -> Dict[str, Any]:
+    """Remove expired snapshot history across all celestial targets."""
+    async with AsyncSessionLocal() as dbsession:
+        result = await crud_celestial_vectors.prune_expired_celestial_vector_snapshots(
+            dbsession,
+            expired_before=datetime.now(timezone.utc),
+        )
+    return cast(Dict[str, Any], result)
+
+
+async def refresh_celestial_cache_now(
+    sio: Any, data: Optional[Dict], logger: Any, sid: str
+) -> Dict[str, Any]:
+    """Run the same complete cache refresh used by the periodic sync job."""
+
+    async def emit_progress(progress: Dict[str, Any]) -> None:
+        await sio.emit(
+            "celestial-cache-refresh-progress",
+            progress,
+            to=sid,
+        )
+
+    try:
+        result = await refresh_celestial_vector_snapshots_cache(
+            logger,
+            progress_callback=emit_progress,
+            trigger="manual",
+        )
+    finally:
+        # Every terminal outcome is pushed to all clients. The page no longer
+        # has to issue a second request after synchronization finishes.
+        await emit_celestial_ephemeris_status(sio, logger)
+
+    # Return the breaker snapshot from the same point in time as the refresh.
+    # This lets the UI explain an upstream outage even if status changes before
+    # its follow-up status request completes.
+    response_data = {
+        **result,
+        "provider_status": get_horizons_status(),
+    }
+
+    if result.get("success"):
+        try:
+            projection = result.get("projection")
+            # Recompute from the snapshots that were just synchronized so every
+            # connected celestial page receives the same fresh view.
+            await _broadcast_current_cached_celestial_tracks(
+                sio,
+                logger,
+                projection if isinstance(projection, dict) else None,
+            )
+        except Exception as exc:
+            # The cache refresh has completed; a follow-up broadcast failure
+            # should not report the synchronization itself as failed.
+            logger.warning(f"Failed to broadcast synchronized celestial tracks: {exc}")
+
+    return {
+        "success": bool(result.get("success")),
+        "data": response_data,
+        "error": result.get("error"),
+    }
 
 
 def register_handlers(registry):
     """Register celestial handlers with command registry."""
     registry.register_batch(
         {
-            "get-celestial-scene": (get_celestial_scene, "data_request"),
-            "get-solar-system-scene": (get_solar_system_scene, "data_request"),
-            "get-celestial-tracks": (get_celestial_tracks, "data_request"),
-            "refresh-celestial-now": (refresh_celestial_now, "data_submission"),
+            "get-celestial-scene": (get_celestial_scene, "api_call"),
+            "get-solar-system-scene": (get_solar_system_scene, "api_call"),
+            "get-celestial-tracks": (get_celestial_tracks, "api_call"),
+            "refresh-celestial-now": (refresh_celestial_now, "api_call"),
             "refresh-monitored-celestial-now": (
                 refresh_monitored_celestial_now,
-                "data_submission",
+                "api_call",
             ),
-            "get-monitored-celestial": (get_monitored_celestial, "data_request"),
-            "get-spacecraft-index": (get_spacecraft_index_entries, "data_request"),
-            "get-celestial-body-catalog": (get_celestial_body_catalog, "data_request"),
+            "get-monitored-celestial": (get_monitored_celestial, "api_call"),
+            "get-spacecraft-index": (get_spacecraft_index_entries, "api_call"),
+            "get-celestial-body-catalog": (get_celestial_body_catalog, "api_call"),
+            "get-celestial-ephemeris-status": (
+                get_celestial_ephemeris_status,
+                "api_call",
+            ),
+            "get-celestial-vector-snapshot-history": (
+                get_celestial_vector_snapshot_history,
+                "api_call",
+            ),
+            "delete-celestial-vector-snapshot": (
+                delete_celestial_vector_snapshot,
+                "api_call",
+            ),
+            "clear-celestial-vector-snapshots": (
+                clear_celestial_vector_snapshots,
+                "api_call",
+            ),
+            "prune-celestial-vector-snapshots": (
+                prune_celestial_vector_snapshots,
+                "api_call",
+            ),
+            "refresh-celestial-cache-now": (
+                refresh_celestial_cache_now,
+                "api_call",
+            ),
             "search-spacecraft-index": (
                 search_spacecraft_index_entries,
-                "data_request",
+                "api_call",
             ),
-            "create-monitored-celestial": (create_monitored_celestial, "data_submission"),
-            "update-monitored-celestial": (update_monitored_celestial, "data_submission"),
-            "delete-monitored-celestial": (delete_monitored_celestial, "data_submission"),
+            "create-monitored-celestial": (create_monitored_celestial, "api_call"),
+            "update-monitored-celestial": (update_monitored_celestial, "api_call"),
+            "delete-monitored-celestial": (delete_monitored_celestial, "api_call"),
             "toggle-monitored-celestial-enabled": (
                 toggle_monitored_celestial_enabled,
-                "data_submission",
+                "api_call",
             ),
         }
     )

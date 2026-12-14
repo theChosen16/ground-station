@@ -18,27 +18,36 @@ import asyncio
 import json
 import logging
 import socket
+import sys
 import threading
-from typing import Any, Dict, List, Union
+import time
+from typing import Any, Dict, List, Set, Union
 
 try:
     import SoapySDR
-except ImportError:  # e.g. Windows dev env without SoapySDR Python bindings built
-    SoapySDR = None  # type: ignore[assignment,misc]
 
-SOAPYSDR_AVAILABLE: bool = SoapySDR is not None
-
+    HAS_SOAPYSDR = True
+except ImportError:
+    SoapySDR = None
+    HAS_SOAPYSDR = False
 from zeroconf import ServiceStateChange
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncZeroconf
 
 # Configure logger
 logger = logging.getLogger("soapysdr-browser")
+DISCOVERY_SEARCH_SECONDS = 15
 
 # Store discovered servers here with a dictionary for each server containing all properties
 discovered_servers: Dict[str, Dict[str, Union[str, List[Any], int, float]]] = {}
 
 # Thread lock for safe access to discovered_servers from multiple threads/processes
 _servers_lock = threading.Lock()
+# Track in-flight async service handlers so discovery shutdown can drain cleanly.
+_service_event_tasks: Set[asyncio.Task] = set()
+# Keep at most one in-flight Added/Updated handler per logical mDNS service.
+_service_tasks_by_name: Dict[str, asyncio.Task] = {}
+# Suppress late probe logs once discovery shutdown has started.
+_discovery_shutting_down = threading.Event()
 
 
 # Custom JSON encoder to handle SoapySDR types
@@ -70,7 +79,6 @@ def update_discovered_servers(servers_data: Dict[str, Dict[str, Any]]) -> None:
     Args:
         servers_data: Dictionary of server data to update
     """
-    global discovered_servers
     with _servers_lock:
         discovered_servers.clear()
         discovered_servers.update(servers_data)
@@ -106,25 +114,56 @@ def soapysdr_to_dict(sdr_obj):
         return sdr_obj
 
 
+async def _run_soapy_probe(function_name: str, *args: Any, timeout: float) -> Any:
+    """Run native Soapy calls in a process that can be reaped on timeout or cancellation."""
+    # Drivers can print during initialization or interpreter shutdown. Reserve a
+    # duplicate of stdout for the JSON result and route driver output to stderr.
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import json, os, sys\n"
+        "with os.fdopen(os.dup(sys.stdout.fileno()), 'w') as output:\n"
+        "    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())\n"
+        "    from hardware import soapysdrbrowser as browser\n"
+        "    result = getattr(browser, sys.argv[1])(*json.loads(sys.argv[2]))\n"
+        "    json.dump(result, output, cls=browser.SoapySDREncoder)\n",
+        function_name,
+        json.dumps(args),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    communication = asyncio.create_task(process.communicate())
+    try:
+        # A thread timeout leaves native calls running and can prevent the whole
+        # discovery worker from exiting. Keep communication alive during cleanup
+        # so killing a blocked probe also drains its pipes and reaps the child.
+        stdout, stderr = await asyncio.wait_for(asyncio.shield(communication), timeout)
+    finally:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass  # The probe exited between the return-code check and kill.
+        await communication
+
+    if process.returncode != 0:
+        detail = stderr.decode(errors="replace").strip()
+        raise RuntimeError(f"SoapySDR probe exited with code {process.returncode}: {detail}")
+    return json.loads(stdout)
+
+
 async def query_sdrs_with_python_module(ip, port, timeout=5):
     """Query for SDRs using Python SoapySDR module with timeout protection."""
-    if not SOAPYSDR_AVAILABLE:
-        logger.warning(
-            "SoapySDR Python module is not installed; skipping remote device enumeration for %s:%s",
-            ip,
-            port,
-        )
-        return [], "soapy_unavailable"
+    if not HAS_SOAPYSDR:
+        logger.warning("SoapySDR Python bindings are not installed; skipping module query")
+        return [], "unavailable"
 
     try:
-        # This needs to run in a thread pool to avoid blocking the event loop
-        # Wrap with a timeout to prevent hanging on problematic servers
-        loop = asyncio.get_event_loop()
-        raw_results = await asyncio.wait_for(
-            loop.run_in_executor(None, _query_with_soapysdr_module, ip, port), timeout=timeout
+        raw_results = await _run_soapy_probe(
+            "_query_with_soapysdr_module", ip, port, timeout=timeout
         )
-
-        # Convert the results to serializable dictionaries
+        # Discovery lists devices without opening them. Capability/antenna reads
+        # belong to an explicit selected-device probe in the server process.
         serializable_results = [soapysdr_to_dict(device) for device in raw_results]
 
         logger.debug(f"Found {len(serializable_results)} devices on server {ip}:{port}")
@@ -138,18 +177,20 @@ async def query_sdrs_with_python_module(ip, port, timeout=5):
 
 
 def _query_with_soapysdr_module(ip, port):
-    """Execute the SoapySDR module query in a separate thread."""
-    if SoapySDR is None:
-        raise RuntimeError("SoapySDR module is not available")
+    """Enumerate devices and detach their data from native objects in the probe process."""
+    if not HAS_SOAPYSDR:
+        raise RuntimeError("SoapySDR Python bindings are not installed")
 
     try:
-        # Construct remote device arguments
-        args = {"driver": "remote", "remote:host": ip, "remote:port": str(port)}
+        # SoapyRemote requires a remote URL; remote:host/port are forwarded to
+        # device drivers and otherwise leave enumeration relying on discovery.
+        host = f"[{ip}]" if ":" in ip and not ip.startswith("[") else ip
+        args = {"driver": "remote", "remote": f"tcp://{host}:{port}"}
 
         # Enumerate devices
         results = SoapySDR.Device.enumerate(args)
 
-        return results
+        return [soapysdr_to_dict(device) for device in results]
     except Exception as e:
         logger.error(f"SoapySDR module error: {str(e)}")
         # Re-raise to be handled by the caller
@@ -183,8 +224,8 @@ async def query_server_for_sdrs(ip, port):
     # Server is reachable, try the SoapySDR Python module
     try:
         results, status = await query_sdrs_with_python_module(ip, port)
-        if results or status == "active":
-            return results, status
+        # Preserve timeout and missing-binding states for direct server queries.
+        return results, status
     except Exception as e:
         logger.error(f"Failed to query SDRs on {ip}:{port}: {str(e)}")
 
@@ -194,7 +235,7 @@ async def query_server_for_sdrs(ip, port):
 
 async def on_service_state_change(zeroconf, service_type, name, state_change):
     """Callback for service state changes."""
-    global discovered_servers
+    started_at = time.perf_counter()
     logger.info(f"Service {name} of type {service_type} state changed: {state_change}")
 
     if state_change is ServiceStateChange.Added or state_change is ServiceStateChange.Updated:
@@ -238,16 +279,20 @@ async def on_service_state_change(zeroconf, service_type, name, state_change):
                 discovered_servers[name] = server_info
 
                 if status == "active":
-                    logger.info(f"Server {name} has {len(connected_sdrs)} connected SDR devices")
-                    for i, sdr in enumerate(connected_sdrs):
-                        # Pretty-print SDR info for logging
-                        try:
-                            sdr_info = json.dumps(sdr, cls=SoapySDREncoder, indent=2)
-                            logger.debug(f"  SDR #{i+1}: {sdr_info}")
-                        except Exception as e:
-                            logger.error(f"Error formatting SDR info: {str(e)}")
+                    logger.info(
+                        "Server %s has %d connected SDR devices",
+                        name,
+                        len(connected_sdrs),
+                    )
                 else:
                     logger.warning(f"Server {name} is available but has status: {status}")
+
+            logger.debug(
+                "Service handler completed | name=%s state=%s elapsed=%.2fs",
+                name,
+                state_change,
+                time.perf_counter() - started_at,
+            )
 
     elif state_change is ServiceStateChange.Removed:
         logger.info(f"Service {name} removed")
@@ -256,9 +301,37 @@ async def on_service_state_change(zeroconf, service_type, name, state_change):
 
 
 # This is a wrapper that will handle the async callback properly
+def _service_state_change_done(service_name: str, task: asyncio.Task) -> None:
+    _service_event_tasks.discard(task)
+    current_task = _service_tasks_by_name.get(service_name)
+    if current_task is task:
+        _service_tasks_by_name.pop(service_name, None)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None and not _discovery_shutting_down.is_set():
+        logger.warning("Service state handler failed: %s", str(exc))
+
+
 def service_state_change_handler(zeroconf, service_type, name, state_change):
     """Handle the service state change by scheduling the async callback."""
-    asyncio.create_task(on_service_state_change(zeroconf, service_type, name, state_change))
+    if _discovery_shutting_down.is_set():
+        return
+    if state_change is ServiceStateChange.Added or state_change is ServiceStateChange.Updated:
+        running_task = _service_tasks_by_name.get(name)
+        if running_task is not None and not running_task.done():
+            logger.debug(
+                "Coalescing Soapy service event | name=%s state=%s pending_handlers=%d",
+                name,
+                state_change,
+                len(_service_event_tasks),
+            )
+            return
+    task = asyncio.create_task(on_service_state_change(zeroconf, service_type, name, state_change))
+    _service_event_tasks.add(task)
+    if state_change is ServiceStateChange.Added or state_change is ServiceStateChange.Updated:
+        _service_tasks_by_name[name] = task
+    task.add_done_callback(lambda done_task: _service_state_change_done(name, done_task))
 
 
 async def refresh_connected_sdrs():
@@ -290,6 +363,9 @@ async def refresh_connected_sdrs():
 
 async def discover_soapy_servers():
     """Discover SoapyRemote servers using AsyncZeroconf."""
+    _discovery_shutting_down.clear()
+    _service_event_tasks.clear()
+    _service_tasks_by_name.clear()
     logger.info("Starting mDNS discovery for SoapyRemote servers...")
 
     # Create AsyncZeroconf instance
@@ -306,9 +382,8 @@ async def discover_soapy_servers():
     )
 
     try:
-        search_duration = 15
-        logger.info(f"Searching for {search_duration} seconds...")
-        await asyncio.sleep(search_duration)
+        logger.info(f"Searching for {DISCOVERY_SEARCH_SECONDS} seconds...")
+        await asyncio.sleep(DISCOVERY_SEARCH_SECONDS)
 
         if discovered_servers:
             logger.debug("Found the following potential SoapyRemote servers:")
@@ -334,10 +409,29 @@ async def discover_soapy_servers():
 
     except asyncio.CancelledError:
         logger.info("Discovery cancelled...")
+        # Cancel handlers before draining them so SIGTERM can reap a blocked
+        # probe before the task manager has to kill the discovery worker.
+        for task in list(_service_event_tasks):
+            task.cancel()
     finally:
+        _discovery_shutting_down.set()
         logger.info("Closing Zeroconf browser...")
         await browser.async_cancel()
         await azc.async_close()
+        if _service_event_tasks:
+            pending_tasks = list(_service_event_tasks)
+            logger.info(
+                "Waiting for %d pending Soapy service handler task(s) to settle...",
+                len(pending_tasks),
+            )
+            done, pending = await asyncio.wait(pending_tasks)
+            logger.info(
+                "Soapy service handler drain complete: done=%d pending_cancelled=%d",
+                len(done),
+                len(pending),
+            )
+            _service_event_tasks.clear()
+            _service_tasks_by_name.clear()
         logger.info("Discovery completed.")
 
 
@@ -382,18 +476,3 @@ def get_active_servers_with_sdrs():
             active_servers[name] = server_info
 
     return active_servers
-
-
-# When you want to run this function:
-# asyncio.run(discover_soapy_servers())
-
-
-# To periodically refresh the SDR list:
-async def monitor_soapy_servers(refresh_interval=60):
-    """Continuously monitor SoapyRemote servers and their connected SDRs."""
-    await discover_soapy_servers()
-
-    while True:
-        logger.info(f"Waiting {refresh_interval} seconds before refreshing SDR list...")
-        await asyncio.sleep(refresh_interval)
-        await refresh_connected_sdrs()

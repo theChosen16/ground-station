@@ -88,12 +88,14 @@ except ImportError:
 os.environ.setdefault("GR_BUFFER_TYPE", "vmcirc_mmap_tmpfile")
 
 from gnuradio import blocks, gr  # noqa: E402
-from satellites.components.demodulators.bpsk_demodulator import bpsk_demodulator  # noqa: E402
 from scipy import signal  # noqa: E402
 
 from constants import FramingType  # noqa: E402
 from demodulators.basedecoderprocess import BaseDecoderProcess  # noqa: E402
+from demodulators.bpskdemodulator import create_bpsk_demodulator  # noqa: E402
+from demodulators.decoderspec import DecoderCapabilities  # noqa: E402
 from demodulators.deframerfactory import create_bpsk_deframer  # noqa: E402
+from demodulators.dsp import Decimator, Mixer  # noqa: E402
 from telemetry.parser import TelemetryParser  # noqa: E402
 
 logger = logging.getLogger("bpskdecoder")
@@ -156,7 +158,7 @@ class BPSKMessageHandler(gr.basic_block):
                 self.packets_decoded += 1
                 callsigns = None
 
-                # AX.25/USP callsign parsing and HDLC flag wrapping only when AX.25 framing
+                # AX.25 callsign parsing and HDLC flag wrapping only when AX.25 framing.
                 if self.framing == FramingType.AX25:
                     try:
                         if len(packet_data) >= 14:
@@ -181,7 +183,6 @@ class BPSKMessageHandler(gr.basic_block):
                 if self.framing == FramingType.AX25:
                     # Add HDLC flags for compatibility with AX.25 parsers
                     out_bytes = bytes([0x7E]) + packet_data + bytes([0x7E])
-
                 if self.callback:
                     self.callback(out_bytes, callsigns)
             else:
@@ -357,13 +358,10 @@ class BPSKFlowgraph(gr.top_block):
             # Create BPSK demodulator
             # The FLL (Frequency Lock Loop) handles any residual frequency offset
             # after our frequency translation, so we set f_offset=0 and let it auto-track
-            demod = bpsk_demodulator(
+            demod = create_bpsk_demodulator(
                 baudrate=self.baudrate,
                 samp_rate=self.sample_rate,
-                iq=True,
-                f_offset=0,  # Let FLL auto-track with 250 Hz bandwidth
                 differential=self.differential,
-                manchester=False,
                 options=options,
             )
 
@@ -503,6 +501,7 @@ class BPSKDecoder(BaseDecoderProcess):
         # BPSK-specific attributes
         self.sample_rate = None  # VFO bandwidth sample rate (after decimation)
         self.sdr_sample_rate = None  # Full SDR sample rate
+        self.mixer = Mixer()
         self.sdr_center_freq = None  # SDR center frequency
         self.decimation_filter = None  # Filter for decimation
         self.batch_interval = batch_interval
@@ -617,16 +616,11 @@ class BPSKDecoder(BaseDecoderProcess):
 
     def _frequency_translate(self, samples, offset_freq, sample_rate):
         """Translate frequency by offset (shift signal in frequency domain)."""
-        if offset_freq == 0:
-            return samples
-
-        # Generate complex exponential for frequency shift
-        t = np.arange(len(samples)) / sample_rate
-        shift = np.exp(-2j * np.pi * offset_freq * t)
-        return samples * shift
+        # The mixer keeps its phase continuous across chunks and retunes.
+        return self.mixer.shift(samples, -offset_freq, sample_rate)
 
     def _design_decimation_filter(self, decimation_factor, bandwidth, sample_rate):
-        """Design low-pass filter for decimation."""
+        """Design the low-pass filter and return a decimator that applies it chunk by chunk."""
         # Cutoff at bandwidth/2 (Nyquist for target bandwidth)
         cutoff = bandwidth / 2
         # Transition band: 10% of bandwidth
@@ -635,17 +629,16 @@ class BPSKDecoder(BaseDecoderProcess):
         numtaps = int(sample_rate / transition) | 1  # Ensure odd
         if numtaps > 1001:  # Limit filter length
             numtaps = 1001
-        return signal.firwin(numtaps, cutoff, fs=sample_rate)
+        return Decimator(signal.firwin(numtaps, cutoff, fs=sample_rate), decimation_factor)
 
     def _decimate_iq(self, samples, decimation_factor):
         """Decimate IQ samples with filtering."""
         if decimation_factor == 1:
             return samples
 
-        # Apply low-pass filter
-        filtered = signal.lfilter(self.decimation_filter, 1, samples)
-        # Decimate
-        return filtered[::decimation_factor]
+        # The decimator carries its filter history and sample position across chunks.
+        assert self.decimation_filter is not None
+        return self.decimation_filter.process(samples)
 
     def _is_doka_signal(self):
         """
@@ -685,12 +678,6 @@ class BPSKDecoder(BaseDecoderProcess):
             "clock_recovery_bandwidth": 0.08,
             "clock_recovery_limit": 0.005,
         }
-
-    def _get_payload_protocol(self):
-        """BPSK uses CCSDS for DOKA, AX.25 otherwise"""
-        if self.framing == FramingType.DOKA:
-            return "ccsds"
-        return "ax25"
 
     def _is_vfo_in_sdr_bandwidth(self, vfo_center, sdr_center, sdr_sample_rate):
         """
@@ -735,7 +722,7 @@ class BPSKDecoder(BaseDecoderProcess):
         msg = {
             "type": "decoder-status",
             "status": status.value,
-            "decoder_type": "bpsk",
+            "decoder_type": self._get_decoder_type(),
             "decoder_id": self.decoder_id,
             "session_id": self.session_id,
             "vfo": self.vfo,
@@ -827,7 +814,7 @@ class BPSKDecoder(BaseDecoderProcess):
 
         msg = {
             "type": "decoder-stats",
-            "decoder_type": "bpsk",
+            "decoder_type": self._get_decoder_type(),
             "session_id": self.session_id,
             "vfo": self.vfo,
             "timestamp": time.time(),
@@ -935,6 +922,7 @@ class BPSKDecoder(BaseDecoderProcess):
                         sdr_rate = iq_message.get("sample_rate")
 
                         if samples is None or len(samples) == 0:
+                            self._prepare_decimation(iq_message)
                             continue
 
                         # Update sample count
@@ -950,6 +938,7 @@ class BPSKDecoder(BaseDecoderProcess):
                         vfo_state_dict = vfo_states.get(self.vfo)
 
                         if not vfo_state_dict or not vfo_state_dict.get("active", False):
+                            self._reset_decimation()
                             continue  # VFO not active, skip
 
                         # Cache VFO state for metadata purposes
@@ -964,6 +953,7 @@ class BPSKDecoder(BaseDecoderProcess):
                         )
 
                         if not is_in_band:
+                            self._reset_decimation()
                             # VFO is outside SDR bandwidth - enter sleeping state
                             with self.stats_lock:
                                 self.stats["samples_dropped_out_of_band"] += len(samples)
@@ -1008,6 +998,9 @@ class BPSKDecoder(BaseDecoderProcess):
                                     "sdr_center_mhz": round(sdr_center / 1e6, 3),
                                 },
                             )
+
+                        # Do not filter across receiver gaps or missing subscriber chunks.
+                        self._prepare_decimation(iq_message)
 
                         # Initialize on first message
                         if self.sdr_sample_rate is None:
@@ -1071,6 +1064,9 @@ class BPSKDecoder(BaseDecoderProcess):
                         self._update_power_measurement(power_dbfs)
 
                         # Step 2: Decimate to target sample rate
+                        if self.sdr_sample_rate is None or self.sample_rate is None:
+                            # Initialization can defer until a valid IQ chunk arrives.
+                            continue
                         decimation = int(self.sdr_sample_rate / self.sample_rate)
                         if decimation < 1:
                             decimation = 1
@@ -1148,7 +1144,7 @@ class BPSKDecoder(BaseDecoderProcess):
         msg = {
             "type": "decoder-status",
             "status": "closed",
-            "decoder_type": "bpsk",
+            "decoder_type": self._get_decoder_type(),
             "decoder_id": self.decoder_id,
             "session_id": self.session_id,
             "vfo": self.vfo,
@@ -1160,3 +1156,17 @@ class BPSKDecoder(BaseDecoderProcess):
                 self.stats["data_messages_out"] += 1
         except queue.Full:
             pass
+
+
+# What the decoder registry needs to know about this decoder.
+DECODER = DecoderCapabilities(
+    name="bpsk",
+    decoder_class=BPSKDecoder,
+    needs_raw_iq=True,  # Works on raw IQ samples
+    required_demodulator=None,  # No demodulator needed
+    demodulator_mode=None,
+    default_bandwidth=20000,  # 20 kHz typical
+    supports_transmitter_config=True,
+    restart_on_params=["baudrate", "differential", "framing", "framing_params"],
+    description="Binary Phase Shift Keying decoder",
+)

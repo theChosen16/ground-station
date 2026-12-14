@@ -18,25 +18,12 @@
  */
 
 import React, { useEffect, useRef, useState } from 'react';
-import {
-    Alert,
-    AlertTitle,
-    Box,
-    Button,
-    Chip,
-    CircularProgress,
-    Dialog,
-    DialogActions,
-    DialogContent,
-    DialogTitle,
-    Divider,
-    Stack,
-    Typography,
-} from '@mui/material';
+import {Alert,AlertTitle,Box,Chip,CircularProgress,Dialog,DialogActions,DialogContent,DialogTitle,Divider,Stack,Typography,} from '@mui/material';
 import Grid from '@mui/material/Grid';
 import RestartAltIcon from '@mui/icons-material/RestartAlt';
 import { useSocket } from '../../common/socket.jsx';
 import { useTranslation } from 'react-i18next';
+import CapsButton from '../../common/capsbutton.jsx';
 
 const RESTART_COUNTDOWN_SECONDS = 15;
 
@@ -111,27 +98,27 @@ const ServiceControlCard = () => {
         const now = new Date();
         setRequestedAt(now);
 
-        socket.emit('service_control', 'restart_service', null, (response) => {
-            if (response?.status === 'success') {
-                setCountdown(RESTART_COUNTDOWN_SECONDS);
-                setRestartState('countdown');
-                setStatusMessage(
-                    t('maintenance.restart_accepted', {
-                        defaultValue: 'Restart accepted. Existing connections will terminate. Auto-reload starts in {{seconds}} seconds.',
-                        seconds: RESTART_COUNTDOWN_SECONDS,
-                    })
-                );
-                return;
-            }
-
-            setRestartState('error');
-            setStatusMessage(
-                t('maintenance.restart_failed', {
-                    defaultValue: 'Failed to restart service: {{error}}',
-                    error: response?.error || t('maintenance.unknown_error', { defaultValue: 'unknown error' }),
-                })
-            );
-        });
+        socket.emit("api.call", {
+  cmd: "service.restart_service",
+  data: null
+}, response => {
+  if (response?.success) {
+    setCountdown(RESTART_COUNTDOWN_SECONDS);
+    setRestartState('countdown');
+    setStatusMessage(t('maintenance.restart_accepted', {
+      defaultValue: 'Restart accepted. Existing connections will terminate. Auto-reload starts in {{seconds}} seconds.',
+      seconds: RESTART_COUNTDOWN_SECONDS
+    }));
+    return;
+  }
+  setRestartState('error');
+  setStatusMessage(t('maintenance.restart_failed', {
+    defaultValue: 'Failed to restart service: {{error}}',
+    error: response?.error || t('maintenance.unknown_error', {
+      defaultValue: 'unknown error'
+    })
+  }));
+});
     };
 
     const statusSeverity = restartState === 'error' ? 'error' : 'warning';
@@ -192,7 +179,7 @@ const ServiceControlCard = () => {
                 </Grid>
 
                 <Grid size={{ xs: 12, md: 4 }} sx={{ display: 'flex', alignItems: 'center' }}>
-                    <Button
+                    <CapsButton
                         variant="contained"
                         color="error"
                         startIcon={isRestarting ? <CircularProgress size={20} color="inherit" /> : <RestartAltIcon />}
@@ -201,7 +188,7 @@ const ServiceControlCard = () => {
                         fullWidth
                     >
                         {isRestarting ? t('maintenance.restarting') : t('maintenance.restart_service_button')}
-                    </Button>
+                    </CapsButton>
                 </Grid>
 
             </Grid>
@@ -213,7 +200,7 @@ const ServiceControlCard = () => {
                 maxWidth="sm"
             >
                 <DialogTitle>{t('maintenance.confirm_restart_title')}</DialogTitle>
-                <DialogContent>
+                <DialogContent sx={{ pt: '24px !important' }}>
                     <Stack spacing={1.5}>
                         <Typography variant="body2">
                             {t('maintenance.confirm_restart_message')}
@@ -261,13 +248,13 @@ const ServiceControlCard = () => {
                     </Stack>
                 </DialogContent>
                 <DialogActions>
-                    <Button
+                    <CapsButton
                         onClick={() => setConfirmRestartOpen(false)}
                         disabled={isRestarting}
                     >
                         {t('maintenance.cancel')}
-                    </Button>
-                    <Button
+                    </CapsButton>
+                    <CapsButton
                         onClick={handleServiceRestart}
                         color="error"
                         variant="contained"
@@ -275,7 +262,7 @@ const ServiceControlCard = () => {
                         startIcon={isRestarting ? <CircularProgress size={18} color="inherit" /> : null}
                     >
                         {t('maintenance.yes_restart')}
-                    </Button>
+                    </CapsButton>
                 </DialogActions>
             </Dialog>
         </>

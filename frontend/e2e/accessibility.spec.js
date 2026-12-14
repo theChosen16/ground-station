@@ -8,22 +8,41 @@ test.describe('Accessibility - Keyboard Navigation', () => {
   test('should allow tab navigation on home page', async ({ page }) => {
     await page.goto('/');
     await page.waitForLoadState('domcontentloaded');
-    await page.waitForTimeout(2000);
+    // The initial Socket.IO payload can take longer than a fixed delay. Keyboard
+    // navigation is only meaningful after the blocking connection overlay ends.
+    await expect(page.getByTestId('connection-overlay')).toBeHidden({ timeout: 30_000 });
 
-    // Press tab multiple times
-    await page.keyboard.press('Tab');
-    await page.keyboard.press('Tab');
-    await page.keyboard.press('Tab');
+    let foundVisibleFocus = false;
 
-    // Check that focus moved to a visible element
-    const isFocusedVisible = await page.evaluate(() => {
-      const el = document.activeElement;
-      if (!el || el === document.body) return false;
-      const rect = el.getBoundingClientRect();
-      const style = window.getComputedStyle(el);
-      return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
-    });
-    expect(isFocusedVisible).toBe(true);
+    // Tab through a bounded number of elements until a visible focused element is found.
+    // Focus traps and drawer sentinels can be present in the DOM but not visually rendered.
+    for (let i = 0; i < 12; i++) {
+      await page.keyboard.press('Tab');
+
+      const isFocusedVisible = await page.evaluate(() => {
+        const el = document.activeElement;
+        if (!el || el === document.body) return false;
+
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        const ariaHidden = el.getAttribute('aria-hidden') === 'true';
+
+        return (
+          rect.width > 0 &&
+          rect.height > 0 &&
+          style.visibility !== 'hidden' &&
+          style.display !== 'none' &&
+          !ariaHidden
+        );
+      });
+
+      if (isFocusedVisible) {
+        foundVisibleFocus = true;
+        break;
+      }
+    }
+
+    expect(foundVisibleFocus).toBe(true);
   });
 
   test('should allow Enter key to activate navigation links', async ({ page }) => {

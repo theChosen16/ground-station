@@ -18,6 +18,7 @@
  */
 
 import React, { useEffect, useState } from 'react';
+import CapsButton from '../common/capsbutton.jsx';
 import {
     Dialog,
     DialogTitle,
@@ -69,14 +70,17 @@ import RecordingDialog from '../filebrowser/recording-dialog.jsx';
 import AudioDialog from '../filebrowser/audio-dialog.jsx';
 import TranscriptionDialog from '../filebrowser/transcription-dialog.jsx';
 import TelemetryViewerDialog from '../filebrowser/telemetry-viewer-dialog.jsx';
+import { useTranslation } from 'react-i18next';
+import {useDialogLauncher, useDialogSelection} from '../common/dialog-navigation.jsx';
 
-const ObservationDataDialog = ({ open, onClose, observation }) => {
+const ObservationDataDialogContent = ({ open, onClose, observation }) => {
+    const { t } = useTranslation('common');
     const { socket } = useSocket();
     const dispatch = useDispatch();
     const [files, setFiles] = useState([]);
     const [loading, setLoading] = useState(false);
     const [observationLoading, setObservationLoading] = useState(false);
-    const [selectedFile, setSelectedFile] = useState(null);
+    const [selectedFile, setSelectedFile] = useDialogSelection('file', files);
     const [fileDetailsOpen, setFileDetailsOpen] = useState(false);
     const [telemetryMetadata, setTelemetryMetadata] = useState(null);
     const [telemetryViewerOpen, setTelemetryViewerOpen] = useState(false);
@@ -118,52 +122,55 @@ const ObservationDataDialog = ({ open, onClose, observation }) => {
 
         setLoading(true);
 
-        // Listen for file browser response
-        const handleFileBrowserState = (state) => {
-            if (state.action === 'list-files') {
-                console.log('Observation ID:', observation.id);
-                console.log('Total files received:', state.items?.length || 0);
-
-                // Try to match files by observation ID
-                const sessionId = `internal:${observation.id}`;
-
-                const matchingFiles = state.items.filter(file => {
-                    // Check if session_id matches (backend should set this for scheduled observations)
-                    if (file.session_id === sessionId) return true;
-
-                    // Check if observation_id field exists and matches
-                    if (file.observation_id === observation.id) return true;
-
-                    // Check if metadata has observation_id
-                    if (file.metadata?.observation_id === observation.id) return true;
-
-                    // Check if filename contains observation ID
-                    const filename = file.name || file.filename || '';
-                    if (filename.includes(observation.id)) return true;
-
-                    return false;
-                });
-
-                setFiles(matchingFiles);
-                setLoading(false);
-            }
-        };
-
-        socket.on('file_browser_state', handleFileBrowserState);
-
-        // Request all files
-        socket.emit('file_browser', 'list-files', {
-            showRecordings: true,
-            showSnapshots: true,
-            showDecoded: true,
-            showAudio: true,
-            showTranscriptions: true,
+        // Request only this observation's compact page.  The File Browser no
+        // longer broadcasts its complete storage inventory to every dialog.
+        let cancelled = false;
+        socket.emit('api.call', {
+            cmd: 'filebrowser.query',
+            data: {
+                sessionId: `internal:${observation.id}`,
+                observationId: observation.id,
+                pageSize: 100,
+                sortBy: 'created',
+                sortOrder: 'desc',
+            },
+        }, (result) => {
+            if (cancelled) return;
+            setFiles(result?.success ? result.data?.items || [] : []);
+            setLoading(false);
         });
 
         return () => {
-            socket.off('file_browser_state', handleFileBrowserState);
+            cancelled = true;
         };
     }, [open, observation?.id, socket]);
+
+    useEffect(() => {
+        setFileDetailsOpen(false);
+        setTelemetryViewerOpen(false);
+        setTelemetryMetadata(null);
+        if (!selectedFile) return;
+        setActiveTab(1);
+        if (selectedFile.type !== 'decoded' || !selectedFile.url?.endsWith('.bin')) {
+            setFileDetailsOpen(true);
+            return;
+        }
+        const controller = new AbortController();
+        const load = async () => {
+            try {
+                const response = await fetch(selectedFile.url.replace(/\.bin$/, '.json'), {signal: controller.signal});
+                if (!response.ok) throw new Error('Metadata unavailable');
+                const metadata = await response.json();
+                if (controller.signal.aborted) return;
+                setTelemetryMetadata(metadata);
+                setTelemetryViewerOpen(true);
+            } catch {
+                if (!controller.signal.aborted) setFileDetailsOpen(true);
+            }
+        };
+        void load();
+        return () => controller.abort();
+    }, [selectedFile?.id, selectedFile?.url, selectedFile?.type]);
 
     const getFileIcon = (type) => {
         switch (type) {
@@ -270,18 +277,26 @@ const ObservationDataDialog = ({ open, onClose, observation }) => {
             fullWidth
             PaperProps={{
                 sx: {
-                    bgcolor: 'background.default'
-                }
+                    bgcolor: 'background.paper',
+                    border: (theme) => `1px solid ${theme.palette.divider}`,
+                    borderRadius: 2,
+                },
             }}
         >
-            <DialogTitle>
+            <DialogTitle
+                sx={{
+                    bgcolor: (theme) => theme.palette.mode === 'dark' ? 'grey.900' : 'grey.100',
+                    borderBottom: (theme) => `1px solid ${theme.palette.divider}`,
+                    py: 2.5,
+                }}
+            >
                 <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                     <Box>
                         <Typography variant="h6">
                             {latestObservation?.name || `${latestObservation?.satellite?.name || 'Unknown'} Observation`}
                         </Typography>
                         <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
-                            {latestObservation?.satellite?.name || 'Unknown Satellite'} • ID: {latestObservation?.id || 'N/A'}
+                            {latestObservation?.satellite?.name || 'Unknown Satellite'} {t('observation_data_dialog.id', { defaultValue: '• ID:' })} {latestObservation?.id || 'N/A'}
                         </Typography>
                     </Box>
                     <Chip 
@@ -301,14 +316,31 @@ const ObservationDataDialog = ({ open, onClose, observation }) => {
             <Tabs 
                 value={activeTab} 
                 onChange={(e, newValue) => setActiveTab(newValue)}
-                sx={{ borderBottom: 1, borderColor: 'divider', px: 3 }}
+                sx={{
+                    borderBottom: 1,
+                    borderColor: 'divider',
+                    px: 3,
+                    bgcolor: (theme) => theme.palette.mode === 'dark' ? 'grey.900' : 'grey.100',
+                }}
             >
-                <Tab label="Execution Timeline" />
-                <Tab label="Downloaded Data" />
-                {latestObservation?.error_message && <Tab label="Error Details" />}
+                <Tab label={t('observation_data_dialog.execution_timeline', { defaultValue: 'Execution Timeline' })} />
+                <Tab label={t('observation_data_dialog.downloaded_data', { defaultValue: 'Downloaded Data' })} />
+                {latestObservation?.error_message && <Tab label={t('observation_data_dialog.error_details', { defaultValue: 'Error Details' })} />}
             </Tabs>
 
-            <DialogContent sx={{ minHeight: 400 }}>
+            <DialogContent
+                dividers
+                sx={{
+                    bgcolor: (theme) => (
+                        theme.palette.mode === 'dark'
+                            ? theme.palette.background.elevated
+                            : theme.palette.background.paper
+                    ),
+                    px: 3,
+                    py: 3,
+                    minHeight: 400,
+                }}
+            >
                 {observationLoading ? (
                     <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: 400 }}>
                         <CircularProgress />
@@ -361,10 +393,10 @@ const ObservationDataDialog = ({ open, onClose, observation }) => {
                             <Box sx={{ textAlign: 'center', py: 4 }}>
                                 <ScheduleIcon sx={{ fontSize: 48, color: 'text.secondary', mb: 2 }} />
                                 <Typography variant="body2" color="text.secondary">
-                                    No execution events recorded yet.
+                                    {t('observation_data_dialog.no_execution_events_recorded_yet', { defaultValue: 'No execution events recorded yet.' })}
                                 </Typography>
                                 <Typography variant="caption" color="text.secondary">
-                                    Events will appear here once the observation starts executing.
+                                    {t('observation_data_dialog.events_will_appear_here_once_the_observation_starts_exec', { defaultValue: 'Events will appear here once the observation starts executing.' })}
                                 </Typography>
                             </Box>
                         )}
@@ -375,7 +407,7 @@ const ObservationDataDialog = ({ open, onClose, observation }) => {
                 {activeTab === 1 && (
                     <Box>
                         <Typography variant="subtitle2" sx={{ mb: 2 }}>
-                            Data Files ({files.length})
+                            {t('observation_data_dialog.data_files', { defaultValue: 'Data Files (' })}{files.length})
                         </Typography>
 
                         {loading ? (
@@ -385,16 +417,16 @@ const ObservationDataDialog = ({ open, onClose, observation }) => {
                         ) : files.length === 0 ? (
                             <Box sx={{ textAlign: 'center', py: 4 }}>
                                 <Typography variant="body2" color="text.secondary" sx={{ fontStyle: 'italic', mb: 2 }}>
-                                    No data files found for this observation.
+                                    {t('observation_data_dialog.no_data_files_found_for_this_observation', { defaultValue: 'No data files found for this observation.' })}
                                 </Typography>
                                 <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
-                                    Files will appear here when:
+                                    {t('observation_data_dialog.files_will_appear_here_when', { defaultValue: 'Files will appear here when:' })}
                                 </Typography>
                                 <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
-                                    • The observation has completed successfully
+                                    {t('observation_data_dialog.the_observation_has_completed_successfully', { defaultValue: '• The observation has completed successfully' })}
                                 </Typography>
                                 <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
-                                    • Tasks (IQ recording, audio, decoding) generated output files
+                                    {t('observation_data_dialog.tasks_iq_recording_audio_decoding_generated_output_files', { defaultValue: '• Tasks (IQ recording, audio, decoding) generated output files' })}
                                 </Typography>
                             </Box>
                         ) : (
@@ -425,28 +457,7 @@ const ObservationDataDialog = ({ open, onClose, observation }) => {
                                         console.error('Error parsing date:', e, file.created);
                                     }
 
-                                    const handleFileClick = async () => {
-                                        // For decoded telemetry files (.bin), fetch metadata and open telemetry viewer
-                                        if (file.type === 'decoded' && file.url && file.url.endsWith('.bin')) {
-                                            try {
-                                                const metadataUrl = file.url.replace('.bin', '.json');
-                                                const response = await fetch(metadataUrl);
-                                                const metadata = await response.json();
-                                                setSelectedFile(file);
-                                                setTelemetryMetadata(metadata);
-                                                setTelemetryViewerOpen(true);
-                                            } catch (error) {
-                                                console.error('Failed to fetch telemetry metadata:', error);
-                                                // Fallback to simple dialog
-                                                setSelectedFile(file);
-                                                setFileDetailsOpen(true);
-                                            }
-                                        } else {
-                                            // For other file types, use standard dialogs
-                                            setSelectedFile(file);
-                                            setFileDetailsOpen(true);
-                                        }
-                                    };
+                                    const handleFileClick = () => setSelectedFile(file);
 
                                     return (
                                         <ListItemButton
@@ -478,14 +489,14 @@ const ObservationDataDialog = ({ open, onClose, observation }) => {
                 {activeTab === 2 && latestObservation?.error_message && (
                     <Box>
                         <Alert severity="error" sx={{ mb: 3 }}>
-                            <AlertTitle>Error Information</AlertTitle>
+                            <AlertTitle>{t('observation_data_dialog.error_information', { defaultValue: 'Error Information' })}</AlertTitle>
                             <Grid container spacing={2} sx={{ mt: 1 }}>
                                 <Grid item xs={12} md={4}>
-                                    <Typography variant="caption" color="text.secondary">Total Errors</Typography>
+                                    <Typography variant="caption" color="text.secondary">{t('observation_data_dialog.total_errors', { defaultValue: 'Total Errors' })}</Typography>
                                     <Typography variant="h6">{latestObservation?.error_count || 0}</Typography>
                                 </Grid>
                                 <Grid item xs={12} md={8}>
-                                    <Typography variant="caption" color="text.secondary">Last Error Time</Typography>
+                                    <Typography variant="caption" color="text.secondary">{t('observation_data_dialog.last_error_time', { defaultValue: 'Last Error Time' })}</Typography>
                                     <Typography variant="body2">{formatDateTime(latestObservation?.last_error_time)}</Typography>
                                 </Grid>
                             </Grid>
@@ -493,7 +504,7 @@ const ObservationDataDialog = ({ open, onClose, observation }) => {
 
                         <Paper elevation={2} sx={{ p: 2 }}>
                             <Typography variant="subtitle2" gutterBottom>
-                                Last Error Message
+                                {t('observation_data_dialog.last_error_message', { defaultValue: 'Last Error Message' })}
                             </Typography>
                             <Divider sx={{ my: 1 }} />
                             <Typography 
@@ -516,25 +527,44 @@ const ObservationDataDialog = ({ open, onClose, observation }) => {
                 )}
             </DialogContent>
             
-            <DialogActions>
-                <Button onClick={onClose} variant="contained">
-                    Close
-                </Button>
+            <DialogActions
+                sx={{
+                    bgcolor: (theme) => theme.palette.mode === 'dark' ? 'grey.900' : 'grey.100',
+                    borderTop: (theme) => `1px solid ${theme.palette.divider}`,
+                    px: 3,
+                    py: 2.5,
+                    gap: 2,
+                }}
+            >
+                <CapsButton
+                    onClick={onClose}
+                    variant="outlined"
+                    sx={{
+                        borderColor: (theme) => theme.palette.mode === 'dark' ? 'grey.700' : 'grey.400',
+                        '&:hover': {
+                            borderColor: (theme) => theme.palette.mode === 'dark' ? 'grey.600' : 'grey.500',
+                            bgcolor: (theme) => theme.palette.mode === 'dark' ? 'grey.800' : 'grey.200',
+                        },
+                    }}
+                >
+                    {t('observation_data_dialog.close', { defaultValue: 'Close' })}
+                </CapsButton>
             </DialogActions>
 
             {/* File Detail Dialogs */}
             {selectedFile?.type === 'recording' && (
                 <RecordingDialog
                     open={fileDetailsOpen}
-                    onClose={() => setFileDetailsOpen(false)}
+                    onClose={() => setSelectedFile(null)}
                     recording={selectedFile}
+                    socket={socket}
                 />
             )}
 
             {selectedFile?.type === 'audio' && (
                 <AudioDialog
                     open={fileDetailsOpen}
-                    onClose={() => setFileDetailsOpen(false)}
+                    onClose={() => setSelectedFile(null)}
                     audio={selectedFile}
                 />
             )}
@@ -542,7 +572,7 @@ const ObservationDataDialog = ({ open, onClose, observation }) => {
             {selectedFile?.type === 'transcription' && (
                 <TranscriptionDialog
                     open={fileDetailsOpen}
-                    onClose={() => setFileDetailsOpen(false)}
+                    onClose={() => setSelectedFile(null)}
                     transcription={selectedFile}
                 />
             )}
@@ -558,20 +588,46 @@ const ObservationDataDialog = ({ open, onClose, observation }) => {
                 }}
                 file={selectedFile}
                 metadata={telemetryMetadata}
+                socket={socket}
+                onMetadataChange={setTelemetryMetadata}
             />
 
             {/* Simple preview for decoded image files and snapshots */}
             {(selectedFile?.type === 'decoded' || selectedFile?.type === 'snapshot') && !telemetryViewerOpen && (
                 <Dialog
                     open={fileDetailsOpen}
-                    onClose={() => setFileDetailsOpen(false)}
+                    onClose={() => setSelectedFile(null)}
                     maxWidth="lg"
                     fullWidth
+                    PaperProps={{
+                        sx: {
+                            bgcolor: 'background.paper',
+                            border: (theme) => `1px solid ${theme.palette.divider}`,
+                            borderRadius: 2,
+                        },
+                    }}
                 >
-                    <DialogTitle>
+                    <DialogTitle
+                        sx={{
+                            bgcolor: (theme) => theme.palette.mode === 'dark' ? 'grey.900' : 'grey.100',
+                            borderBottom: (theme) => `1px solid ${theme.palette.divider}`,
+                            py: 2.5,
+                        }}
+                    >
                         {selectedFile?.name || selectedFile?.filename}
                     </DialogTitle>
-                    <DialogContent>
+                    <DialogContent
+                        dividers
+                        sx={{
+                            bgcolor: (theme) => (
+                                theme.palette.mode === 'dark'
+                                    ? theme.palette.background.elevated
+                                    : theme.palette.background.paper
+                            ),
+                            px: 3,
+                            py: 3,
+                        }}
+                    >
                         {selectedFile?.url && (selectedFile.url.endsWith('.png') || selectedFile.url.endsWith('.jpg') || selectedFile.url.endsWith('.jpeg')) ? (
                             <Box sx={{ textAlign: 'center' }}>
                                 <img
@@ -582,17 +638,38 @@ const ObservationDataDialog = ({ open, onClose, observation }) => {
                             </Box>
                         ) : (
                             <Typography variant="body2" color="text.secondary">
-                                Preview not available for this file type.
+                                {t('observation_data_dialog.preview_not_available_for_this_file_type', { defaultValue: 'Preview not available for this file type.' })}
                             </Typography>
                         )}
                     </DialogContent>
-                    <DialogActions>
-                        <Button onClick={() => window.open(selectedFile.url, '_blank')}>
-                            Download
-                        </Button>
-                        <Button onClick={() => setFileDetailsOpen(false)} variant="contained">
-                            Close
-                        </Button>
+                    <DialogActions
+                        sx={{
+                            bgcolor: (theme) => theme.palette.mode === 'dark' ? 'grey.900' : 'grey.100',
+                            borderTop: (theme) => `1px solid ${theme.palette.divider}`,
+                            px: 3,
+                            py: 2.5,
+                            gap: 2,
+                        }}
+                    >
+                        <CapsButton
+                            onClick={() => window.open(selectedFile.url, '_blank')}
+                            variant="contained"
+                        >
+                            {t('observation_data_dialog.download', { defaultValue: 'Download' })}
+                        </CapsButton>
+                        <CapsButton
+                            onClick={() => setSelectedFile(null)}
+                            variant="outlined"
+                            sx={{
+                                borderColor: (theme) => theme.palette.mode === 'dark' ? 'grey.700' : 'grey.400',
+                                '&:hover': {
+                                    borderColor: (theme) => theme.palette.mode === 'dark' ? 'grey.600' : 'grey.500',
+                                    bgcolor: (theme) => theme.palette.mode === 'dark' ? 'grey.800' : 'grey.200',
+                                },
+                            }}
+                        >
+                            {t('observation_data_dialog.close', { defaultValue: 'Close' })}
+                        </CapsButton>
                     </DialogActions>
                 </Dialog>
             )}
@@ -600,4 +677,8 @@ const ObservationDataDialog = ({ open, onClose, observation }) => {
     );
 };
 
-export default ObservationDataDialog;
+export default function ObservationDataDialog(props) {
+    const launched = useDialogLauncher({...props, type: 'observations', id: props.observation?.id,
+        props: {...props, view: 'results'}});
+    return launched ? null : <ObservationDataDialogContent {...props} />;
+}

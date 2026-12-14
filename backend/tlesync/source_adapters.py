@@ -27,9 +27,10 @@ from urllib.parse import unquote, urlparse
 
 import requests
 from sgp4 import omm
-from sgp4.api import Satrec
-from sgp4.exporter import export_tle
 
+from common.orbitcompat import export_omm_tle
+from common.orbitcompat import normalize_omm_fields as _normalize_omm_fields
+from tlesync.celestrak import get_celestrak_gp, is_celestrak_url, validate_celestrak_source
 from tlesync.utils import parse_norad_id_from_line1, simple_parse_3le
 
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 20
@@ -41,13 +42,28 @@ DEFAULT_NORAD_BATCH_SIZE = 200
 def fetch_source_orbit_records(source: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Fetch and normalize orbit records from one configured source."""
     adapter = str(source.get("adapter") or "http_3le").strip().lower()
+    if is_celestrak_url(source.get("url")):
+        # CelesTrak has a stricter machine-to-machine contract than generic HTTP
+        # providers. Validate it before opening a connection so legacy user URLs
+        # cannot create another policy-violating request.
+        validate_celestrak_source(
+            str(source.get("url") or ""), str(source.get("format") or ""), adapter
+        )
     if adapter == "http_3le":
-        return _fetch_http_3le(source)
-    if adapter == "http_omm":
-        return _fetch_http_omm(source)
-    if adapter == "space_track_gp":
-        return _fetch_space_track_gp(source)
-    raise ValueError(f"Unsupported orbit source adapter: {adapter}")
+        records = _fetch_http_3le(source)
+    elif adapter == "http_omm":
+        records = _fetch_http_omm(source)
+    elif adapter == "space_track_gp":
+        records = _fetch_space_track_gp(source)
+    else:
+        raise ValueError(f"Unsupported orbit source adapter: {adapter}")
+
+    # Stamp the completed provider response once so every row from that response
+    # has the same, unambiguous local fetch time.
+    fetched_at = datetime.now(timezone.utc)
+    for record in records:
+        record["fetched_at"] = fetched_at
+    return records
 
 
 async def async_fetch_source_orbit_records(
@@ -91,15 +107,23 @@ def build_group_norad_source_batches(
 
 
 def _fetch_http_3le(source: Dict[str, Any]) -> List[Dict[str, Any]]:
-    response = requests.get(source["url"], timeout=DEFAULT_REQUEST_TIMEOUT_SECONDS)
+    response = _get_http_response(source["url"])
     response.raise_for_status()
     return _normalize_tle_records(response.text, source=source)
 
 
 def _fetch_http_omm(source: Dict[str, Any]) -> List[Dict[str, Any]]:
-    response = requests.get(source["url"], timeout=DEFAULT_REQUEST_TIMEOUT_SECONDS)
+    response = _get_http_response(source["url"])
     response.raise_for_status()
     return _normalize_omm_records(response.text, source=source)
+
+
+def _get_http_response(url: str) -> requests.Response:
+    """Fetch a configured source while enforcing CelesTrak's exact-200 policy."""
+    if is_celestrak_url(url):
+        response: requests.Response = get_celestrak_gp(url)
+        return response
+    return requests.get(url, timeout=DEFAULT_REQUEST_TIMEOUT_SECONDS)
 
 
 def _fetch_space_track_gp(source: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -239,7 +263,8 @@ def _build_space_track_norad_query_url(source: Dict[str, Any], norad_ids: List[i
 def _normalize_tle_records(content: str, source: Dict[str, Any]) -> List[Dict[str, Any]]:
     satellites = simple_parse_3le(content)
     source_id = source.get("id")
-    central_body = str(source.get("central_body") or "earth").strip().lower()
+    # Source configuration is Earth-only until non-Earth propagation exists.
+    central_body = "earth"
     normalized: List[Dict[str, Any]] = []
     for satellite in satellites:
         line1 = satellite["line1"].strip()
@@ -266,15 +291,17 @@ def _normalize_tle_records(content: str, source: Dict[str, Any]) -> List[Dict[st
 def _normalize_omm_records(content: str, source: Dict[str, Any]) -> List[Dict[str, Any]]:
     omm_rows = _parse_omm_rows(content)
     source_id = source.get("id")
-    central_body = str(source.get("central_body") or "earth").strip().lower()
+    # Source configuration is Earth-only until non-Earth propagation exists.
+    central_body = "earth"
     normalized: List[Dict[str, Any]] = []
     for row in omm_rows:
         fields = _normalize_omm_fields(row)
-        satrec = Satrec()
-        omm.initialize(satrec, fields)
-        tle1, tle2 = export_tle(satrec)
 
         norad_id = int(fields["NORAD_CAT_ID"])
+        tle1 = None
+        tle2 = None
+        # TLE remains an optional compatibility cache for consumers such as SatDump.
+        tle1, tle2 = export_omm_tle(fields, norad_id)
         epoch = _parse_epoch_datetime(fields.get("EPOCH"))
         name = (
             _clean_optional_text(fields.get("OBJECT_NAME"))
@@ -286,8 +313,9 @@ def _normalize_omm_records(content: str, source: Dict[str, Any]) -> List[Dict[st
             {
                 "name": name,
                 "norad_id": norad_id,
-                "line1": tle1.strip(),
-                "line2": tle2.strip(),
+                # OMM is canonical. TLE is only an optional compatibility cache.
+                "line1": tle1,
+                "line2": tle2,
                 "model_kind": "omm",
                 "orbit_payload": dict(row),
                 "orbit_epoch": epoch,
@@ -322,58 +350,6 @@ def _parse_omm_rows(content: str) -> List[Dict[str, Any]]:
         return [dict(row) for row in omm.parse_xml(io.StringIO(text))]
 
     return [dict(row) for row in omm.parse_csv(io.StringIO(text))]
-
-
-def _normalize_omm_fields(raw_fields: Dict[str, Any]) -> Dict[str, str]:
-    normalized: Dict[str, str] = {}
-    for key, value in raw_fields.items():
-        if key is None:
-            continue
-        clean_key = str(key).strip().upper()
-        if not clean_key:
-            continue
-        if value is None:
-            continue
-        normalized[clean_key] = str(value).strip()
-
-    if "EPOCH" not in normalized:
-        raise ValueError("OMM row missing EPOCH")
-
-    # sgp4.omm.initialize expects fixed epoch format without timezone suffix.
-    normalized["EPOCH"] = _normalize_epoch_for_sgp4(normalized["EPOCH"])
-
-    # Some providers omit these; default values keep initialization stable.
-    normalized.setdefault("CLASSIFICATION_TYPE", "U")
-    normalized.setdefault("EPHEMERIS_TYPE", "0")
-    normalized.setdefault("ELEMENT_SET_NO", "0")
-    normalized.setdefault("REV_AT_EPOCH", "0")
-    normalized.setdefault("MEAN_MOTION_DOT", "0.0")
-    normalized.setdefault("MEAN_MOTION_DDOT", "0.0")
-    normalized.setdefault("BSTAR", "0.0")
-
-    required = {
-        "OBJECT_ID",
-        "NORAD_CAT_ID",
-        "EPOCH",
-        "INCLINATION",
-        "RA_OF_ASC_NODE",
-        "ECCENTRICITY",
-        "ARG_OF_PERICENTER",
-        "MEAN_ANOMALY",
-        "MEAN_MOTION",
-    }
-    missing = sorted(field for field in required if field not in normalized)
-    if missing:
-        raise ValueError(f"OMM row missing required fields: {missing}")
-
-    return normalized
-
-
-def _normalize_epoch_for_sgp4(epoch_value: str) -> str:
-    dt = _parse_epoch_datetime(epoch_value)
-    if dt is None:
-        raise ValueError(f"Invalid OMM epoch value: {epoch_value}")
-    return dt.astimezone(timezone.utc).replace(tzinfo=None).strftime("%Y-%m-%dT%H:%M:%S.%f")
 
 
 def _parse_epoch_datetime(value: Optional[str]) -> Optional[datetime]:

@@ -5,33 +5,96 @@
 # the Free Software Foundation, either version 3 of the License, or
 # (at your option) any later version.
 
-"""CRUD helpers for persisted celestial vectors cache."""
+"""CRUD helpers for celestial targets and persisted vector snapshots."""
 
 from __future__ import annotations
 
 import traceback
 import uuid
-from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
 
-from sqlalchemy import select
+from sqlalchemy import case, delete, distinct, func, select, text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.common import logger, serialize_object
-from db.models import CelestialVectorsCache
+from common.targetkey import normalize_target_key
+from db.models import CelestialTargets, CelestialVectorSnapshots, MonitoredCelestial
+
+_SNAPSHOT_UPSERT_CONFLICT_MISSING_CONSTRAINT_ERROR = (
+    "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"
+)
+_SNAPSHOT_LOOKUP_INDEX_SQL = """
+CREATE UNIQUE INDEX IF NOT EXISTS ix_celestial_vector_snapshots_lookup
+ON celestial_vector_snapshots
+(
+    target_id,
+    epoch_bucket_utc,
+    past_hours,
+    future_hours,
+    step_minutes,
+    frame,
+    center
+)
+"""
 
 
-def _normalize_entry(row: Dict[str, Any]) -> Dict[str, Any]:
+def _normalize_target_entry(row: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "id": row.get("id"),
-        "command": row.get("command"),
+        "target_type": row.get("target_type"),
+        "body_class": row.get("body_class"),
+        "display_name": row.get("display_name"),
+        "horizons_command": row.get("horizons_command"),
+        "body_id": row.get("body_id"),
+        "parent_body_id": row.get("parent_body_id"),
+        "always_in_scene": bool(row.get("always_in_scene", False)),
+        "enabled": bool(row.get("enabled", True)),
+        "created_at": row.get("created_at"),
+        "updated_at": row.get("updated_at"),
+    }
+
+
+def _normalize_snapshot_entry(row: Dict[str, Any]) -> Dict[str, Any]:
+    position_xyz_au = row.get("position_xyz_au")
+    velocity_xyz_au_per_day = row.get("velocity_xyz_au_per_day")
+    orbit_samples_xyz_au = row.get("orbit_samples_xyz_au")
+    orbit_sample_times_utc = row.get("orbit_sample_times_utc")
+    source = row.get("source")
+    horizons_signature = row.get("horizons_signature")
+    fetched_at = row.get("fetched_at")
+    fetched_at_iso = (
+        fetched_at.astimezone(timezone.utc).isoformat()
+        if isinstance(fetched_at, datetime)
+        else str(fetched_at or "")
+    )
+    payload = {
+        "position_xyz_au": position_xyz_au,
+        "velocity_xyz_au_per_day": velocity_xyz_au_per_day,
+        "orbit_samples_xyz_au": orbit_samples_xyz_au,
+        "orbit_sample_times_utc": orbit_sample_times_utc,
+        "source": source,
+        "horizons_signature": horizons_signature,
+        "fetched_at_utc": fetched_at_iso,
+    }
+    return {
+        "id": row.get("id"),
+        "target_id": row.get("target_id"),
         "epoch_bucket_utc": row.get("epoch_bucket_utc"),
         "past_hours": row.get("past_hours"),
         "future_hours": row.get("future_hours"),
         "step_minutes": row.get("step_minutes"),
-        "payload": row.get("payload"),
-        "source": row.get("source"),
+        "frame": row.get("frame"),
+        "center": row.get("center"),
+        "position_xyz_au": position_xyz_au,
+        "velocity_xyz_au_per_day": velocity_xyz_au_per_day,
+        "orbit_samples_xyz_au": orbit_samples_xyz_au,
+        "orbit_sample_times_utc": orbit_sample_times_utc,
+        "horizons_signature": horizons_signature,
+        "payload": payload,
+        "source": source,
         "error": row.get("error"),
         "fetched_at": row.get("fetched_at"),
         "expires_at": row.get("expires_at"),
@@ -40,161 +103,84 @@ def _normalize_entry(row: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-async def fetch_celestial_vectors_cache_entry(
-    session: AsyncSession,
-    command: str,
-    epoch_bucket_utc: datetime,
-    past_hours: int,
-    future_hours: int,
-    step_minutes: int,
-    valid_only: bool = True,
-    as_of: Optional[datetime] = None,
-) -> dict:
-    """Fetch one cached vectors row by unique lookup key."""
-    try:
-        now_utc = as_of or datetime.now(timezone.utc)
-        stmt = select(CelestialVectorsCache).where(
-            CelestialVectorsCache.command == command,
-            CelestialVectorsCache.epoch_bucket_utc == epoch_bucket_utc,
-            CelestialVectorsCache.past_hours == int(past_hours),
-            CelestialVectorsCache.future_hours == int(future_hours),
-            CelestialVectorsCache.step_minutes == int(step_minutes),
-        )
-        if valid_only:
-            stmt = stmt.where(CelestialVectorsCache.expires_at >= now_utc)
-        stmt = stmt.order_by(CelestialVectorsCache.fetched_at.desc())
-
-        result = await session.execute(stmt)
-        row = result.scalars().first()
-        if not row:
-            return {"success": True, "data": None, "error": None}
-
-        return {"success": True, "data": _normalize_entry(serialize_object(row)), "error": None}
-    except Exception as e:
-        logger.error(f"Error fetching celestial vectors cache entry: {e}")
-        logger.error(traceback.format_exc())
-        return {"success": False, "error": str(e)}
+def _is_missing_snapshot_lookup_constraint_error(exc: OperationalError) -> bool:
+    return _SNAPSHOT_UPSERT_CONFLICT_MISSING_CONSTRAINT_ERROR in str(exc)
 
 
-async def fetch_latest_celestial_vectors_cache_entry(
-    session: AsyncSession,
-    command: str,
-    past_hours: int,
-    future_hours: int,
-    step_minutes: int,
-    valid_only: bool = False,
-    as_of: Optional[datetime] = None,
-) -> dict:
-    """Fetch the latest cached vectors row for command + projection window."""
-    try:
-        now_utc = as_of or datetime.now(timezone.utc)
-        stmt = select(CelestialVectorsCache).where(
-            CelestialVectorsCache.command == command,
-            CelestialVectorsCache.past_hours == int(past_hours),
-            CelestialVectorsCache.future_hours == int(future_hours),
-            CelestialVectorsCache.step_minutes == int(step_minutes),
-        )
-        if valid_only:
-            stmt = stmt.where(CelestialVectorsCache.expires_at >= now_utc)
-        stmt = stmt.order_by(
-            CelestialVectorsCache.epoch_bucket_utc.desc(),
-            CelestialVectorsCache.fetched_at.desc(),
-        )
-
-        result = await session.execute(stmt)
-        row = result.scalars().first()
-        if not row:
-            return {"success": True, "data": None, "error": None}
-
-        return {"success": True, "data": _normalize_entry(serialize_object(row)), "error": None}
-    except Exception as e:
-        logger.error(f"Error fetching latest celestial vectors cache entry: {e}")
-        logger.error(traceback.format_exc())
-        return {"success": False, "error": str(e)}
+def _serialize_utc_datetime(value: Any) -> Optional[str]:
+    """Serialize database timestamps consistently for API consumers."""
+    if not isinstance(value, datetime):
+        return str(value) if value else None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    formatted: str = value.astimezone(timezone.utc).isoformat()
+    return formatted
 
 
-async def fetch_latest_celestial_vectors_cache_entry_for_command(
-    session: AsyncSession,
-    command: str,
-    valid_only: bool = False,
-    as_of: Optional[datetime] = None,
-) -> dict:
-    """Fetch the latest cached vectors row for a command regardless of projection options."""
-    try:
-        now_utc = as_of or datetime.now(timezone.utc)
-        stmt = select(CelestialVectorsCache).where(
-            CelestialVectorsCache.command == command,
-        )
-        if valid_only:
-            stmt = stmt.where(CelestialVectorsCache.expires_at >= now_utc)
-        stmt = stmt.order_by(
-            CelestialVectorsCache.fetched_at.desc(),
-            CelestialVectorsCache.epoch_bucket_utc.desc(),
-        )
-
-        result = await session.execute(stmt)
-        row = result.scalars().first()
-        if not row:
-            return {"success": True, "data": None, "error": None}
-
-        return {"success": True, "data": _normalize_entry(serialize_object(row)), "error": None}
-    except Exception as e:
-        logger.error(f"Error fetching latest celestial vectors cache entry by command: {e}")
-        logger.error(traceback.format_exc())
-        return {"success": False, "error": str(e)}
+def _parse_sample_time(value: Any) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        text_value = str(value or "").strip()
+        if not text_value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text_value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
-async def upsert_celestial_vectors_cache_entry(
+async def _ensure_snapshot_lookup_unique_index(session: AsyncSession) -> None:
+    await session.execute(text(_SNAPSHOT_LOOKUP_INDEX_SQL))
+
+
+async def ensure_celestial_target(
     session: AsyncSession,
     data: Dict[str, Any],
 ) -> dict:
-    """Insert or update a cached vectors row by its unique lookup key."""
+    """Insert or update one celestial target row."""
     try:
-        command = str(data.get("command") or "").strip()
-        epoch_bucket_utc = data.get("epoch_bucket_utc")
-        payload = data.get("payload")
-        if not command:
-            return {"success": False, "error": "command is required"}
-        if not isinstance(epoch_bucket_utc, datetime):
-            return {"success": False, "error": "epoch_bucket_utc datetime is required"}
-        if payload is None:
-            return {"success": False, "error": "payload is required"}
+        target_id = normalize_target_key(data.get("id"))
+        target_type = str(data.get("target_type") or "").strip().lower()
+        display_name = str(data.get("display_name") or "").strip()
+        if not target_id:
+            return {"success": False, "error": "id is required"}
+        if target_type not in {"mission", "body"}:
+            return {"success": False, "error": "target_type must be one of: mission, body"}
+        if target_id and not target_id.startswith(f"{target_type}:"):
+            return {"success": False, "error": "id namespace must match target_type"}
+        if not display_name:
+            return {"success": False, "error": "display_name is required"}
 
-        past_hours = int(data.get("past_hours", 24))
-        future_hours = int(data.get("future_hours", 24))
-        step_minutes = int(data.get("step_minutes", 60))
         now_utc = datetime.now(timezone.utc)
         insert_values = {
-            "id": str(data.get("id") or uuid.uuid4()),
-            "command": command,
-            "epoch_bucket_utc": epoch_bucket_utc,
-            "past_hours": past_hours,
-            "future_hours": future_hours,
-            "step_minutes": step_minutes,
-            "payload": payload,
-            "source": str(data.get("source") or "horizons"),
-            "error": data.get("error"),
-            "fetched_at": data.get("fetched_at") or now_utc,
-            "expires_at": data.get("expires_at"),
+            "id": target_id,
+            "target_type": target_type,
+            "body_class": str(data.get("body_class") or "").strip().lower() or None,
+            "display_name": display_name,
+            "horizons_command": str(data.get("horizons_command") or "").strip() or None,
+            "body_id": str(data.get("body_id") or "").strip().lower() or None,
+            "parent_body_id": str(data.get("parent_body_id") or "").strip().lower() or None,
+            "always_in_scene": bool(data.get("always_in_scene", False)),
+            "enabled": bool(data.get("enabled", True)),
             "created_at": now_utc,
             "updated_at": now_utc,
         }
-
-        stmt = sqlite_insert(CelestialVectorsCache).values(**insert_values)
+        stmt = sqlite_insert(CelestialTargets).values(**insert_values)
         stmt = stmt.on_conflict_do_update(
-            index_elements=[
-                CelestialVectorsCache.command,
-                CelestialVectorsCache.epoch_bucket_utc,
-                CelestialVectorsCache.past_hours,
-                CelestialVectorsCache.future_hours,
-                CelestialVectorsCache.step_minutes,
-            ],
+            index_elements=[CelestialTargets.id],
             set_={
-                "payload": insert_values["payload"],
-                "source": insert_values["source"],
-                "error": insert_values["error"],
-                "fetched_at": insert_values["fetched_at"],
-                "expires_at": insert_values["expires_at"],
+                "target_type": insert_values["target_type"],
+                "body_class": insert_values["body_class"],
+                "display_name": insert_values["display_name"],
+                "horizons_command": insert_values["horizons_command"],
+                "body_id": insert_values["body_id"],
+                "parent_body_id": insert_values["parent_body_id"],
+                "always_in_scene": insert_values["always_in_scene"],
+                "enabled": insert_values["enabled"],
                 "updated_at": now_utc,
             },
         )
@@ -202,20 +188,863 @@ async def upsert_celestial_vectors_cache_entry(
         await session.commit()
 
         result = await session.execute(
-            select(CelestialVectorsCache).where(
-                CelestialVectorsCache.command == command,
-                CelestialVectorsCache.epoch_bucket_utc == epoch_bucket_utc,
-                CelestialVectorsCache.past_hours == past_hours,
-                CelestialVectorsCache.future_hours == future_hours,
-                CelestialVectorsCache.step_minutes == step_minutes,
+            select(CelestialTargets).where(CelestialTargets.id == target_id)
+        )
+        row = result.scalar_one_or_none()
+        if not row:
+            return {"success": False, "error": "Upsert completed but target row was not found"}
+        return {
+            "success": True,
+            "data": _normalize_target_entry(serialize_object(row)),
+            "error": None,
+        }
+    except Exception as e:
+        await session.rollback()
+        logger.error(f"Error ensuring celestial target: {e}")
+        logger.error(traceback.format_exc())
+        return {"success": False, "error": str(e)}
+
+
+async def fetch_celestial_target(
+    session: AsyncSession,
+    target_id: str,
+) -> dict:
+    """Fetch one celestial target by ID."""
+    try:
+        target_key = normalize_target_key(target_id)
+        if not target_key:
+            return {"success": False, "error": "target_id is required"}
+
+        result = await session.execute(
+            select(CelestialTargets).where(CelestialTargets.id == target_key)
+        )
+        row = result.scalar_one_or_none()
+        if not row:
+            return {"success": True, "data": None, "error": None}
+        return {
+            "success": True,
+            "data": _normalize_target_entry(serialize_object(row)),
+            "error": None,
+        }
+    except Exception as e:
+        logger.error(f"Error fetching celestial target: {e}")
+        logger.error(traceback.format_exc())
+        return {"success": False, "error": str(e)}
+
+
+async def fetch_celestial_vector_snapshot_stats(
+    session: AsyncSession,
+    *,
+    as_of: Optional[datetime] = None,
+) -> dict:
+    """Return aggregate cache health without loading snapshot payloads."""
+    try:
+        now_utc = as_of or datetime.now(timezone.utc)
+        stmt = select(
+            func.count(CelestialVectorSnapshots.id).label("total_snapshots"),
+            func.count(distinct(CelestialVectorSnapshots.target_id)).label("distinct_targets"),
+            func.sum(case((CelestialVectorSnapshots.expires_at > now_utc, 1), else_=0)).label(
+                "fresh_snapshots"
+            ),
+            func.sum(case((CelestialVectorSnapshots.expires_at <= now_utc, 1), else_=0)).label(
+                "expired_snapshots"
+            ),
+            func.sum(case((CelestialVectorSnapshots.error.is_not(None), 1), else_=0)).label(
+                "error_snapshots"
+            ),
+            func.min(CelestialVectorSnapshots.fetched_at).label("oldest_fetch_at"),
+            func.max(CelestialVectorSnapshots.fetched_at).label("newest_fetch_at"),
+            func.min(
+                case(
+                    (
+                        CelestialVectorSnapshots.expires_at > now_utc,
+                        CelestialVectorSnapshots.expires_at,
+                    ),
+                    else_=None,
+                )
+            ).label("next_expiry_at"),
+        )
+        result = await session.execute(stmt)
+        row = result.mappings().one()
+
+        latest_ranked = select(
+            CelestialVectorSnapshots.target_id.label("target_id"),
+            CelestialVectorSnapshots.expires_at.label("expires_at"),
+            CelestialVectorSnapshots.error.label("error"),
+            CelestialVectorSnapshots.orbit_sample_times_utc.label("sample_times"),
+            func.row_number()
+            .over(
+                partition_by=CelestialVectorSnapshots.target_id,
+                order_by=(
+                    CelestialVectorSnapshots.fetched_at.desc(),
+                    CelestialVectorSnapshots.epoch_bucket_utc.desc(),
+                ),
+            )
+            .label("rank"),
+        ).subquery()
+        latest_result = await session.execute(
+            select(latest_ranked).where(latest_ranked.c.rank == 1)
+        )
+        latest_rows = latest_result.mappings().all()
+        target_result = await session.execute(
+            select(
+                CelestialTargets.id,
+                CelestialTargets.display_name,
+                CelestialTargets.target_type,
+                CelestialTargets.body_id,
+                CelestialTargets.horizons_command,
+            ).where(
+                CelestialTargets.enabled.is_(True),
+                (
+                    CelestialTargets.always_in_scene.is_(True)
+                    | CelestialTargets.id.in_(
+                        select(MonitoredCelestial.target_key).where(
+                            MonitoredCelestial.enabled.is_(True)
+                        )
+                    )
+                ),
+            )
+        )
+        target_rows = {row.id: row for row in target_result.all()}
+        # Historical snapshots can outlive a disabled or removed target. Keep
+        # storage totals global while operational health follows enabled targets.
+        latest_rows = [row for row in latest_rows if row["target_id"] in target_rows]
+        ready_targets = 0
+        refresh_due_targets = 0
+        failed_targets = 0
+        next_refresh_at: Optional[datetime] = None
+        next_coverage_exhaustion_at: Optional[datetime] = None
+        target_statuses = []
+        for latest in latest_rows:
+            expires_at = latest["expires_at"]
+            if isinstance(expires_at, datetime) and expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            parsed_times = [
+                parsed
+                for parsed in (
+                    _parse_sample_time(value) for value in (latest["sample_times"] or [])
+                )
+                if parsed is not None
+            ]
+            sample_end = max(parsed_times) if parsed_times else None
+            covers_now = bool(
+                parsed_times
+                and sample_end is not None
+                and min(parsed_times) <= now_utc <= sample_end
+            )
+            if latest["error"]:
+                failed_targets += 1
+            if isinstance(expires_at, datetime) and expires_at > now_utc and covers_now:
+                ready_targets += 1
+                if next_refresh_at is None or expires_at < next_refresh_at:
+                    next_refresh_at = expires_at
+            else:
+                refresh_due_targets += 1
+            if sample_end and sample_end > now_utc:
+                if next_coverage_exhaustion_at is None or sample_end < next_coverage_exhaustion_at:
+                    next_coverage_exhaustion_at = sample_end
+            target = target_rows.get(latest["target_id"])
+            target_statuses.append(
+                {
+                    "target_key": latest["target_id"],
+                    "display_name": target.display_name if target else latest["target_id"],
+                    "target_type": target.target_type if target else None,
+                    "body_id": target.body_id if target else None,
+                    "command": target.horizons_command if target else None,
+                    "status": (
+                        "failed"
+                        if latest["error"]
+                        else (
+                            "ready"
+                            if isinstance(expires_at, datetime)
+                            and expires_at > now_utc
+                            and covers_now
+                            else "refresh_due"
+                        )
+                    ),
+                    "refresh_at": _serialize_utc_datetime(expires_at),
+                    "coverage_end_at": _serialize_utc_datetime(sample_end),
+                }
+            )
+
+        latest_target_keys = {latest["target_id"] for latest in latest_rows}
+        for target_key, target in target_rows.items():
+            if target_key in latest_target_keys:
+                continue
+            target_statuses.append(
+                {
+                    "target_key": target_key,
+                    "display_name": target.display_name,
+                    "target_type": target.target_type,
+                    "body_id": target.body_id,
+                    "command": target.horizons_command,
+                    "status": "missing",
+                    "refresh_at": None,
+                    "coverage_end_at": None,
+                }
+            )
+        target_statuses.sort(key=lambda item: (str(item["target_type"]), str(item["display_name"])))
+        database_size_bytes = None
+        try:
+            page_count = int((await session.execute(text("PRAGMA page_count"))).scalar() or 0)
+            page_size = int((await session.execute(text("PRAGMA page_size"))).scalar() or 0)
+            database_size_bytes = page_count * page_size
+        except Exception:
+            # Aggregate cache health remains useful on non-SQLite test or
+            # development databases where SQLite PRAGMAs are unavailable.
+            database_size_bytes = None
+
+        return {
+            "success": True,
+            "data": {
+                "total_snapshots": int(row["total_snapshots"] or 0),
+                "distinct_targets": int(row["distinct_targets"] or 0),
+                "fresh_snapshots": int(row["fresh_snapshots"] or 0),
+                "expired_snapshots": int(row["expired_snapshots"] or 0),
+                "error_snapshots": int(row["error_snapshots"] or 0),
+                "oldest_fetch_at": _serialize_utc_datetime(row["oldest_fetch_at"]),
+                "newest_fetch_at": _serialize_utc_datetime(row["newest_fetch_at"]),
+                "next_expiry_at": _serialize_utc_datetime(row["next_expiry_at"]),
+                "operational_targets": len(target_rows),
+                "ready_targets": ready_targets,
+                "refresh_due_targets": refresh_due_targets
+                + max(0, len(target_rows) - len(latest_rows)),
+                "failed_targets": failed_targets,
+                "next_refresh_at": _serialize_utc_datetime(next_refresh_at),
+                "next_coverage_exhaustion_at": _serialize_utc_datetime(next_coverage_exhaustion_at),
+                "targets": target_statuses,
+                "database_size_bytes": database_size_bytes,
+            },
+            "error": None,
+        }
+    except Exception as e:
+        logger.error(f"Error fetching celestial vector snapshot stats: {e}")
+        logger.error(traceback.format_exc())
+        return {"success": False, "error": str(e)}
+
+
+async def fetch_celestial_vector_snapshot_history(
+    session: AsyncSession,
+    target_id: str,
+    *,
+    as_of: Optional[datetime] = None,
+    limit: int = 24,
+    requested_past_hours: Optional[int] = None,
+    requested_future_hours: Optional[int] = None,
+    requested_step_minutes: Optional[int] = None,
+) -> dict:
+    """Return compact cache and sample-coverage history for one canonical target."""
+    try:
+        target_key = normalize_target_key(target_id)
+        if not target_key:
+            return {"success": False, "error": "target_id is required"}
+
+        now_utc = as_of or datetime.now(timezone.utc)
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=timezone.utc)
+        now_utc = now_utc.astimezone(timezone.utc)
+        history_limit = max(1, min(int(limit), 100))
+
+        count_result = await session.execute(
+            select(
+                func.count(CelestialVectorSnapshots.id).label("snapshot_count"),
+                func.sum(case((CelestialVectorSnapshots.expires_at <= now_utc, 1), else_=0)).label(
+                    "expired_snapshot_count"
+                ),
+            ).where(CelestialVectorSnapshots.target_id == target_key)
+        )
+        counts = count_result.mappings().one()
+
+        # Do not load position or velocity arrays. The timeline only needs the
+        # sample timestamps and cache metadata from each persisted snapshot.
+        stmt = (
+            select(
+                CelestialVectorSnapshots.id,
+                CelestialVectorSnapshots.epoch_bucket_utc,
+                CelestialVectorSnapshots.past_hours,
+                CelestialVectorSnapshots.future_hours,
+                CelestialVectorSnapshots.step_minutes,
+                CelestialVectorSnapshots.frame,
+                CelestialVectorSnapshots.center,
+                CelestialVectorSnapshots.orbit_sample_times_utc,
+                CelestialVectorSnapshots.source,
+                CelestialVectorSnapshots.error,
+                CelestialVectorSnapshots.fetched_at,
+                CelestialVectorSnapshots.expires_at,
+            )
+            .where(CelestialVectorSnapshots.target_id == target_key)
+            .order_by(
+                CelestialVectorSnapshots.fetched_at.desc(),
+                CelestialVectorSnapshots.epoch_bucket_utc.desc(),
+            )
+            .limit(history_limit)
+        )
+        result = await session.execute(stmt)
+        snapshots = []
+        for row in result.mappings().all():
+            parsed_times = sorted(
+                parsed
+                for parsed in (
+                    _parse_sample_time(value) for value in (row["orbit_sample_times_utc"] or [])
+                )
+                if parsed is not None
+            )
+            sample_start = parsed_times[0] if parsed_times else None
+            sample_end = parsed_times[-1] if parsed_times else None
+            epoch_bucket = row["epoch_bucket_utc"]
+            if isinstance(epoch_bucket, datetime) and epoch_bucket.tzinfo is None:
+                epoch_bucket = epoch_bucket.replace(tzinfo=timezone.utc)
+            # Compare every stored sample span with the window a calculation
+            # would request now. This exposes the common case where the cache
+            # has not expired yet but its future samples no longer reach far
+            # enough for the current projection.
+            projection_past = int(requested_past_hours or row["past_hours"])
+            projection_future = int(requested_future_hours or row["future_hours"])
+            projection_step = int(requested_step_minutes or row["step_minutes"])
+            requested_start = now_utc - timedelta(hours=projection_past)
+            requested_end = now_utc + timedelta(hours=projection_future)
+            expires_at = row["expires_at"]
+            if isinstance(expires_at, datetime) and expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+            cache_fresh = isinstance(expires_at, datetime) and expires_at > now_utc
+            covers_now = bool(sample_start and sample_end and sample_start <= now_utc <= sample_end)
+            covers_projection = bool(
+                sample_start
+                and sample_end
+                and requested_start
+                and requested_end
+                and sample_start <= requested_start
+                and sample_end >= requested_end
+                and int(row["step_minutes"]) <= projection_step
+            )
+            snapshots.append(
+                {
+                    "id": row["id"],
+                    "epoch_bucket_utc": _serialize_utc_datetime(epoch_bucket),
+                    "fetched_at": _serialize_utc_datetime(row["fetched_at"]),
+                    "expires_at": _serialize_utc_datetime(expires_at),
+                    "sample_start_utc": _serialize_utc_datetime(sample_start),
+                    "sample_end_utc": _serialize_utc_datetime(sample_end),
+                    "requested_start_utc": _serialize_utc_datetime(requested_start),
+                    "requested_end_utc": _serialize_utc_datetime(requested_end),
+                    "sample_count": len(parsed_times),
+                    "past_hours": int(row["past_hours"]),
+                    "future_hours": int(row["future_hours"]),
+                    "step_minutes": int(row["step_minutes"]),
+                    "requested_past_hours": projection_past,
+                    "requested_future_hours": projection_future,
+                    "requested_step_minutes": projection_step,
+                    "frame": row["frame"],
+                    "center": row["center"],
+                    "source": row["source"],
+                    "error": row["error"],
+                    "cache_fresh": cache_fresh,
+                    "vector_available": bool(parsed_times and not row["error"]),
+                    "covers_now": covers_now,
+                    "covers_projection_window": covers_projection,
+                }
+            )
+
+        return {
+            "success": True,
+            "data": {
+                "target_key": target_key,
+                "now_utc": now_utc.isoformat(),
+                "snapshot_count": int(counts["snapshot_count"] or 0),
+                "expired_snapshot_count": int(counts["expired_snapshot_count"] or 0),
+                "snapshots": snapshots,
+            },
+            "error": None,
+        }
+    except Exception as e:
+        logger.error(f"Error fetching celestial vector snapshot history: {e}")
+        logger.error(traceback.format_exc())
+        return {"success": False, "error": str(e)}
+
+
+async def delete_celestial_vector_snapshots(
+    session: AsyncSession,
+    target_id: str,
+    *,
+    snapshot_id: Optional[str] = None,
+    expired_only: bool = False,
+    as_of: Optional[datetime] = None,
+) -> dict:
+    """Delete one snapshot or a target-scoped set of persisted vectors."""
+    try:
+        target_key = normalize_target_key(target_id)
+        if not target_key:
+            return {"success": False, "error": "target_id is required"}
+
+        normalized_snapshot_id = None
+        if snapshot_id is not None:
+            normalized_snapshot_id = str(snapshot_id).strip()
+            if not normalized_snapshot_id:
+                return {"success": False, "error": "snapshot_id is required"}
+
+        stmt = delete(CelestialVectorSnapshots).where(
+            CelestialVectorSnapshots.target_id == target_key
+        )
+        if normalized_snapshot_id is not None:
+            # Snapshot IDs are still constrained by target so a stale dialog
+            # cannot remove a row belonging to another body or mission.
+            stmt = stmt.where(CelestialVectorSnapshots.id == normalized_snapshot_id)
+        elif expired_only:
+            cutoff = as_of or datetime.now(timezone.utc)
+            if cutoff.tzinfo is None:
+                cutoff = cutoff.replace(tzinfo=timezone.utc)
+            cutoff = cutoff.astimezone(timezone.utc)
+            stmt = stmt.where(CelestialVectorSnapshots.expires_at <= cutoff)
+
+        result = await session.execute(stmt)
+        await session.commit()
+        return {
+            "success": True,
+            "data": {
+                "target_key": target_key,
+                "snapshot_id": normalized_snapshot_id,
+                "expired_only": bool(expired_only and normalized_snapshot_id is None),
+                "deleted_count": int(result.rowcount or 0),
+            },
+            "error": None,
+        }
+    except Exception as e:
+        await session.rollback()
+        logger.error(f"Error deleting celestial vector snapshots: {e}")
+        logger.error(traceback.format_exc())
+        return {"success": False, "error": str(e)}
+
+
+async def prune_expired_celestial_vector_snapshots(
+    session: AsyncSession,
+    *,
+    expired_before: datetime,
+) -> dict:
+    """Delete expired history older than a retention cutoff across all targets."""
+    try:
+        cutoff = expired_before
+        if cutoff.tzinfo is None:
+            cutoff = cutoff.replace(tzinfo=timezone.utc)
+        cutoff = cutoff.astimezone(timezone.utc)
+        result = await session.execute(
+            delete(CelestialVectorSnapshots).where(CelestialVectorSnapshots.expires_at <= cutoff)
+        )
+        await session.commit()
+        return {
+            "success": True,
+            "data": {
+                "expired_before": cutoff.isoformat(),
+                "deleted_count": int(result.rowcount or 0),
+            },
+            "error": None,
+        }
+    except Exception as e:
+        await session.rollback()
+        logger.error(f"Error pruning celestial vector snapshots: {e}")
+        logger.error(traceback.format_exc())
+        return {"success": False, "error": str(e)}
+
+
+async def fetch_celestial_targets(
+    session: AsyncSession,
+    *,
+    always_in_scene_only: bool = False,
+    enabled_only: bool = True,
+    target_type: Optional[str] = None,
+) -> dict:
+    """Fetch a list of celestial targets with optional filters."""
+    try:
+        stmt = select(CelestialTargets)
+        if always_in_scene_only:
+            stmt = stmt.where(CelestialTargets.always_in_scene.is_(True))
+        if enabled_only:
+            stmt = stmt.where(CelestialTargets.enabled.is_(True))
+        if target_type:
+            stmt = stmt.where(CelestialTargets.target_type == str(target_type).strip().lower())
+        stmt = stmt.order_by(CelestialTargets.target_type, CelestialTargets.display_name)
+
+        result = await session.execute(stmt)
+        rows = result.scalars().all()
+        data = [_normalize_target_entry(serialize_object(row)) for row in rows]
+        return {"success": True, "data": data, "error": None}
+    except Exception as e:
+        logger.error(f"Error fetching celestial targets: {e}")
+        logger.error(traceback.format_exc())
+        return {"success": False, "error": str(e)}
+
+
+async def fetch_celestial_vector_snapshot(
+    session: AsyncSession,
+    target_id: str,
+    epoch_bucket_utc: datetime,
+    past_hours: int,
+    future_hours: int,
+    step_minutes: int,
+    frame: str = "heliocentric-ecliptic",
+    center: str = "sun",
+    valid_only: bool = True,
+    as_of: Optional[datetime] = None,
+) -> dict:
+    """Fetch one vector snapshot by unique lookup key."""
+    try:
+        target_key = normalize_target_key(target_id)
+        if not target_key:
+            return {"success": False, "error": "target_id is required"}
+
+        now_utc = as_of or datetime.now(timezone.utc)
+        stmt = select(CelestialVectorSnapshots).where(
+            CelestialVectorSnapshots.target_id == target_key,
+            CelestialVectorSnapshots.epoch_bucket_utc == epoch_bucket_utc,
+            CelestialVectorSnapshots.past_hours == int(past_hours),
+            CelestialVectorSnapshots.future_hours == int(future_hours),
+            CelestialVectorSnapshots.step_minutes == int(step_minutes),
+            CelestialVectorSnapshots.frame == str(frame or "heliocentric-ecliptic"),
+            CelestialVectorSnapshots.center == str(center or "sun"),
+        )
+        if valid_only:
+            stmt = stmt.where(CelestialVectorSnapshots.expires_at >= now_utc)
+        stmt = stmt.order_by(CelestialVectorSnapshots.fetched_at.desc())
+
+        result = await session.execute(stmt)
+        row = result.scalars().first()
+        if not row:
+            return {"success": True, "data": None, "error": None}
+        return {
+            "success": True,
+            "data": _normalize_snapshot_entry(serialize_object(row)),
+            "error": None,
+        }
+    except Exception as e:
+        logger.error(f"Error fetching celestial vector snapshot: {e}")
+        logger.error(traceback.format_exc())
+        return {"success": False, "error": str(e)}
+
+
+async def fetch_latest_celestial_vector_snapshot(
+    session: AsyncSession,
+    target_id: str,
+    past_hours: int,
+    future_hours: int,
+    step_minutes: int,
+    frame: str = "heliocentric-ecliptic",
+    center: str = "sun",
+    valid_only: bool = False,
+    as_of: Optional[datetime] = None,
+) -> dict:
+    """Fetch the latest vector snapshot for target + projection options."""
+    try:
+        target_key = normalize_target_key(target_id)
+        if not target_key:
+            return {"success": False, "error": "target_id is required"}
+
+        now_utc = as_of or datetime.now(timezone.utc)
+        stmt = select(CelestialVectorSnapshots).where(
+            CelestialVectorSnapshots.target_id == target_key,
+            CelestialVectorSnapshots.past_hours == int(past_hours),
+            CelestialVectorSnapshots.future_hours == int(future_hours),
+            CelestialVectorSnapshots.step_minutes == int(step_minutes),
+            CelestialVectorSnapshots.frame == str(frame or "heliocentric-ecliptic"),
+            CelestialVectorSnapshots.center == str(center or "sun"),
+        )
+        if valid_only:
+            stmt = stmt.where(CelestialVectorSnapshots.expires_at >= now_utc)
+        stmt = stmt.order_by(
+            CelestialVectorSnapshots.epoch_bucket_utc.desc(),
+            CelestialVectorSnapshots.fetched_at.desc(),
+        )
+
+        result = await session.execute(stmt)
+        row = result.scalars().first()
+        if not row:
+            return {"success": True, "data": None, "error": None}
+        return {
+            "success": True,
+            "data": _normalize_snapshot_entry(serialize_object(row)),
+            "error": None,
+        }
+    except Exception as e:
+        logger.error(f"Error fetching latest celestial vector snapshot: {e}")
+        logger.error(traceback.format_exc())
+        return {"success": False, "error": str(e)}
+
+
+async def fetch_latest_celestial_vector_snapshot_for_target(
+    session: AsyncSession,
+    target_id: str,
+    valid_only: bool = False,
+    as_of: Optional[datetime] = None,
+) -> dict:
+    """Fetch the latest vector snapshot for a target across projection options."""
+    try:
+        target_key = normalize_target_key(target_id)
+        if not target_key:
+            return {"success": False, "error": "target_id is required"}
+
+        now_utc = as_of or datetime.now(timezone.utc)
+        stmt = select(CelestialVectorSnapshots).where(
+            CelestialVectorSnapshots.target_id == target_key
+        )
+        if valid_only:
+            stmt = stmt.where(CelestialVectorSnapshots.expires_at >= now_utc)
+        stmt = stmt.order_by(
+            CelestialVectorSnapshots.fetched_at.desc(),
+            CelestialVectorSnapshots.epoch_bucket_utc.desc(),
+        )
+
+        result = await session.execute(stmt)
+        row = result.scalars().first()
+        if not row:
+            return {"success": True, "data": None, "error": None}
+        return {
+            "success": True,
+            "data": _normalize_snapshot_entry(serialize_object(row)),
+            "error": None,
+        }
+    except Exception as e:
+        logger.error(f"Error fetching latest celestial vector snapshot by target: {e}")
+        logger.error(traceback.format_exc())
+        return {"success": False, "error": str(e)}
+
+
+async def fetch_covering_celestial_vector_snapshot_for_target(
+    session: AsyncSession,
+    target_id: str,
+    past_hours: int,
+    future_hours: int,
+    maximum_step_minutes: int,
+    valid_only: bool = True,
+    as_of: Optional[datetime] = None,
+) -> dict:
+    """Fetch a broad, sufficiently dense snapshot for observer calculations."""
+    try:
+        target_key = normalize_target_key(target_id)
+        if not target_key:
+            return {"success": False, "error": "target_id is required"}
+
+        now_utc = as_of or datetime.now(timezone.utc)
+        stmt = select(CelestialVectorSnapshots).where(
+            CelestialVectorSnapshots.target_id == target_key,
+            CelestialVectorSnapshots.past_hours >= int(past_hours),
+            CelestialVectorSnapshots.future_hours >= int(future_hours),
+            CelestialVectorSnapshots.step_minutes <= int(maximum_step_minutes),
+        )
+        if valid_only:
+            stmt = stmt.where(CelestialVectorSnapshots.expires_at >= now_utc)
+        stmt = stmt.order_by(
+            (CelestialVectorSnapshots.past_hours + CelestialVectorSnapshots.future_hours).desc(),
+            CelestialVectorSnapshots.step_minutes.asc(),
+            CelestialVectorSnapshots.fetched_at.desc(),
+        )
+
+        result = await session.execute(stmt)
+        row = result.scalars().first()
+        if not row:
+            return {"success": True, "data": None, "error": None}
+        return {
+            "success": True,
+            "data": _normalize_snapshot_entry(serialize_object(row)),
+            "error": None,
+        }
+    except Exception as e:
+        logger.error(f"Error fetching covering celestial vector snapshot by target: {e}")
+        logger.error(traceback.format_exc())
+        return {"success": False, "error": str(e)}
+
+
+async def upsert_celestial_vector_snapshot(
+    session: AsyncSession,
+    data: Dict[str, Any],
+) -> dict:
+    """Insert or update one celestial vector snapshot."""
+    try:
+        target_id = normalize_target_key(data.get("target_id"))
+        epoch_bucket_utc = data.get("epoch_bucket_utc")
+        if not target_id:
+            return {"success": False, "error": "target_id is required"}
+        if not isinstance(epoch_bucket_utc, datetime):
+            return {"success": False, "error": "epoch_bucket_utc datetime is required"}
+
+        position_xyz_au = data.get("position_xyz_au")
+        velocity_xyz_au_per_day = data.get("velocity_xyz_au_per_day")
+        orbit_samples_xyz_au = data.get("orbit_samples_xyz_au")
+        orbit_sample_times_utc = data.get("orbit_sample_times_utc")
+        if position_xyz_au is None:
+            return {"success": False, "error": "position_xyz_au is required"}
+        if velocity_xyz_au_per_day is None:
+            return {"success": False, "error": "velocity_xyz_au_per_day is required"}
+        if orbit_samples_xyz_au is None:
+            return {"success": False, "error": "orbit_samples_xyz_au is required"}
+        if orbit_sample_times_utc is None:
+            return {"success": False, "error": "orbit_sample_times_utc is required"}
+
+        frame = str(data.get("frame") or "heliocentric-ecliptic")
+        center = str(data.get("center") or "sun")
+        past_hours = int(data.get("past_hours", 24))
+        future_hours = int(data.get("future_hours", 24))
+        step_minutes = int(data.get("step_minutes", 60))
+        fetched_at = data.get("fetched_at") or datetime.now(timezone.utc)
+        expires_at = data.get("expires_at")
+        if not isinstance(expires_at, datetime):
+            return {"success": False, "error": "expires_at datetime is required"}
+
+        now_utc = datetime.now(timezone.utc)
+        insert_values = {
+            "id": str(data.get("id") or uuid.uuid4()),
+            "target_id": target_id,
+            "epoch_bucket_utc": epoch_bucket_utc,
+            "past_hours": past_hours,
+            "future_hours": future_hours,
+            "step_minutes": step_minutes,
+            "frame": frame,
+            "center": center,
+            "position_xyz_au": position_xyz_au,
+            "velocity_xyz_au_per_day": velocity_xyz_au_per_day,
+            "orbit_samples_xyz_au": orbit_samples_xyz_au,
+            "orbit_sample_times_utc": orbit_sample_times_utc,
+            "horizons_signature": data.get("horizons_signature"),
+            "source": str(data.get("source") or "horizons"),
+            "error": data.get("error"),
+            "fetched_at": fetched_at,
+            "expires_at": expires_at,
+            "created_at": now_utc,
+            "updated_at": now_utc,
+        }
+        stmt = sqlite_insert(CelestialVectorSnapshots).values(**insert_values)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[
+                CelestialVectorSnapshots.target_id,
+                CelestialVectorSnapshots.epoch_bucket_utc,
+                CelestialVectorSnapshots.past_hours,
+                CelestialVectorSnapshots.future_hours,
+                CelestialVectorSnapshots.step_minutes,
+                CelestialVectorSnapshots.frame,
+                CelestialVectorSnapshots.center,
+            ],
+            set_={
+                "position_xyz_au": insert_values["position_xyz_au"],
+                "velocity_xyz_au_per_day": insert_values["velocity_xyz_au_per_day"],
+                "orbit_samples_xyz_au": insert_values["orbit_samples_xyz_au"],
+                "orbit_sample_times_utc": insert_values["orbit_sample_times_utc"],
+                "horizons_signature": insert_values["horizons_signature"],
+                "source": insert_values["source"],
+                "error": insert_values["error"],
+                "fetched_at": insert_values["fetched_at"],
+                "expires_at": insert_values["expires_at"],
+                "updated_at": now_utc,
+            },
+        )
+        try:
+            await session.execute(stmt)
+        except OperationalError as exc:
+            if not _is_missing_snapshot_lookup_constraint_error(exc):
+                raise
+            # Some restored databases were missing lookup indexes because older full backups
+            # included table SQL + row data but not CREATE INDEX statements.
+            logger.warning(
+                "Celestial vector snapshot lookup index missing during upsert; creating index and retrying."
+            )
+            await session.rollback()
+            await _ensure_snapshot_lookup_unique_index(session)
+            await session.execute(stmt)
+        await session.commit()
+
+        result = await session.execute(
+            select(CelestialVectorSnapshots).where(
+                CelestialVectorSnapshots.target_id == target_id,
+                CelestialVectorSnapshots.epoch_bucket_utc == epoch_bucket_utc,
+                CelestialVectorSnapshots.past_hours == past_hours,
+                CelestialVectorSnapshots.future_hours == future_hours,
+                CelestialVectorSnapshots.step_minutes == step_minutes,
+                CelestialVectorSnapshots.frame == frame,
+                CelestialVectorSnapshots.center == center,
             )
         )
         row = result.scalar_one_or_none()
         if not row:
-            return {"success": False, "error": "Upsert completed but row was not found"}
-        return {"success": True, "data": _normalize_entry(serialize_object(row)), "error": None}
+            return {"success": False, "error": "Upsert completed but snapshot row was not found"}
+        return {
+            "success": True,
+            "data": _normalize_snapshot_entry(serialize_object(row)),
+            "error": None,
+        }
     except Exception as e:
         await session.rollback()
-        logger.error(f"Error upserting celestial vectors cache entry: {e}")
+        logger.error(f"Error upserting celestial vector snapshot: {e}")
+        logger.error(traceback.format_exc())
+        return {"success": False, "error": str(e)}
+
+
+async def ensure_celestial_targets(
+    session: AsyncSession,
+    rows: List[Dict[str, Any]],
+) -> dict:
+    """Batch upsert celestial targets in one transaction."""
+    try:
+        normalized: List[Dict[str, Any]] = []
+        for row in rows:
+            target_id = normalize_target_key(row.get("id"))
+            target_type = str(row.get("target_type") or "").strip().lower()
+            display_name = str(row.get("display_name") or "").strip()
+            if (
+                not target_id
+                or target_type not in {"mission", "body"}
+                or not target_id.startswith(f"{target_type}:")
+                or not display_name
+            ):
+                continue
+            normalized.append(
+                {
+                    "id": target_id,
+                    "target_type": target_type,
+                    "body_class": str(row.get("body_class") or "").strip().lower() or None,
+                    "display_name": display_name,
+                    "horizons_command": str(row.get("horizons_command") or "").strip() or None,
+                    "body_id": str(row.get("body_id") or "").strip().lower() or None,
+                    "parent_body_id": str(row.get("parent_body_id") or "").strip().lower() or None,
+                    "always_in_scene": bool(row.get("always_in_scene", False)),
+                    "enabled": bool(row.get("enabled", True)),
+                }
+            )
+
+        if not normalized:
+            return {"success": True, "data": [], "error": None}
+
+        now_utc = datetime.now(timezone.utc)
+        stmt = sqlite_insert(CelestialTargets).values(
+            [
+                {
+                    **row,
+                    "created_at": now_utc,
+                    "updated_at": now_utc,
+                }
+                for row in normalized
+            ]
+        )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[CelestialTargets.id],
+            set_={
+                "target_type": stmt.excluded.target_type,
+                "body_class": stmt.excluded.body_class,
+                "display_name": stmt.excluded.display_name,
+                "horizons_command": stmt.excluded.horizons_command,
+                "body_id": stmt.excluded.body_id,
+                "parent_body_id": stmt.excluded.parent_body_id,
+                "always_in_scene": stmt.excluded.always_in_scene,
+                "enabled": stmt.excluded.enabled,
+                "updated_at": now_utc,
+            },
+        )
+        await session.execute(stmt)
+        await session.commit()
+
+        ids = [row["id"] for row in normalized]
+        result = await session.execute(select(CelestialTargets).where(CelestialTargets.id.in_(ids)))
+        saved = result.scalars().all()
+        data = [_normalize_target_entry(serialize_object(row)) for row in saved]
+        return {"success": True, "data": data, "error": None}
+    except Exception as e:
+        await session.rollback()
+        logger.error(f"Error ensuring celestial targets: {e}")
         logger.error(traceback.format_exc())
         return {"success": False, "error": str(e)}

@@ -5,6 +5,7 @@ import {
     Button,
     Chip,
     FormControl,
+    FormHelperText,
     InputLabel,
     Dialog,
     DialogActions,
@@ -27,10 +28,11 @@ import {
     useMediaQuery,
 } from '@mui/material';
 import { useTheme } from '@mui/material/styles';
+import { useTranslation } from 'react-i18next';
+import { useNavigate } from 'react-router';
 import AddIcon from '@mui/icons-material/Add';
 import EditIcon from '@mui/icons-material/Edit';
 import ListAltIcon from '@mui/icons-material/ListAlt';
-import RefreshIcon from '@mui/icons-material/Refresh';
 import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline';
 import ToggleOnIcon from '@mui/icons-material/ToggleOn';
 import ToggleOffIcon from '@mui/icons-material/ToggleOff';
@@ -44,37 +46,20 @@ import {
     deleteMonitoredCelestial,
     fetchMonitoredCelestial,
     openAddDialog,
-    openManageDialog,
     setMonitoredFormError,
     setMonitoredFormField,
     toggleMonitoredCelestialEnabled,
     updateMonitoredCelestial,
 } from './monitored-slice.jsx';
 import { refreshMonitoredCelestialNow } from './celestial-slice.jsx';
+import ProjectionSelector, {
+    FUTURE_HOUR_OPTIONS,
+    PAST_HOUR_OPTIONS,
+} from './projectionselector.jsx';
+import TargetProjectionFields from './targetprojectionfields.jsx';
 
 const STALE_MS = 5 * 60 * 1000;
 const HEX_COLOR_PATTERN = /^#[0-9A-F]{6}$/;
-const HOUR_OPTIONS = [
-    { value: 6, label: '6h' },
-    { value: 12, label: '12h' },
-    { value: 24, label: '1d' },
-    { value: 72, label: '3d' },
-    { value: 168, label: '7d' },
-    { value: 336, label: '14d' },
-    { value: 720, label: '1mo' },
-    { value: 2160, label: '3mo' },
-    { value: 4320, label: '6mo' },
-    { value: 8760, label: '1y' },
-];
-const PAST_HOUR_OPTIONS = [{ value: 0, label: '0h' }, ...HOUR_OPTIONS];
-const coercePastHours = (value) => {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
-};
-const coerceFutureHours = (value) => {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 24;
-};
 const DIALOG_PAPER_SX = {
     bgcolor: 'background.paper',
     border: (theme) => `1px solid ${theme.palette.divider}`,
@@ -88,7 +73,6 @@ const DIALOG_TITLE_SX = {
     py: 2.5,
 };
 const DIALOG_CONTENT_SX = {
-    bgcolor: 'background.paper',
     px: 3,
     py: 3,
 };
@@ -107,31 +91,31 @@ const DIALOG_CANCEL_BUTTON_SX = {
     },
 };
 
-const getStatusMeta = (entry) => {
+const getStatusMeta = (entry, t) => {
     if (entry?.lastError) {
-        return { label: 'Error', color: 'error' };
+        return { label: t('common.error'), color: 'error' };
     }
 
     if (!entry?.lastRefreshAt) {
-        return { label: 'Stale', color: 'warning' };
+        return { label: t('common.stale'), color: 'warning' };
     }
 
     const ageMs = Date.now() - new Date(entry.lastRefreshAt).getTime();
     if (Number.isNaN(ageMs) || ageMs > STALE_MS) {
-        return { label: 'Stale', color: 'warning' };
+        return { label: t('common.stale'), color: 'warning' };
     }
 
-    return { label: 'OK', color: 'success' };
+    return { label: t('common.ok'), color: 'success' };
 };
 
-const formatLastRefresh = (value, timezone, locale) => {
+const formatLastRefresh = (value, timezone, locale, t) => {
     if (!value) {
-        return 'Never';
+        return t('common.never');
     }
 
     const date = new Date(value);
     if (Number.isNaN(date.getTime())) {
-        return 'Unknown';
+        return t('common.unknown');
     }
 
     const options = timezone ? { timeZone: timezone } : undefined;
@@ -148,12 +132,12 @@ const normalizeHexColor = (value) => {
     return prefixed.toUpperCase();
 };
 
-const getMissionStatusMeta = (status, statusLabel = '') => {
+const getMissionStatusMeta = (status, statusLabel = '', t) => {
     const normalized = String(status || 'unknown').trim().toLowerCase();
-    if (normalized === 'active') return { label: statusLabel || 'Active', color: 'success' };
-    if (normalized === 'completed') return { label: statusLabel || 'Completed', color: 'default' };
-    if (normalized === 'failed') return { label: statusLabel || 'Failed', color: 'error' };
-    return { label: statusLabel || 'Unknown', color: 'warning' };
+    if (normalized === 'active') return { label: statusLabel || t('topbar.mission_status.active'), color: 'success' };
+    if (normalized === 'completed') return { label: statusLabel || t('topbar.mission_status.completed'), color: 'default' };
+    if (normalized === 'failed') return { label: statusLabel || t('topbar.mission_status.failed'), color: 'error' };
+    return { label: statusLabel || t('common.unknown'), color: 'warning' };
 };
 
 const CelestialTopBar = ({
@@ -161,9 +145,13 @@ const CelestialTopBar = ({
     projectionFutureHours = 24,
     onProjectionPastHoursChange,
     onProjectionFutureHoursChange,
+    onTargetAdded,
 }) => {
     const dispatch = useDispatch();
+    const navigate = useNavigate();
     const theme = useTheme();
+    const { t: tCelestial } = useTranslation('celestial');
+    const { t: tCommon } = useTranslation('common');
     const { socket } = useSocket();
     const { timezone, locale } = useUserTimeSettings();
     const monitoredState = useSelector((state) => state.celestialMonitored);
@@ -182,6 +170,9 @@ const CelestialTopBar = ({
         displayName: String(rawForm?.displayName || ''),
         command: String(rawForm?.command || ''),
         bodyId: String(rawForm?.bodyId || ''),
+        projectionPastHours: Number(rawForm?.projectionPastHours ?? 1),
+        projectionFutureHours: Number(rawForm?.projectionFutureHours ?? 24),
+        projectionStepMinutes: Number(rawForm?.projectionStepMinutes ?? 60),
     };
 
     const [editDialogOpen, setEditDialogOpen] = useState(false);
@@ -214,54 +205,41 @@ const CelestialTopBar = ({
             .filter((entry) => entry && typeof entry === 'object')
             .map((entry) => ({
                 ...entry,
-                id: entry.id || entry.command || `${entry.display_name || 'target'}`,
-                display_name: entry.display_name || entry.command || 'Unknown',
+                id: entry.id || entry.command || `${entry.display_name || tCelestial('topbar.fallback.target')}`,
+                display_name: entry.display_name || entry.command || tCelestial('common.unknown'),
                 command: entry.command || '',
             })),
-        [catalogEntries],
+        [catalogEntries, tCelestial],
     );
     const safeBodyCatalogEntries = useMemo(
         () => (Array.isArray(bodyCatalogEntries) ? bodyCatalogEntries : [])
             .filter((entry) => entry && typeof entry === 'object')
+            .filter((entry) => entry.monitorable !== false)
             .map((entry) => ({
                 ...entry,
                 body_id: String(entry.body_id || '').toLowerCase(),
-                name: entry.name || entry.body_id || 'Unknown',
+                name: entry.name || entry.body_id || tCelestial('common.unknown'),
             }))
             .filter((entry) => entry.body_id),
-        [bodyCatalogEntries],
+        [bodyCatalogEntries, tCelestial],
     );
-
-    const enabledCount = useMemo(
-        () => monitored.filter((entry) => entry.enabled).length,
-        [monitored],
-    );
-
-    useEffect(() => {
-        if (!socket) {
-            return undefined;
-        }
-
-        const fetchData = () => dispatch(fetchMonitoredCelestial({ socket }));
-        fetchData();
-
-        socket.on('connect', fetchData);
-        return () => {
-            socket.off('connect', fetchData);
-        };
-    }, [socket, dispatch]);
 
     useEffect(() => {
         if (!socket) {
             return;
         }
         let active = true;
-        socket.emit('data_request', 'get-spacecraft-index', { limit: 1000 }, (response) => {
-            if (!active) return;
-            if (response?.success) {
-                setCatalogEntries(response.data || []);
-            }
-        });
+        socket.emit("api.call", {
+  cmd: 'get-spacecraft-index',
+  data: {
+    limit: 1000
+  }
+}, response => {
+  if (!active) return;
+  if (response?.success) {
+    setCatalogEntries(response.data || []);
+  }
+});
         return () => {
             active = false;
         };
@@ -272,12 +250,15 @@ const CelestialTopBar = ({
             return;
         }
         let active = true;
-        socket.emit('data_request', 'get-celestial-body-catalog', null, (response) => {
-            if (!active) return;
-            if (response?.success) {
-                setBodyCatalogEntries(response.data || []);
-            }
-        });
+        socket.emit("api.call", {
+  cmd: 'get-celestial-body-catalog',
+  data: null
+}, response => {
+  if (!active) return;
+  if (response?.success) {
+    setBodyCatalogEntries(response.data || []);
+  }
+});
         return () => {
             active = false;
         };
@@ -291,23 +272,28 @@ const CelestialTopBar = ({
         let active = true;
         setCatalogLoading(true);
         setCatalogError('');
-        socket.emit('data_request', 'get-spacecraft-index', { limit: 1000 }, (response) => {
-            if (!active) {
-                return;
-            }
-            if (response?.success) {
-                setCatalogEntries(response.data || []);
-            } else {
-                setCatalogEntries([]);
-                setCatalogError(response?.error || 'Failed to load spacecraft catalog.');
-            }
-            setCatalogLoading(false);
-        });
+        socket.emit("api.call", {
+  cmd: 'get-spacecraft-index',
+  data: {
+    limit: 1000
+  }
+}, response => {
+  if (!active) {
+    return;
+  }
+  if (response?.success) {
+    setCatalogEntries(response.data || []);
+  } else {
+    setCatalogEntries([]);
+    setCatalogError(response?.error || tCelestial('topbar.errors.failed_load_spacecraft_catalog'));
+  }
+  setCatalogLoading(false);
+});
 
         return () => {
             active = false;
         };
-    }, [addDialogOpen, socket]);
+    }, [addDialogOpen, socket, tCelestial]);
 
     useEffect(() => {
         if (!addDialogOpen || !socket) {
@@ -317,23 +303,26 @@ const CelestialTopBar = ({
         let active = true;
         setBodyCatalogLoading(true);
         setBodyCatalogError('');
-        socket.emit('data_request', 'get-celestial-body-catalog', null, (response) => {
-            if (!active) {
-                return;
-            }
-            if (response?.success) {
-                setBodyCatalogEntries(response.data || []);
-            } else {
-                setBodyCatalogEntries([]);
-                setBodyCatalogError(response?.error || 'Failed to load celestial body catalog.');
-            }
-            setBodyCatalogLoading(false);
-        });
+        socket.emit("api.call", {
+  cmd: 'get-celestial-body-catalog',
+  data: null
+}, response => {
+  if (!active) {
+    return;
+  }
+  if (response?.success) {
+    setBodyCatalogEntries(response.data || []);
+  } else {
+    setBodyCatalogEntries([]);
+    setBodyCatalogError(response?.error || tCelestial('topbar.errors.failed_load_body_catalog'));
+  }
+  setBodyCatalogLoading(false);
+});
 
         return () => {
             active = false;
         };
-    }, [addDialogOpen, socket]);
+    }, [addDialogOpen, socket, tCelestial]);
 
     useEffect(() => {
         if (addDialogOpen) {
@@ -395,7 +384,7 @@ const CelestialTopBar = ({
     const handleAdd = async () => {
         setAddFeedback('');
         if (!socket) {
-            dispatch(setMonitoredFormError('Socket connection is not available.'));
+            dispatch(setMonitoredFormError(tCelestial('topbar.errors.socket_unavailable')));
             return;
         }
 
@@ -406,7 +395,7 @@ const CelestialTopBar = ({
 
         if (targetType === 'mission') {
             if (!name || !cmd) {
-                dispatch(setMonitoredFormError('Display name and command are required.'));
+                dispatch(setMonitoredFormError(tCelestial('topbar.errors.display_name_command_required')));
                 return;
             }
             const exists = monitored.some(
@@ -415,12 +404,12 @@ const CelestialTopBar = ({
                     && String(entry.command || '').toLowerCase() === cmd.toLowerCase(),
             );
             if (exists) {
-                dispatch(setMonitoredFormError('This command is already in the monitored list.'));
+                dispatch(setMonitoredFormError(tCelestial('topbar.errors.command_already_monitored')));
                 return;
             }
         } else {
             if (!bodyId) {
-                dispatch(setMonitoredFormError('Select a body target.'));
+                dispatch(setMonitoredFormError(tCelestial('topbar.errors.select_body_target')));
                 return;
             }
             const exists = monitored.some(
@@ -429,7 +418,7 @@ const CelestialTopBar = ({
                     && String(entry.bodyId || '').toLowerCase() === bodyId,
             );
             if (exists) {
-                dispatch(setMonitoredFormError('This body is already in the monitored list.'));
+                dispatch(setMonitoredFormError(tCelestial('topbar.errors.body_already_monitored')));
                 return;
             }
         }
@@ -444,6 +433,9 @@ const CelestialTopBar = ({
                     bodyId: targetType === 'body' ? bodyId : '',
                     enabled: true,
                     sourceMode: inferredSourceMode,
+                    projectionPastHours: form.projectionPastHours,
+                    projectionFutureHours: form.projectionFutureHours,
+                    projectionStepMinutes: form.projectionStepMinutes,
                 },
             }),
         );
@@ -451,52 +443,29 @@ const CelestialTopBar = ({
             const createdId = String(result?.payload?.id || '').trim();
             setAddFeedback(
                 targetType === 'mission'
-                    ? `Added "${name}" using command "${cmd}".`
-                    : `Added body target "${name}".`,
+                    ? tCelestial('topbar.feedback.added_mission', { name, command: cmd })
+                    : tCelestial('topbar.feedback.added_body', { name }),
             );
             setSelectedCatalogEntry(null);
 
             if (createdId) {
-                await dispatch(
+                const refreshResult = await dispatch(
                     refreshMonitoredCelestialNow({
                         socket,
                         ids: [createdId],
-                        payload: {
-                            past_hours: coercePastHours(projectionPastHours),
-                            future_hours: coerceFutureHours(projectionFutureHours),
-                            step_minutes: 60,
-                        },
                     }),
                 );
                 await dispatch(fetchMonitoredCelestial({ socket }));
+
+                // Focus only after the first target refresh has populated the
+                // shared scene, so the canvas can calculate a real viewport.
+                if (refreshMonitoredCelestialNow.fulfilled.match(refreshResult)) {
+                    const targetKey = String(result?.payload?.targetKey || '').trim();
+                    if (targetKey) onTargetAdded?.(targetKey);
+                }
             }
         }
     };
-
-    const handleRefreshAll = useCallback(async () => {
-        if (!socket || celestialLoading) {
-            return;
-        }
-
-        await dispatch(
-            refreshMonitoredCelestialNow({
-                socket,
-                ids: [],
-                payload: {
-                    past_hours: coercePastHours(projectionPastHours),
-                    future_hours: coerceFutureHours(projectionFutureHours),
-                    step_minutes: 60,
-                },
-            }),
-        );
-        await dispatch(fetchMonitoredCelestial({ socket }));
-    }, [
-        socket,
-        celestialLoading,
-        dispatch,
-        projectionPastHours,
-        projectionFutureHours,
-    ]);
 
     const handleOpenEdit = (entry) => {
         setEditForm({
@@ -514,7 +483,7 @@ const CelestialTopBar = ({
 
     const handleSaveEdit = async () => {
         if (!socket) {
-            setEditError('Socket connection is not available.');
+            setEditError(tCelestial('topbar.errors.socket_unavailable'));
             return;
         }
 
@@ -524,19 +493,19 @@ const CelestialTopBar = ({
         const targetType = editForm.targetType || 'mission';
         const normalizedColor = normalizeHexColor(editForm.color);
         if (!name) {
-            setEditError('Display name is required.');
+            setEditError(tCelestial('topbar.errors.display_name_required'));
             return;
         }
         if (targetType === 'mission' && !cmd) {
-            setEditError('Command is required for mission targets.');
+            setEditError(tCelestial('topbar.errors.command_required_for_mission'));
             return;
         }
         if (targetType === 'body' && !bodyId) {
-            setEditError('Body target is required for body targets.');
+            setEditError(tCelestial('topbar.errors.body_required_for_body_target'));
             return;
         }
         if (normalizedColor && !HEX_COLOR_PATTERN.test(normalizedColor)) {
-            setEditError('Color must be a valid hex value like #1A2B3C.');
+            setEditError(tCelestial('topbar.errors.invalid_hex_color'));
             return;
         }
 
@@ -551,7 +520,11 @@ const CelestialTopBar = ({
             },
         );
         if (exists) {
-            setEditError(targetType === 'mission' ? 'This command is already in the monitored list.' : 'This body is already in the monitored list.');
+            setEditError(
+                targetType === 'mission'
+                    ? tCelestial('topbar.errors.command_already_monitored')
+                    : tCelestial('topbar.errors.body_already_monitored')
+            );
             return;
         }
 
@@ -576,7 +549,7 @@ const CelestialTopBar = ({
             return;
         }
 
-        setEditError(result.payload || result.error?.message || 'Failed to update monitored target.');
+        setEditError(result.payload || result.error?.message || tCelestial('topbar.errors.failed_update_target'));
     };
 
     const handleRequestDelete = (entry) => {
@@ -615,70 +588,83 @@ const CelestialTopBar = ({
                     minHeight: '64px',
                 }}
             >
-                <Stack direction="row" spacing={1} alignItems="center">
-                    <Stack direction="row" spacing={0.5} alignItems="center">
-                        <Typography variant="caption" color="text.secondary" sx={{ fontFamily: 'monospace' }}>
-                            Past
-                        </Typography>
-                        <FormControl size="small" sx={{ minWidth: 72 }}>
-                            <Select
-                                size="small"
-                                value={projectionPastHours}
-                                onChange={(event) => onProjectionPastHoursChange?.(Number(event.target.value))}
-                                disabled={!socket || celestialLoading}
-                                sx={{
-                                    '& .MuiSelect-select': {
-                                        py: 0.5,
-                                        pl: 1,
-                                        pr: 3,
-                                    },
-                                }}
-                            >
-                                {PAST_HOUR_OPTIONS.map((option) => (
-                                    <MenuItem key={`past-${option.value}`} value={option.value}>
-                                        {option.label}
-                                    </MenuItem>
-                                ))}
-                            </Select>
-                        </FormControl>
+                {compactActionButtons ? (
+                    <Stack direction="row" spacing={1} alignItems="center">
+                        <Stack direction="row" spacing={0.5} alignItems="center">
+                            <Typography variant="caption" color="text.secondary" sx={{ fontFamily: 'monospace' }}>
+                                {tCelestial('topbar.projection.past')}
+                            </Typography>
+                            <FormControl size="small" sx={{ minWidth: 72 }}>
+                                <Select
+                                    size="small"
+                                    value={projectionPastHours}
+                                    onChange={(event) => onProjectionPastHoursChange?.(Number(event.target.value))}
+                                    disabled={!socket || celestialLoading}
+                                    sx={{
+                                        '& .MuiSelect-select': {
+                                            py: 0.5,
+                                            pl: 1,
+                                            pr: 3,
+                                        },
+                                    }}
+                                >
+                                    {PAST_HOUR_OPTIONS.map((option) => (
+                                        <MenuItem key={`past-${option.value}`} value={option.value}>
+                                            {option.label}
+                                        </MenuItem>
+                                    ))}
+                                </Select>
+                            </FormControl>
+                        </Stack>
+                        <Stack direction="row" spacing={0.5} alignItems="center">
+                            <Typography variant="caption" color="text.secondary" sx={{ fontFamily: 'monospace' }}>
+                                {tCelestial('topbar.projection.future')}
+                            </Typography>
+                            <FormControl size="small" sx={{ minWidth: 72 }}>
+                                <Select
+                                    size="small"
+                                    value={projectionFutureHours}
+                                    onChange={(event) => onProjectionFutureHoursChange?.(Number(event.target.value))}
+                                    disabled={!socket || celestialLoading}
+                                    sx={{
+                                        '& .MuiSelect-select': {
+                                            py: 0.5,
+                                            pl: 1,
+                                            pr: 3,
+                                        },
+                                    }}
+                                >
+                                    {FUTURE_HOUR_OPTIONS.map((option) => (
+                                        <MenuItem key={`future-${option.value}`} value={option.value}>
+                                            {option.label}
+                                        </MenuItem>
+                                    ))}
+                                </Select>
+                            </FormControl>
+                        </Stack>
                     </Stack>
-                    <Stack direction="row" spacing={0.5} alignItems="center">
-                        <Typography variant="caption" color="text.secondary" sx={{ fontFamily: 'monospace' }}>
-                            Future
-                        </Typography>
-                        <FormControl size="small" sx={{ minWidth: 72 }}>
-                            <Select
-                                size="small"
-                                value={projectionFutureHours}
-                                onChange={(event) => onProjectionFutureHoursChange?.(Number(event.target.value))}
-                                disabled={!socket || celestialLoading}
-                                sx={{
-                                    '& .MuiSelect-select': {
-                                        py: 0.5,
-                                        pl: 1,
-                                        pr: 3,
-                                    },
-                                }}
-                            >
-                                {HOUR_OPTIONS.map((option) => (
-                                    <MenuItem key={`future-${option.value}`} value={option.value}>
-                                        {option.label}
-                                    </MenuItem>
-                                ))}
-                            </Select>
-                        </FormControl>
-                    </Stack>
-                </Stack>
+                ) : (
+                    <ProjectionSelector
+                        pastHours={projectionPastHours}
+                        futureHours={projectionFutureHours}
+                        pastLabel={tCelestial('topbar.projection.past')}
+                        futureLabel={tCelestial('topbar.projection.future')}
+                        nowLabel={tCelestial('topbar.projection.now')}
+                        disabled={!socket || celestialLoading}
+                        onPastHoursChange={onProjectionPastHoursChange}
+                        onFutureHoursChange={onProjectionFutureHoursChange}
+                    />
+                )}
 
                 <Stack direction="row" spacing={0.5} sx={{ ml: 'auto' }}>
-                    <Tooltip title="Add">
+                    <Tooltip title={tCommon('add')}>
                         <span>
                             {compactActionButtons ? (
                                 <IconButton
                                     size="small"
                                     onClick={() => dispatch(openAddDialog())}
                                     disabled={!socket || celestialLoading}
-                                    aria-label="Add"
+                                    aria-label={tCommon('add')}
                                 >
                                     <AddIcon fontSize="small" />
                                 </IconButton>
@@ -690,18 +676,18 @@ const CelestialTopBar = ({
                                     onClick={() => dispatch(openAddDialog())}
                                     disabled={!socket || celestialLoading}
                                 >
-                                    Add
+                                    {tCommon('add')}
                                 </Button>
                             )}
                         </span>
                     </Tooltip>
-                    <Tooltip title="Manage">
+                    <Tooltip title={tCelestial('topbar.actions.manage')}>
                         <span>
                             {compactActionButtons ? (
                                 <IconButton
                                     size="small"
-                                    onClick={() => dispatch(openManageDialog())}
-                                    aria-label="Manage"
+                                    onClick={() => navigate('/admin/celestial/catalog')}
+                                    aria-label={tCelestial('topbar.actions.manage')}
                                 >
                                     <ListAltIcon fontSize="small" />
                                 </IconButton>
@@ -710,33 +696,9 @@ const CelestialTopBar = ({
                                     size="small"
                                     variant="outlined"
                                     startIcon={<ListAltIcon />}
-                                    onClick={() => dispatch(openManageDialog())}
+                                    onClick={() => navigate('/admin/celestial/catalog')}
                                 >
-                                    Manage
-                                </Button>
-                            )}
-                        </span>
-                    </Tooltip>
-                    <Tooltip title="Refresh All">
-                        <span>
-                            {compactActionButtons ? (
-                                <IconButton
-                                    size="small"
-                                    disabled={!socket || celestialLoading || enabledCount === 0}
-                                    onClick={handleRefreshAll}
-                                    aria-label="Refresh All"
-                                >
-                                    <RefreshIcon fontSize="small" />
-                                </IconButton>
-                            ) : (
-                                <Button
-                                    size="small"
-                                    variant="outlined"
-                                    startIcon={<RefreshIcon />}
-                                    disabled={!socket || celestialLoading || enabledCount === 0}
-                                    onClick={handleRefreshAll}
-                                >
-                                    Refresh All
+                                    {tCelestial('topbar.actions.manage')}
                                 </Button>
                             )}
                         </span>
@@ -751,14 +713,14 @@ const CelestialTopBar = ({
                 fullWidth
                 PaperProps={{ sx: DIALOG_PAPER_SX }}
             >
-                <DialogTitle sx={DIALOG_TITLE_SX}>Add Monitored Celestial Target</DialogTitle>
+                <DialogTitle sx={DIALOG_TITLE_SX}>{tCelestial('topbar.dialogs.add_title')}</DialogTitle>
                 <DialogContent sx={DIALOG_CONTENT_SX}>
                     <Stack spacing={2} sx={{ pt: 3 }}>
                         <FormControl size="small" fullWidth>
-                            <InputLabel id="add-target-type-label">Target Type</InputLabel>
+                            <InputLabel id="add-target-type-label">{tCelestial('topbar.fields.target_type')}</InputLabel>
                             <Select
                                 labelId="add-target-type-label"
-                                label="Target Type"
+                                label={tCelestial('topbar.fields.target_type')}
                                 value={form.targetType || 'mission'}
                                 onChange={(event) => {
                                     const nextType = event.target.value;
@@ -772,8 +734,8 @@ const CelestialTopBar = ({
                                     dispatch(setMonitoredFormError(''));
                                 }}
                             >
-                                <MenuItem value="mission">Mission / Spacecraft</MenuItem>
-                                <MenuItem value="body">Solar Body</MenuItem>
+                                <MenuItem value="mission">{tCelestial('topbar.fields.mission_spacecraft')}</MenuItem>
+                                <MenuItem value="body">{tCelestial('topbar.fields.solar_body')}</MenuItem>
                             </Select>
                         </FormControl>
 
@@ -784,6 +746,12 @@ const CelestialTopBar = ({
                                         freeSolo
                                         options={safeCatalogEntries}
                                         loading={catalogLoading}
+                                        sx={{
+                                            bgcolor: 'transparent',
+                                            '& .MuiInputBase-root': {
+                                                bgcolor: 'background.paper',
+                                            },
+                                        }}
                                         value={safeSelectedCatalogEntry}
                                         inputValue={safeTargetInputValue}
                                         isOptionEqualToValue={(option, value) =>
@@ -843,44 +811,40 @@ const CelestialTopBar = ({
                                             <Box component="li" {...props} key={option?.id || option?.command || 'target'}>
                                                 <Stack spacing={0.35} sx={{ width: '100%' }}>
                                                     <Stack direction="row" spacing={1} alignItems="center" justifyContent="space-between">
-                                                        <Typography variant="body2">{option?.display_name || option?.command || 'Unknown'}</Typography>
+                                                        <Typography variant="body2">{option?.display_name || option?.command || tCelestial('common.unknown')}</Typography>
                                                         <Stack direction="row" spacing={0.75} alignItems="center">
                                                             {monitoredCommands.has(String(option?.command || '').trim().toLowerCase()) ? (
                                                                 <Chip
                                                                     size="small"
                                                                     variant="outlined"
                                                                     color="default"
-                                                                    label="Already monitored"
+                                                                    label={tCelestial('topbar.labels.already_monitored')}
                                                                 />
                                                             ) : null}
                                                             <Chip
                                                                 size="small"
                                                                 variant="outlined"
-                                                                color={getMissionStatusMeta(option?.mission_status, option?.status_label).color}
-                                                                label={getMissionStatusMeta(option?.mission_status, option?.status_label).label}
+                                                                color={getMissionStatusMeta(option?.mission_status, option?.status_label, tCelestial).color}
+                                                                label={getMissionStatusMeta(option?.mission_status, option?.status_label, tCelestial).label}
                                                             />
                                                         </Stack>
                                                     </Stack>
-                                                    <Typography
-                                                        variant="caption"
-                                                        color="text.secondary"
-                                                        sx={{ fontFamily: 'monospace' }}
-                                                    >
+                                                    <FormHelperText sx={{ m: 0, mt: 0.15 }}>
                                                         {option?.command}{option?.agency ? ` · ${option.agency}` : ''}
-                                                    </Typography>
+                                                    </FormHelperText>
                                                 </Stack>
                                             </Box>
                                         )}
                                         renderInput={(params) => (
                                             <TextField
                                                 {...params}
-                                                label="Target"
-                                                placeholder="Type command or pick from catalog"
+                                                label={tCelestial('topbar.fields.target')}
+                                                placeholder={tCelestial('topbar.fields.target_placeholder')}
                                                 size="small"
                                                 helperText={
                                                     inferredSourceMode === 'catalog'
-                                                        ? 'Using static catalog entry.'
-                                                        : 'Using exact Horizons command.'
+                                                        ? tCelestial('topbar.helper.using_static_catalog')
+                                                        : tCelestial('topbar.helper.using_exact_command')
                                                 }
                                             />
                                         )}
@@ -888,16 +852,16 @@ const CelestialTopBar = ({
                                 </Box>
                                 {selectedCatalogEntry && String(selectedCatalogEntry?.mission_status || '').toLowerCase() !== 'active' ? (
                                     <Typography variant="caption" color="warning.main">
-                                        Selected mission is not active; Horizons data may be limited.
+                                        {tCelestial('topbar.helper.selected_mission_not_active')}
                                     </Typography>
                                 ) : null}
                                 {catalogLoading ? (
                                     <Typography variant="caption" color="text.secondary">
-                                        Loading spacecraft catalog...
+                                        {tCelestial('topbar.helper.loading_spacecraft_catalog')}
                                     </Typography>
                                 ) : null}
                                 <TextField
-                                    label="Horizons Command"
+                                    label={tCelestial('topbar.fields.horizons_command')}
                                     value={form.command}
                                     onChange={(event) =>
                                         {
@@ -917,11 +881,17 @@ const CelestialTopBar = ({
                         ) : (
                             <>
                                 <FormControl size="small" fullWidth sx={{ mt: 0.5 }}>
-                                    <InputLabel id="body-target-label">Target Body</InputLabel>
+                                    <InputLabel id="body-target-label">{tCelestial('topbar.fields.target_body')}</InputLabel>
                                     <Select
                                         labelId="body-target-label"
-                                        label="Target Body"
+                                        label={tCelestial('topbar.fields.target_body')}
                                         value={form.bodyId || ''}
+                                        renderValue={(selectedValue) => {
+                                            const selectedBody = safeBodyCatalogEntries.find(
+                                                (entry) => String(entry?.body_id || '').toLowerCase() === selectedValue,
+                                            );
+                                            return selectedBody?.name || selectedValue;
+                                        }}
                                         onChange={(event) => {
                                             const bodyId = String(event.target.value || '').toLowerCase();
                                             const selectedBody = safeBodyCatalogEntries.find(
@@ -938,9 +908,32 @@ const CelestialTopBar = ({
                                             const isDisabled = monitoredBodies.has(value);
                                             return (
                                                 <MenuItem key={value} value={value} disabled={isDisabled}>
-                                                    {entry?.name || value}
-                                                    {entry?.body_type ? ` (${entry.body_type})` : ''}
-                                                    {entry?.parent_body_id ? ` · ${entry.parent_body_id}` : ''}
+                                                    <Box
+                                                        sx={{
+                                                            display: 'flex',
+                                                            alignItems: 'center',
+                                                            gap: 1,
+                                                            width: '100%',
+                                                            minWidth: 0,
+                                                        }}
+                                                    >
+                                                        <Typography
+                                                            component="span"
+                                                            variant="body2"
+                                                            sx={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}
+                                                        >
+                                                            {entry?.name || value}
+                                                            {entry?.body_type ? ` (${entry.body_type})` : ''}
+                                                        </Typography>
+                                                        {entry?.parent_body_id ? (
+                                                            <Chip
+                                                                size="small"
+                                                                variant="outlined"
+                                                                label={`${tCelestial('topbar.fields.parent')}: ${entry.parent_body_id}`}
+                                                                sx={{ ml: 'auto', height: 22, flexShrink: 0 }}
+                                                            />
+                                                        ) : null}
+                                                    </Box>
                                                 </MenuItem>
                                             );
                                         })}
@@ -948,7 +941,7 @@ const CelestialTopBar = ({
                                 </FormControl>
                                 {bodyCatalogLoading ? (
                                     <Typography variant="caption" color="text.secondary">
-                                        Loading body catalog...
+                                        {tCelestial('topbar.helper.loading_body_catalog')}
                                     </Typography>
                                 ) : null}
                                 {bodyCatalogError ? (
@@ -960,13 +953,23 @@ const CelestialTopBar = ({
                         )}
 
                         <TextField
-                            label="Display Name"
+                            label={tCelestial('topbar.fields.display_name')}
                             value={form.displayName}
                             onChange={(event) =>
                                 dispatch(setMonitoredFormField({ field: 'displayName', value: event.target.value }))
                             }
                             fullWidth
                             size="small"
+                        />
+                        <TargetProjectionFields
+                            values={form}
+                            disabled={saveLoading}
+                            showHeading
+                            idPrefix="add-target-projection"
+                            onChange={(field, value) => {
+                                dispatch(setMonitoredFormField({ field, value }));
+                                dispatch(setMonitoredFormError(''));
+                            }}
                         />
                         {(form.targetType || 'mission') === 'mission' && catalogError ? (
                             <Typography variant="body2" color="error">
@@ -991,10 +994,10 @@ const CelestialTopBar = ({
                         variant="outlined"
                         sx={DIALOG_CANCEL_BUTTON_SX}
                     >
-                        Cancel
+                        {tCommon('cancel')}
                     </Button>
                     <Button onClick={handleAdd} color="success" variant="contained" disabled={saveLoading || !socket || celestialLoading}>
-                        Add
+                        {tCommon('add')}
                     </Button>
                 </DialogActions>
             </Dialog>
@@ -1006,7 +1009,7 @@ const CelestialTopBar = ({
                 fullWidth
                 PaperProps={{ sx: DIALOG_PAPER_SX }}
             >
-                <DialogTitle sx={DIALOG_TITLE_SX}>Manage Monitored Celestial Targets</DialogTitle>
+                <DialogTitle sx={DIALOG_TITLE_SX}>{tCelestial('topbar.dialogs.manage_title')}</DialogTitle>
                 <DialogContent sx={DIALOG_CONTENT_SX}>
                     <TableContainer
                         component={Paper}
@@ -1019,18 +1022,18 @@ const CelestialTopBar = ({
                         <Table size="small" stickyHeader>
                             <TableHead>
                                 <TableRow>
-                                    <TableCell sx={{ fontWeight: 700, bgcolor: 'background.paper' }}>Name</TableCell>
-                                    <TableCell sx={{ fontWeight: 700, bgcolor: 'background.paper' }}>Type</TableCell>
-                                    <TableCell sx={{ fontWeight: 700, bgcolor: 'background.paper' }}>Mission</TableCell>
-                                    <TableCell sx={{ fontWeight: 700, bgcolor: 'background.paper' }}>Status</TableCell>
-                                    <TableCell sx={{ fontWeight: 700, bgcolor: 'background.paper' }}>Last Refresh</TableCell>
-                                    <TableCell sx={{ fontWeight: 700, bgcolor: 'background.paper' }}>Actions</TableCell>
+                                    <TableCell sx={{ fontWeight: 700, bgcolor: 'background.paper' }}>{tCommon('name')}</TableCell>
+                                    <TableCell sx={{ fontWeight: 700, bgcolor: 'background.paper' }}>{tCelestial('topbar.table.type')}</TableCell>
+                                    <TableCell sx={{ fontWeight: 700, bgcolor: 'background.paper' }}>{tCelestial('topbar.table.mission')}</TableCell>
+                                    <TableCell sx={{ fontWeight: 700, bgcolor: 'background.paper' }}>{tCommon('status')}</TableCell>
+                                    <TableCell sx={{ fontWeight: 700, bgcolor: 'background.paper' }}>{tCelestial('topbar.table.last_refresh')}</TableCell>
+                                    <TableCell sx={{ fontWeight: 700, bgcolor: 'background.paper' }}>{tCommon('actions')}</TableCell>
                                 </TableRow>
                             </TableHead>
                             <TableBody>
                                 {monitored.length ? (
                                     monitored.map((entry) => {
-                                        const statusMeta = getStatusMeta(entry);
+                                        const statusMeta = getStatusMeta(entry, tCelestial);
                                         const targetType = entry.targetType || 'mission';
                                         const mission = targetType === 'mission'
                                             ? (catalogByCommand[String(entry.command || '').toLowerCase()] || null)
@@ -1038,6 +1041,7 @@ const CelestialTopBar = ({
                                         const missionStatusMeta = getMissionStatusMeta(
                                             mission?.mission_status,
                                             mission?.status_label,
+                                            tCelestial,
                                         );
                                         return (
                                             <TableRow
@@ -1057,7 +1061,7 @@ const CelestialTopBar = ({
                                                     <Chip
                                                         size="small"
                                                         variant="outlined"
-                                                        label={targetType === 'body' ? 'Body' : 'Mission'}
+                                                        label={targetType === 'body' ? tCelestial('common.body') : tCelestial('common.mission')}
                                                     />
                                                 </TableCell>
                                                 <TableCell>
@@ -1065,7 +1069,7 @@ const CelestialTopBar = ({
                                                         size="small"
                                                         variant="outlined"
                                                         color={targetType === 'body' ? 'info' : missionStatusMeta.color}
-                                                        label={targetType === 'body' ? 'Static Body' : missionStatusMeta.label}
+                                                        label={targetType === 'body' ? tCelestial('topbar.labels.static_body') : missionStatusMeta.label}
                                                     />
                                                 </TableCell>
                                                 <TableCell>
@@ -1078,7 +1082,7 @@ const CelestialTopBar = ({
                                                 </TableCell>
                                                 <TableCell>
                                                     <Typography variant="caption" sx={{ fontFamily: 'monospace' }}>
-                                                        {formatLastRefresh(entry.lastRefreshAt, timezone, locale)}
+                                                        {formatLastRefresh(entry.lastRefreshAt, timezone, locale, tCelestial)}
                                                     </Typography>
                                                     {entry.lastError ? (
                                                         <Typography variant="caption" color="error" sx={{ display: 'block', mt: 0.25 }}>
@@ -1088,7 +1092,7 @@ const CelestialTopBar = ({
                                                 </TableCell>
                                                 <TableCell>
                                                     <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
-                                                        <Tooltip title={entry.enabled ? 'Disable target' : 'Enable target'}>
+                                                        <Tooltip title={entry.enabled ? tCelestial('topbar.actions.disable_target') : tCelestial('topbar.actions.enable_target')}>
                                                             <span>
                                                                 <IconButton
                                                                     size="small"
@@ -1106,7 +1110,7 @@ const CelestialTopBar = ({
                                                                 </IconButton>
                                                             </span>
                                                         </Tooltip>
-                                                        <Tooltip title="Edit">
+                                                        <Tooltip title={tCommon('edit')}>
                                                             <span>
                                                                 <IconButton
                                                                     size="small"
@@ -1117,7 +1121,7 @@ const CelestialTopBar = ({
                                                                 </IconButton>
                                                             </span>
                                                         </Tooltip>
-                                                        <Tooltip title="Delete">
+                                                        <Tooltip title={tCommon('delete')}>
                                                             <span>
                                                                 <IconButton
                                                                     size="small"
@@ -1138,7 +1142,7 @@ const CelestialTopBar = ({
                                     <TableRow>
                                         <TableCell colSpan={6} sx={{ py: 4 }}>
                                             <Typography variant="body2" color="text.secondary" textAlign="center">
-                                                No monitored celestial targets yet.
+                                                {tCelestial('topbar.empty.no_targets')}
                                             </Typography>
                                         </TableCell>
                                     </TableRow>
@@ -1149,15 +1153,6 @@ const CelestialTopBar = ({
                 </DialogContent>
                 <DialogActions sx={DIALOG_ACTIONS_SX}>
                     <Button
-                        onClick={handleRefreshAll}
-                        variant="outlined"
-                        startIcon={<RefreshIcon />}
-                        disabled={!socket || celestialLoading || enabledCount === 0}
-                        sx={DIALOG_CANCEL_BUTTON_SX}
-                    >
-                        Refresh
-                    </Button>
-                    <Button
                         onClick={() => {
                             dispatch(openAddDialog());
                         }}
@@ -1166,14 +1161,14 @@ const CelestialTopBar = ({
                         startIcon={<AddIcon />}
                         disabled={!socket || celestialLoading}
                     >
-                        Add
+                        {tCommon('add')}
                     </Button>
                     <Button
                         onClick={() => dispatch(closeManageDialog())}
                         variant="outlined"
                         sx={DIALOG_CANCEL_BUTTON_SX}
                     >
-                        Close
+                        {tCommon('close')}
                     </Button>
                 </DialogActions>
             </Dialog>
@@ -1189,14 +1184,14 @@ const CelestialTopBar = ({
                 fullWidth
                 PaperProps={{ sx: DIALOG_PAPER_SX }}
             >
-                <DialogTitle sx={DIALOG_TITLE_SX}>Delete Monitored Target</DialogTitle>
+                <DialogTitle sx={DIALOG_TITLE_SX}>{tCelestial('topbar.dialogs.delete_title')}</DialogTitle>
                 <DialogContent sx={DIALOG_CONTENT_SX}>
                     <Box sx={{ pt: 2 }}>
                         <Typography variant="body2" sx={{ mb: 1 }}>
-                            Are you sure you want to delete this monitored target?
+                            {tCelestial('topbar.delete.confirm')}
                         </Typography>
                         <Typography variant="subtitle2">
-                            {deleteCandidate?.displayName || 'Unknown target'}
+                            {deleteCandidate?.displayName || tCelestial('topbar.delete.unknown_target')}
                         </Typography>
                         <Typography variant="caption" color="text.secondary" sx={{ fontFamily: 'monospace' }}>
                             {String(deleteCandidate?.targetType || 'mission').toLowerCase() === 'body'
@@ -1215,7 +1210,7 @@ const CelestialTopBar = ({
                         sx={DIALOG_CANCEL_BUTTON_SX}
                         disabled={celestialLoading}
                     >
-                        Cancel
+                        {tCommon('cancel')}
                     </Button>
                     <Button
                         onClick={handleConfirmDelete}
@@ -1223,7 +1218,7 @@ const CelestialTopBar = ({
                         variant="contained"
                         disabled={!socket || celestialLoading || !deleteCandidate?.id}
                     >
-                        Delete
+                        {tCommon('delete')}
                     </Button>
                 </DialogActions>
             </Dialog>
@@ -1235,30 +1230,24 @@ const CelestialTopBar = ({
                 fullWidth
                 PaperProps={{ sx: DIALOG_PAPER_SX }}
             >
-                <DialogTitle sx={DIALOG_TITLE_SX}>Edit Monitored Celestial Target</DialogTitle>
+                <DialogTitle sx={DIALOG_TITLE_SX}>{tCelestial('topbar.dialogs.edit_title')}</DialogTitle>
                 <DialogContent sx={DIALOG_CONTENT_SX}>
                     <Stack spacing={2} sx={{ pt: 3 }}>
+                        {/* Target type owns the key namespace and is immutable after creation. */}
                         <FormControl size="small" fullWidth>
-                            <InputLabel id="edit-target-type-label">Target Type</InputLabel>
+                            <InputLabel id="edit-target-type-label">{tCelestial('topbar.fields.target_type')}</InputLabel>
                             <Select
                                 labelId="edit-target-type-label"
-                                label="Target Type"
+                                label={tCelestial('topbar.fields.target_type')}
                                 value={editForm.targetType || 'mission'}
-                                onChange={(event) =>
-                                    setEditForm((prev) => ({
-                                        ...prev,
-                                        targetType: event.target.value,
-                                        command: event.target.value === 'mission' ? prev.command : '',
-                                        bodyId: event.target.value === 'body' ? prev.bodyId : '',
-                                    }))
-                                }
+                                disabled
                             >
-                                <MenuItem value="mission">Mission / Spacecraft</MenuItem>
-                                <MenuItem value="body">Solar Body</MenuItem>
+                                <MenuItem value="mission">{tCelestial('topbar.fields.mission_spacecraft')}</MenuItem>
+                                <MenuItem value="body">{tCelestial('topbar.fields.solar_body')}</MenuItem>
                             </Select>
                         </FormControl>
                         <TextField
-                            label="Display Name"
+                            label={tCelestial('topbar.fields.display_name')}
                             value={editForm.displayName}
                             onChange={(event) =>
                                 setEditForm((prev) => ({ ...prev, displayName: event.target.value }))
@@ -1268,7 +1257,7 @@ const CelestialTopBar = ({
                         />
                         {(editForm.targetType || 'mission') === 'mission' ? (
                             <TextField
-                                label="Horizons Command"
+                                label={tCelestial('topbar.fields.horizons_command')}
                                 value={editForm.command}
                                 onChange={(event) =>
                                     setEditForm((prev) => ({ ...prev, command: event.target.value }))
@@ -1278,10 +1267,10 @@ const CelestialTopBar = ({
                             />
                         ) : (
                             <FormControl size="small" fullWidth>
-                                <InputLabel id="edit-body-target-label">Target Body</InputLabel>
+                                <InputLabel id="edit-body-target-label">{tCelestial('topbar.fields.target_body')}</InputLabel>
                                 <Select
                                     labelId="edit-body-target-label"
-                                    label="Target Body"
+                                    label={tCelestial('topbar.fields.target_body')}
                                     value={editForm.bodyId || ''}
                                     onChange={(event) => {
                                         const bodyId = String(event.target.value || '').toLowerCase();
@@ -1310,18 +1299,18 @@ const CelestialTopBar = ({
                         )}
                         <Stack direction="row" spacing={1.5} alignItems="center">
                             <TextField
-                                label="Color"
+                                label={tCelestial('topbar.fields.color')}
                                 value={editForm.color}
                                 onChange={(event) =>
                                     setEditForm((prev) => ({ ...prev, color: normalizeHexColor(event.target.value) }))
                                 }
-                                placeholder="#06D6A0"
+                                placeholder={tCelestial('topbar.fields.color_placeholder')}
                                 fullWidth
                                 size="small"
                             />
                             <input
                                 type="color"
-                                aria-label="Pick color"
+                                aria-label={tCelestial('topbar.fields.pick_color')}
                                 value={HEX_COLOR_PATTERN.test(normalizeHexColor(editForm.color)) ? normalizeHexColor(editForm.color) : '#06D6A0'}
                                 onChange={(event) =>
                                     setEditForm((prev) => ({ ...prev, color: normalizeHexColor(event.target.value) }))
@@ -1339,7 +1328,7 @@ const CelestialTopBar = ({
                                 size="small"
                                 onClick={() => setEditForm((prev) => ({ ...prev, color: '' }))}
                             >
-                                Clear
+                                {tCelestial('topbar.actions.clear_color')}
                             </Button>
                         </Stack>
                         {editError ? (
@@ -1355,7 +1344,7 @@ const CelestialTopBar = ({
                         variant="outlined"
                         sx={DIALOG_CANCEL_BUTTON_SX}
                     >
-                        Cancel
+                        {tCommon('cancel')}
                     </Button>
                     <Button
                         onClick={handleSaveEdit}
@@ -1363,7 +1352,7 @@ const CelestialTopBar = ({
                         variant="contained"
                         disabled={saveLoading || !socket || celestialLoading}
                     >
-                        Save
+                        {tCommon('save')}
                     </Button>
                 </DialogActions>
             </Dialog>

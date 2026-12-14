@@ -1,20 +1,22 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
-import { Box, Button, CircularProgress, Divider, Tooltip, Typography } from '@mui/material';
-import { alpha } from '@mui/material/styles';
-import VisibilityIcon from '@mui/icons-material/Visibility';
-import VisibilityOffIcon from '@mui/icons-material/VisibilityOff';
-import ErrorOutlineIcon from '@mui/icons-material/ErrorOutline';
-import HelpOutlineIcon from '@mui/icons-material/HelpOutline';
+import {Box,CircularProgress,Divider,Typography} from '@mui/material';
 import { useTranslation } from 'react-i18next';
+import CapsButton from '../common/capsbutton.jsx';
 import { getClassNamesBasedOnGridEditing, islandTitleBarSx, TitleBar } from '../common/common.jsx';
 import { useSocket } from '../common/socket.jsx';
 import { useUserTimeSettings } from '../../hooks/useUserTimeSettings.jsx';
 import { setRotator, setTrackerId, setTrackingStateInBackend } from '../target/target-slice.jsx';
 import { useTargetRotatorSelectionDialog } from '../target/use-target-rotator-selection-dialog.jsx';
 import { toast } from '../../utils/toast-with-timestamp.jsx';
-import TargetIcon from './target-icon.jsx';
-import { resolveTargetDisplayName } from '../target/celestial-target-utils.js';
+import {
+    replaceCelestialTargetKey,
+    resolveTargetDisplayName,
+} from '../target/celestial-target-utils.js';
+import EntityInfoHeader from '../common/entity-info-header.jsx';
+import EntityVisibility from '../common/entity-visibility.jsx';
+import TransmittersDialog from '../satellites/transmitters-dialog.jsx';
+import { useCelestialPropertiesDialog } from './use-celestial-properties-dialog.jsx';
 
 const AU_IN_KM = 149597870.7;
 const SECONDS_PER_DAY = 86400;
@@ -22,16 +24,7 @@ const AU_PER_DAY_TO_KM_PER_S = AU_IN_KM / SECONDS_PER_DAY;
 const LIGHT_TIME_MIN_PER_AU = 8.316746397;
 
 const buildTargetKey = (entry) => {
-    const explicit = String(entry?.targetKey || entry?.target_key || '').trim();
-    if (explicit) return explicit;
-
-    const type = String(entry?.targetType || entry?.target_type || 'mission').toLowerCase();
-    if (type === 'body') {
-        const bodyId = String(entry?.bodyId || entry?.body_id || entry?.command || '').trim().toLowerCase();
-        return bodyId ? `body:${bodyId}` : '';
-    }
-    const command = String(entry?.command || '').trim();
-    return command ? `mission:${command}` : '';
+    return String(entry?.targetKey || entry?.target_key || '').trim();
 };
 
 const magnitude3 = (vector) => {
@@ -46,6 +39,8 @@ const formatNumber = (value, digits = 2, suffix = '') => {
     return `${Number(value).toFixed(digits)}${suffix}`;
 };
 
+const toMetricNumber = (value) => (value == null ? NaN : Number(value));
+
 const formatDateTime = (isoValue, timezone, locale) => {
     if (!isoValue) return '-';
     const parsed = new Date(isoValue);
@@ -54,35 +49,86 @@ const formatDateTime = (isoValue, timezone, locale) => {
     return parsed.toLocaleString(locale, options);
 };
 
-const formatRelative = (isoValue, nowMs) => {
+const formatRelative = (isoValue, nowMs, t) => {
     if (!isoValue) return '-';
     const parsed = new Date(isoValue).getTime();
     if (!Number.isFinite(parsed)) return '-';
     const deltaSec = Math.round((parsed - nowMs) / 1000);
     const absSec = Math.abs(deltaSec);
-    if (absSec < 60) return deltaSec >= 0 ? 'in <1m' : '<1m ago';
+    if (absSec < 60) return deltaSec >= 0 ? t('time.relative.in_less_than_minute') : t('time.relative.less_than_minute_ago');
     if (absSec < 3600) {
         const minutes = Math.floor(absSec / 60);
-        return deltaSec >= 0 ? `in ${minutes}m` : `${minutes}m ago`;
+        return deltaSec >= 0
+            ? t('time.relative.in_minutes', { count: minutes })
+            : t('time.relative.minutes_ago', { count: minutes });
     }
     if (absSec < 86400) {
         const hours = Math.floor(absSec / 3600);
-        return deltaSec >= 0 ? `in ${hours}h` : `${hours}h ago`;
+        return deltaSec >= 0
+            ? t('time.relative.in_hours', { count: hours })
+            : t('time.relative.hours_ago', { count: hours });
     }
     const days = Math.floor(absSec / 86400);
-    return deltaSec >= 0 ? `in ${days}d` : `${days}d ago`;
+    return deltaSec >= 0
+        ? t('time.relative.in_days', { count: days })
+        : t('time.relative.days_ago', { count: days });
 };
 
-const MetricPair = ({ label, value }) => (
-    <Box sx={{ minWidth: 0 }}>
+const MetricPair = ({ label, value, sx, wrap = false }) => (
+    <Box sx={{ minWidth: 0, ...sx }}>
         <Typography variant="caption" sx={{ color: 'text.secondary', display: 'block' }}>
             {label}
         </Typography>
-        <Typography variant="body2" sx={{ fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+        <Typography
+            variant="body2"
+            title={String(value)}
+            sx={{
+                fontWeight: 700,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: wrap ? 'normal' : 'nowrap',
+                overflowWrap: wrap ? 'anywhere' : 'normal',
+            }}
+        >
             {value}
         </Typography>
     </Box>
 );
+
+const formatDistanceFromEarth = (distanceKm, distanceAu, locale, compact = false) => {
+    if (!Number.isFinite(distanceKm)) return '-';
+    if (compact && Number.isFinite(distanceAu) && distanceAu >= 0.01) {
+        return `${distanceAu.toFixed(4)} AU`;
+    }
+    if (distanceKm >= 1_000_000) {
+        const millionKm = `${(distanceKm / 1_000_000).toFixed(2)}M km`;
+        return Number.isFinite(distanceAu) && distanceAu >= 0.01
+            ? `${distanceAu.toFixed(4)} AU · ${millionKm}`
+            : millionKm;
+    }
+    return `${Math.round(distanceKm).toLocaleString(locale)} km`;
+};
+
+const formatDuration = (seconds) => {
+    if (!Number.isFinite(seconds)) return '-';
+    if (seconds >= 3600) return `${(seconds / 3600).toFixed(2)} h`;
+    if (seconds >= 60) return `${(seconds / 60).toFixed(2)} min`;
+    return `${seconds.toFixed(seconds < 10 ? 2 : 1)} s`;
+};
+
+const formatSignedSpeed = (value) => {
+    if (!Number.isFinite(value)) return '-';
+    const prefix = value > 0 ? '+' : '';
+    return `${prefix}${value.toFixed(3)} km/s`;
+};
+
+const formatDopplerPerGhz = (value) => {
+    if (!Number.isFinite(value)) return '-';
+    const prefix = value > 0 ? '+' : '';
+    return Math.abs(value) >= 1000
+        ? `${prefix}${(value / 1000).toFixed(2)} kHz/GHz`
+        : `${prefix}${value.toFixed(1)} Hz/GHz`;
+};
 
 const normalizeHexColor = (value) => {
     const text = String(value || '').trim();
@@ -94,15 +140,9 @@ const buildTrackingTargetKey = (trackingState = {}) => {
         trackingState?.target_type
         || (trackingState?.command ? 'mission' : (trackingState?.body_id ? 'body' : 'satellite')),
     ).toLowerCase();
-    if (targetType === 'body') {
-        const bodyId = String(trackingState?.body_id || '').trim().toLowerCase();
-        return bodyId ? `body:${bodyId}` : '';
-    }
-    if (targetType === 'mission') {
-        const command = String(trackingState?.command || '').trim();
-        return command ? `mission:${command}` : '';
-    }
-    return '';
+    return targetType === 'mission' || targetType === 'body'
+        ? String(trackingState?.target_key || '').trim()
+        : '';
 };
 
 const CelestialInfoIsland = ({
@@ -112,16 +152,20 @@ const CelestialInfoIsland = ({
     monitoredRows = [],
     gridEditable = false,
     loading = false,
+    onTargetUpdated,
 }) => {
     const dispatch = useDispatch();
     const { socket } = useSocket();
-    const { t } = useTranslation('overview');
+    const { t } = useTranslation('earthview');
+    const { t: tCelestial } = useTranslation('celestial');
+    const { t: tSat } = useTranslation('satellites');
     const { timezone, locale } = useUserTimeSettings();
     const trackerInstances = useSelector((state) => state.trackerInstances?.instances || []);
     const { trackingState, trackerViews } = useSelector((state) => state.targetSatTrack || {});
     const { requestRotatorForTarget, dialog: rotatorSelectionDialog } = useTargetRotatorSelectionDialog();
     const normalizedTargetKey = String(selectedTargetKey || '').trim();
     const nowMs = Date.now();
+    const [transmittersDialogOpen, setTransmittersDialogOpen] = useState(false);
 
     const trackByTargetKey = useMemo(() => {
         const map = {};
@@ -143,6 +187,12 @@ const CelestialInfoIsland = ({
 
     const selectedTrack = normalizedTargetKey ? trackByTargetKey[normalizedTargetKey] || null : null;
     const selectedMonitored = normalizedTargetKey ? monitoredByTargetKey[normalizedTargetKey] || null : null;
+    const {
+        openDialog: openPropertiesDialog,
+        canEdit: canEditProperties,
+        label: propertiesEditLabel,
+        dialog: propertiesDialog,
+    } = useCelestialPropertiesDialog({ target: selectedMonitored, onTargetUpdated });
 
     const selectedPasses = useMemo(
         () =>
@@ -163,22 +213,24 @@ const CelestialInfoIsland = ({
     const targetType = String(
         selectedTrack?.target_type
         || selectedMonitored?.targetType
-        || (normalizedTargetKey.startsWith('body:') ? 'body' : 'mission'),
+        || selectedMonitored?.target_type
+        || '',
     ).toLowerCase();
     const missionCommand = String(
         selectedTrack?.command
         || selectedMonitored?.command
-        || (normalizedTargetKey.startsWith('mission:') ? normalizedTargetKey.slice('mission:'.length) : ''),
+        || '',
     ).trim();
     const bodyTargetId = String(
         selectedTrack?.body_id
         || selectedMonitored?.bodyId
         || selectedMonitored?.body_id
-        || (normalizedTargetKey.startsWith('body:') ? normalizedTargetKey.slice('body:'.length) : ''),
+        || '',
     ).trim().toLowerCase();
     const targetName = resolveTargetDisplayName({
         trackingState: {
             target_type: targetType,
+            target_key: normalizedTargetKey,
             target_name: selectedTrack?.name || selectedMonitored?.displayName || selectedMonitored?.name || '',
             command: missionCommand || null,
             body_id: bodyTargetId || null,
@@ -187,15 +239,25 @@ const CelestialInfoIsland = ({
         celestialRows: tracks,
     });
     const targetIdentifier = targetType === 'body' ? (bodyTargetId || '-') : (missionCommand || '-');
+    const targetTransmitters = Array.isArray(selectedTrack?.transmitters)
+        ? selectedTrack.transmitters
+        : (Array.isArray(selectedMonitored?.transmitters) ? selectedMonitored.transmitters : []);
+    const transmittersDialogData = {
+        name: targetName || targetIdentifier || '',
+        target_key: normalizedTargetKey,
+        transmitters: targetTransmitters,
+    };
     const selectedColor = normalizeHexColor(selectedTrack?.color || selectedMonitored?.color || '');
     const isTargetable = Boolean(
         normalizedTargetKey
         && (targetType === 'body' ? bodyTargetId : missionCommand)
     );
+    // Keep target actions disabled while the selected card data is still being resolved.
+    const isCardLoading = Boolean(normalizedTargetKey) && loading && !selectedTrack;
     const currentlyTrackedTargetKey = buildTrackingTargetKey(trackingState || {});
     const isCurrentlyTargeted = Boolean(normalizedTargetKey) && currentlyTrackedTargetKey === normalizedTargetKey;
 
-    const elevationDeg = Number(selectedTrack?.sky_position?.el_deg);
+    const elevationDeg = toMetricNumber(selectedTrack?.sky_position?.el_deg);
     const azimuthDeg = Number(selectedTrack?.sky_position?.az_deg);
     const explicitVisible = selectedTrack?.visibility?.visible;
     const visible = typeof explicitVisible === 'boolean' ? explicitVisible : (Number.isFinite(elevationDeg) ? elevationDeg > 0 : null);
@@ -204,39 +266,19 @@ const CelestialInfoIsland = ({
     const speedKmS = Number.isFinite(speedAuPerDay) ? speedAuPerDay * AU_PER_DAY_TO_KM_PER_S : NaN;
     const lightTimeMinutes = Number.isFinite(distanceFromSunAu) ? distanceFromSunAu * LIGHT_TIME_MIN_PER_AU : NaN;
     const distanceKm = Number.isFinite(distanceFromSunAu) ? distanceFromSunAu * AU_IN_KM : NaN;
-
-    const statusIndicator = (() => {
-        if (selectedTrack?.error) {
-            return {
-                icon: ErrorOutlineIcon,
-                label: 'Error',
-                color: 'error.main',
-                paletteKey: 'error',
-            };
-        }
-        if (visible === true) {
-            return {
-                icon: VisibilityIcon,
-                label: 'Visible',
-                color: 'success.main',
-                paletteKey: 'success',
-            };
-        }
-        if (visible === false) {
-            return {
-                icon: VisibilityOffIcon,
-                label: 'Below Horizon',
-                color: 'info.main',
-                paletteKey: 'info',
-            };
-        }
-        return {
-            icon: HelpOutlineIcon,
-            label: 'Unknown',
-            color: 'text.secondary',
-            paletteKey: 'text',
-        };
-    })();
+    const earthRelative = selectedTrack?.earth_relative || {};
+    const earthDistanceAu = toMetricNumber(earthRelative.distance_au);
+    const earthDistanceKm = toMetricNumber(earthRelative.distance_km);
+    const relativeSpeedKmS = toMetricNumber(earthRelative.relative_speed_km_s);
+    const rangeRateKmS = toMetricNumber(earthRelative.range_rate_km_s);
+    const oneWayLightTimeSeconds = toMetricNumber(earthRelative.one_way_light_time_seconds);
+    const roundTripLightTimeSeconds = toMetricNumber(earthRelative.round_trip_light_time_seconds);
+    const dopplerShiftHzPerGhz = toMetricNumber(earthRelative.doppler_shift_hz_per_ghz);
+    const closestApproachDistanceAu = toMetricNumber(earthRelative.closest_approach_distance_au);
+    const closestApproachDistanceKm = toMetricNumber(earthRelative.closest_approach_distance_km);
+    const relativeMotion = ['approaching', 'receding', 'steady'].includes(earthRelative.motion)
+        ? tCelestial(`info.motion.${earthRelative.motion}`)
+        : '-';
 
     const handleSetTrackingOnBackend = async () => {
         if (!socket || !isTargetable) {
@@ -276,7 +318,7 @@ const CelestialInfoIsland = ({
         dispatch(setTrackerId(trackerId));
         dispatch(setRotator({ value: nextRotatorId, trackerId }));
 
-        const targetPatch = targetType === 'body'
+        const targetPatch = replaceCelestialTargetKey(targetType === 'body'
             ? {
                 target_type: 'body',
                 target_name: targetName || bodyTargetId,
@@ -288,7 +330,7 @@ const CelestialInfoIsland = ({
                 target_name: targetName || missionCommand,
                 command: missionCommand,
                 body_id: null,
-            };
+            }, normalizedTargetKey);
 
         const newTrackingState = isCreateNewSlot
             ? {
@@ -319,7 +361,7 @@ const CelestialInfoIsland = ({
         dispatch(setTrackingStateInBackend({ socket, data: newTrackingState }))
             .unwrap()
             .catch((error) => {
-                toast.error(`${t('satellite_info.failed_tracking')}: ${error?.message || error?.error || 'Unknown error'}`);
+                toast.error(`${t('satellite_info.failed_tracking')}: ${error?.message || error?.error || tCelestial('errors.unknown_error')}`);
             });
     };
 
@@ -329,28 +371,41 @@ const CelestialInfoIsland = ({
             <Box sx={{ height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
                 <TitleBar
                     className={getClassNamesBasedOnGridEditing(gridEditable, ['window-title-bar'])}
-                    sx={islandTitleBarSx}
+                    sx={{ ...islandTitleBarSx, flexShrink: 0 }}
                 >
                     <Box sx={{ display: 'flex', alignItems: 'center', width: '100%' }}>
                         <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>
-                            {t('celestial.info_title', { defaultValue: 'Celestial Info' })}
+                            {tCelestial('info.title')}
                         </Typography>
                     </Box>
                 </TitleBar>
 
-                <Box sx={{ flex: 1, minHeight: 0, overflow: 'auto' }}>
+                <Box sx={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+                    {normalizedTargetKey && (
+                        <EntityInfoHeader
+                            name={targetName}
+                            targetType={targetType || 'body'}
+                            identifier={targetIdentifier}
+                            color={selectedColor}
+                            error={selectedTrack?.error}
+                            onEdit={openPropertiesDialog}
+                            editLabel={propertiesEditLabel}
+                            editDisabled={!canEditProperties}
+                            onEditTransmitters={() => setTransmittersDialogOpen(true)}
+                            disabled={!normalizedTargetKey}
+                            loading={isCardLoading}
+                        />
+                    )}
                     {!normalizedTargetKey ? (
                         <Box sx={{ height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', px: 2, py: 1.5 }}>
                             <Typography variant="body2" sx={{ color: 'text.secondary', fontStyle: 'italic', textAlign: 'center' }}>
-                                {t('celestial.info_empty_hint', {
-                                    defaultValue: 'Select a body or mission from Monitored Celestial or Celestial Passes.',
-                                })}
+                                {tCelestial('info.empty_hint')}
                             </Typography>
                         </Box>
                     ) : loading && !selectedTrack ? (
                         <Box sx={{
-                            height: '100%',
-                            minHeight: '100%',
+                            flex: 1,
+                            minHeight: 0,
                             display: 'flex',
                             flexDirection: 'column',
                             justifyContent: 'center',
@@ -358,116 +413,106 @@ const CelestialInfoIsland = ({
                         }}>
                             <CircularProgress color="secondary" />
                             <Typography variant="body2" sx={{ mt: 2, color: 'text.secondary' }}>
-                                Loading...
+                                {tCelestial('common.loading')}
                             </Typography>
                         </Box>
                     ) : (
                         <>
-                            <Box
-                                sx={{
-                                    position: 'sticky',
-                                    top: 0,
-                                    zIndex: 2,
-                                    px: 1.5,
-                                    py: 1.25,
-                                    borderBottom: '1px solid',
-                                    borderColor: 'divider',
-                                    bgcolor: 'background.paper',
-                                    backgroundImage: selectedColor
-                                        ? (theme) => (
-                                            `linear-gradient(135deg, ${
-                                                alpha(selectedColor, theme.palette.mode === 'dark' ? 0.26 : 0.18)
-                                            } 0%, ${
-                                                alpha(selectedColor, theme.palette.mode === 'dark' ? 0.08 : 0.05)
-                                            } 100%)`
-                                        )
-                                        : 'none',
-                                }}
-                            >
-                                <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1 }}>
-                                    <Box sx={{ minWidth: 0, display: 'flex', alignItems: 'center', gap: 1 }}>
-                                        <TargetIcon
-                                            targetType={targetType}
-                                            bodyId={targetIdentifier}
-                                            size={44}
-                                            alt={targetName || 'Body'}
-                                        />
-                                        <Box sx={{ minWidth: 0 }}>
-                                            <Typography variant="subtitle1" sx={{ fontWeight: 700, lineHeight: 1.15 }}>
-                                                {targetName || '-'}
-                                            </Typography>
-                                            <Typography variant="caption" sx={{ color: 'text.secondary' }}>
-                                                {targetType === 'body' ? 'Body' : 'Mission'} · {targetIdentifier}
-                                            </Typography>
-                                        </Box>
-                                    </Box>
-                                    <Tooltip title={statusIndicator.label}>
-                                        <Box
-                                            aria-label={statusIndicator.label}
-                                            sx={{
-                                                width: 30,
-                                                height: 30,
-                                                borderRadius: '50%',
-                                                display: 'flex',
-                                                alignItems: 'center',
-                                                justifyContent: 'center',
-                                                color: statusIndicator.color,
-                                                bgcolor: (theme) => alpha(
-                                                    statusIndicator.paletteKey === 'text'
-                                                        ? theme.palette.text.primary
-                                                        : theme.palette[statusIndicator.paletteKey].main,
-                                                    0.1,
-                                                ),
-                                                border: '1px solid',
-                                                borderColor: 'divider',
-                                                flexShrink: 0,
-                                            }}
-                                        >
-                                            <Box
-                                                component={statusIndicator.icon}
-                                                sx={{ fontSize: '1.05rem' }}
-                                            />
-                                        </Box>
-                                    </Tooltip>
-                                </Box>
-                            </Box>
-
-                            <Box sx={{ p: 1.5 }}>
+                            <Box sx={{ p: 1.5, flex: 1, minHeight: 0, overflow: 'auto' }}>
+                                <EntityVisibility visible={visible} />
                                 <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 1.25 }}>
-                                    <MetricPair label="Target Type" value={targetType === 'body' ? 'Body' : 'Mission'} />
                                     <MetricPair
-                                        label={targetType === 'body' ? 'Body ID' : 'Mission Command'}
+                                        label={tCelestial('info.metrics.target_type')}
+                                        value={targetType === 'body' ? tCelestial('common.body') : tCelestial('common.mission')}
+                                    />
+                                    <MetricPair
+                                        label={targetType === 'body' ? tCelestial('info.metrics.body_id') : tCelestial('info.metrics.mission_command')}
                                         value={targetIdentifier || '-'}
                                     />
-                                    <MetricPair label="Elevation" value={formatNumber(elevationDeg, 1, ' deg')} />
-                                    <MetricPair label="Azimuth" value={formatNumber(azimuthDeg, 1, ' deg')} />
-                                    <MetricPair label="Distance from Sun" value={formatNumber(distanceFromSunAu, 4, ' AU')} />
-                                    <MetricPair label="Distance from Sun (km)" value={formatNumber(distanceKm, 0)} />
-                                    <MetricPair label="Speed" value={formatNumber(speedKmS, 3, ' km/s')} />
-                                    <MetricPair label="Light Time" value={formatNumber(lightTimeMinutes, 2, ' min')} />
+                                    <MetricPair label={tCelestial('info.metrics.elevation')} value={formatNumber(elevationDeg, 1, ` ${tCelestial('units.deg')}`)} />
+                                    <MetricPair label={tCelestial('info.metrics.azimuth')} value={formatNumber(azimuthDeg, 1, ` ${tCelestial('units.deg')}`)} />
+                                    <MetricPair label={tCelestial('info.metrics.distance_from_sun_au')} value={formatNumber(distanceFromSunAu, 4, ` ${tCelestial('units.au')}`)} />
+                                    <MetricPair label={tCelestial('info.metrics.distance_from_sun_km')} value={formatNumber(distanceKm, 0)} />
+                                    <MetricPair label={tCelestial('info.metrics.speed')} value={formatNumber(speedKmS, 3, ` ${tCelestial('units.km_per_s')}`)} />
+                                    <MetricPair label={tCelestial('info.metrics.light_time')} value={formatNumber(lightTimeMinutes, 2, ` ${tCelestial('units.min')}`)} />
                                 </Box>
 
                                 <Divider sx={{ my: 1.25 }} />
 
                                 <Typography variant="overline" sx={{ color: 'secondary.main', fontWeight: 700 }}>
-                                    Pass Window
+                                    {tCelestial('info.sections.earth_relative')}
+                                </Typography>
+                                <Box
+                                    sx={{
+                                        display: 'grid',
+                                        gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))',
+                                        gap: 1.25,
+                                        mt: 0.5,
+                                    }}
+                                >
+                                    <MetricPair
+                                        label={tCelestial('info.metrics.distance_from_earth')}
+                                        value={formatDistanceFromEarth(earthDistanceKm, earthDistanceAu, locale)}
+                                        sx={{ gridColumn: '1 / -1' }}
+                                        wrap
+                                    />
+                                    <MetricPair
+                                        label={tCelestial('info.metrics.relative_speed')}
+                                        value={formatNumber(relativeSpeedKmS, 3, ` ${tCelestial('units.km_per_s')}`)}
+                                    />
+                                    <MetricPair
+                                        label={tCelestial('info.metrics.range_rate')}
+                                        value={formatSignedSpeed(rangeRateKmS)}
+                                    />
+                                    <MetricPair label={tCelestial('info.metrics.motion')} value={relativeMotion} />
+                                    <MetricPair
+                                        label={tCelestial('info.metrics.doppler_per_ghz')}
+                                        value={formatDopplerPerGhz(dopplerShiftHzPerGhz)}
+                                    />
+                                    <MetricPair
+                                        label={tCelestial('info.metrics.one_way_light_time')}
+                                        value={formatDuration(oneWayLightTimeSeconds)}
+                                    />
+                                    <MetricPair
+                                        label={tCelestial('info.metrics.round_trip_light_time')}
+                                        value={formatDuration(roundTripLightTimeSeconds)}
+                                    />
+                                    <MetricPair
+                                        label={tCelestial('info.metrics.closest_approach')}
+                                        value={formatDistanceFromEarth(
+                                            closestApproachDistanceKm,
+                                            closestApproachDistanceAu,
+                                            locale,
+                                            true,
+                                        )}
+                                    />
+                                    <MetricPair
+                                        label={tCelestial('info.metrics.closest_approach_time')}
+                                        value={formatDateTime(earthRelative.closest_approach_at_utc, timezone, locale)}
+                                    />
+                                </Box>
+
+                                <Divider sx={{ my: 1.25 }} />
+
+                                <Typography variant="overline" sx={{ color: 'secondary.main', fontWeight: 700 }}>
+                                    {tCelestial('info.sections.pass_window')}
                                 </Typography>
                                 <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 1.25, mt: 0.5 }}>
-                                    <MetricPair label="Total Passes" value={String(selectedPasses.length)} />
-                                    <MetricPair label="Active Pass" value={activePass ? 'Yes' : 'No'} />
+                                    <MetricPair label={tCelestial('info.metrics.total_passes')} value={String(selectedPasses.length)} />
+                                    <MetricPair label={tCelestial('info.metrics.active_pass')} value={activePass ? tCelestial('common.yes') : tCelestial('common.no')} />
                                     <MetricPair
-                                        label={activePass ? 'Active Since' : 'Next Start'}
+                                        label={activePass ? tCelestial('info.metrics.active_since') : tCelestial('info.metrics.next_start')}
                                         value={
                                             activePass
-                                                ? formatRelative(activePass.event_start, nowMs)
-                                                : (nextPass ? formatRelative(nextPass.event_start, nowMs) : 'No upcoming pass')
+                                                ? formatRelative(activePass.event_start, nowMs, tCelestial)
+                                                : (nextPass ? formatRelative(nextPass.event_start, nowMs, tCelestial) : tCelestial('info.no_upcoming_pass'))
                                         }
                                     />
                                     <MetricPair
-                                        label={activePass ? 'Ends' : 'Next Peak'}
+                                        label={activePass ? tCelestial('info.metrics.ends') : tCelestial('info.metrics.next_peak')}
                                         value={
                                             activePass
-                                                ? formatRelative(activePass.event_end, nowMs)
+                                                ? formatRelative(activePass.event_end, nowMs, tCelestial)
                                                 : (nextPass ? formatDateTime(nextPass.peak_time || nextPass.event_end, timezone, locale) : '-')
                                         }
                                     />
@@ -476,14 +521,14 @@ const CelestialInfoIsland = ({
                                 <Divider sx={{ my: 1.25 }} />
 
                                 <Typography variant="overline" sx={{ color: 'secondary.main', fontWeight: 700 }}>
-                                    Data Source
+                                    {tCelestial('info.sections.data_source')}
                                 </Typography>
                                 <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 1.25, mt: 0.5 }}>
-                                    <MetricPair label="Source" value={String(selectedTrack?.source || '-')} />
-                                    <MetricPair label="Cache" value={String(selectedTrack?.cache || '-')} />
-                                    <MetricPair label="Stale" value={selectedTrack?.stale ? 'Yes' : 'No'} />
+                                    <MetricPair label={tCelestial('info.metrics.source')} value={String(selectedTrack?.source || '-')} />
+                                    <MetricPair label={tCelestial('info.metrics.cache')} value={String(selectedTrack?.cache || '-')} />
+                                    <MetricPair label={tCelestial('info.metrics.stale')} value={selectedTrack?.stale ? tCelestial('common.yes') : tCelestial('common.no')} />
                                     <MetricPair
-                                        label="Last Refresh"
+                                        label={tCelestial('info.metrics.last_refresh')}
                                         value={formatDateTime(selectedMonitored?.lastRefreshAt, timezone, locale)}
                                     />
                                 </Box>
@@ -508,11 +553,11 @@ const CelestialInfoIsland = ({
                         bgcolor: 'background.default',
                     }}
                 >
-                    <Button
+                    <CapsButton
                         fullWidth
                         variant="contained"
                         color="primary"
-                        disabled={!socket || !isTargetable || isCurrentlyTargeted}
+                        disabled={!socket || !isTargetable || isCurrentlyTargeted || isCardLoading}
                         onClick={handleSetTrackingOnBackend}
                         sx={{
                             py: 1.25,
@@ -521,9 +566,20 @@ const CelestialInfoIsland = ({
                         }}
                     >
                         {isCurrentlyTargeted ? t('satellite_info.currently_targeted') : t('satellite_info.set_as_target')}
-                    </Button>
+                    </CapsButton>
                 </Box>
             </Box>
+            {propertiesDialog}
+            <TransmittersDialog
+                open={transmittersDialogOpen}
+                onClose={() => setTransmittersDialogOpen(false)}
+                title={tSat('satellite_database.edit_transmitters_title', {
+                    name: targetName || normalizedTargetKey || '',
+                })}
+                satelliteData={transmittersDialogData}
+                variant="paper"
+                widthOffsetPx={20}
+            />
         </>
     );
 };

@@ -28,7 +28,29 @@ import {
     getDemodulatorConfig,
     getDecoderConfig
 } from './vfo-config.js';
-import { resolveVfoAudioStatus, VFO_AUDIO_STATUS } from '../vfo-audio-status.js';
+import { resolveVfoAudioStatus, VFO_AUDIO_STATUS, VFO_AUDIO_STATUS_COLORS } from '../vfo-audio-status.js';
+
+const GNSS_CONSTELLATION_CODES = {
+    gps: 'GPS',
+    galileo: 'GAL',
+    glonass: 'GLO',
+    beidou: 'BDS',
+    qzss: 'QZS',
+};
+
+export const formatGnssMarkerLabel = (decoderInfo, verifiedSatCount) => {
+    const status = decoderInfo?.status || 'listening';
+    const satCount = Number.isFinite(verifiedSatCount) ? verifiedSatCount : 0;
+    const enabled = Array.isArray(decoderInfo?.info?.constellations)
+        ? decoderInfo.info.constellations.map((name) => {
+            const normalized = String(name).trim().toLowerCase();
+            return GNSS_CONSTELLATION_CODES[normalized] || normalized.slice(0, 3).toUpperCase();
+        }).filter(Boolean)
+        : [];
+
+    // Status metadata reflects the active GNSS-SDR instance, including overrides.
+    return `${status.toUpperCase()} | SAT ${satCount}${enabled.length ? ` | ${enabled.join(' ')}` : ''}`;
+};
 
 /**
  * Drawing utilities for VFO markers on the waterfall canvas
@@ -96,6 +118,7 @@ export const canvasDrawingUtils = {
         morseText = null,
         isStreaming = false,
         bpskOutputs = null,
+        gnssVerifiedSatCount = null,
         isMuted = false,
         audioStatus = null
     ) => {
@@ -153,13 +176,7 @@ export const canvasDrawingUtils = {
             isMuted,
             isSquelchOpen: null,
         });
-        const iconColorByStatus = {
-            [VFO_AUDIO_STATUS.NO_AUDIO]: '#888888',
-            [VFO_AUDIO_STATUS.MUTED]: '#00ff00',
-            [VFO_AUDIO_STATUS.SQUELCHED]: '#ffb300',
-            [VFO_AUDIO_STATUS.PLAYING]: '#00ff00',
-        };
-        const iconColor = iconColorByStatus[resolvedAudioStatus] || '#888888';
+        const iconColor = VFO_AUDIO_STATUS_COLORS[resolvedAudioStatus] || VFO_AUDIO_STATUS_COLORS[VFO_AUDIO_STATUS.NO_AUDIO];
 
         // Draw speaker body (same for all states)
         ctx.fillStyle = iconColor;
@@ -205,8 +222,8 @@ export const canvasDrawingUtils = {
             const secondaryLabelTop = labelTop + labelHeight + 2; // 2px gap below primary label
             const decoderType = decoderInfo.decoder_type;
 
-            // Handle BPSK, FSK, GMSK, GFSK, and AFSK decoders with output info
-            if (decoderType === 'bpsk' || decoderType === 'fsk' || decoderType === 'gmsk' || decoderType === 'gfsk' || decoderType === 'afsk') {
+            // Packet decoders share the same compact status/output label.
+            if (decoderType === 'bpsk' || decoderType === 'fsk' || decoderType === 'gmsk' || decoderType === 'gfsk' || decoderType === 'aprs') {
                 const status = decoderInfo.status || 'processing';
                 const outputCount = bpskOutputs?.count || 0;
                 const baudrate = decoderInfo.info?.baudrate || 0;
@@ -281,6 +298,24 @@ export const canvasDrawingUtils = {
                     }
 
                     const decoderText = `${status.toUpperCase()} | ${loraParams}`;
+
+                    ctx.font = '10px Monospace';
+                    const decoderTextMetrics = ctx.measureText(decoderText);
+                    const decoderLabelWidth = decoderTextMetrics.width + 8;
+                    const decoderLabelHeight = 16;
+
+                    // Draw background
+                    ctx.fillStyle = `${color}${opacity}`;
+                    ctx.beginPath();
+                    ctx.roundRect(centerX - decoderLabelWidth / 2, secondaryLabelTop, decoderLabelWidth, decoderLabelHeight, 2);
+                    ctx.fill();
+
+                    // Draw text
+                    ctx.fillStyle = '#ffffff';
+                    ctx.textAlign = 'center';
+                    ctx.fillText(decoderText, centerX, secondaryLabelTop + 12);
+                } else if (decoderType === 'gnss') {
+                    const decoderText = formatGnssMarkerLabel(decoderInfo, gnssVerifiedSatCount);
 
                     ctx.font = '10px Monospace';
                     const decoderTextMetrics = ctx.measureText(decoderText);
@@ -425,8 +460,20 @@ export const calculateBandwidthChange = (currentBandwidth, freqDelta, dragMode, 
  * @param {number} actualWidth - Actual canvas width
  * @returns {Object} Bounds and positions
  */
-export const calculateVFOFrequencyBounds = (marker, startFreq, freqRange, actualWidth) => {
-    const bandwidth = marker.bandwidth || 3000;
+export const getVFOBandwidth = (marker, decoderInfo = null) => {
+    if (marker.decoder === 'lora') {
+        // The VFO bandwidth field is only a default; LoRa's PHY bandwidth is
+        // set by decoder parameters and may differ from the active profile.
+        const override = marker.parametersEnabled ? Number(marker.parameters?.lora_bw) : NaN;
+        if (Number.isFinite(override) && override > 0) return override;
+        const reported = Number(decoderInfo?.info?.bw ?? decoderInfo?.info?.bandwidth_khz * 1000);
+        if (Number.isFinite(reported) && reported > 0) return reported;
+    }
+    return marker.bandwidth || 3000;
+};
+
+export const calculateVFOFrequencyBounds = (marker, startFreq, freqRange, actualWidth, decoderInfo = null) => {
+    const bandwidth = getVFOBandwidth(marker, decoderInfo);
     const mode = marker.mode || 'FM';
     const decoder = marker.decoder || 'none';
     const bandwidthType = getBandwidthType(mode, decoder);
@@ -453,9 +500,8 @@ export const calculateVFOFrequencyBounds = (marker, startFreq, freqRange, actual
         rightEdgeX = ((markerHighFreq - startFreq) / freqRange) * actualWidth;
     }
 
-    // Ensure edges are within bounds
-    leftEdgeX = Math.max(0, leftEdgeX);
-    rightEdgeX = Math.min(actualWidth, rightEdgeX);
+    // Let the canvas clip off-screen edges. Clamping their coordinates would
+    // draw false bandwidth handles at the viewport boundary when zoomed in.
 
     return {
         markerLowFreq,

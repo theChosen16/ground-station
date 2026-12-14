@@ -20,18 +20,34 @@ import string
 import traceback
 import uuid
 from typing import Any, Dict, List, Optional, Union
+from urllib.parse import parse_qs, urlparse
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.common import logger, serialize_object
 from common.utils import convert_strings_to_uuids
-from db.models import Groups, OrbitalSources, SatelliteOrbits, Satellites, Transmitters
+from db.models import (
+    Groups,
+    OrbitalSources,
+    OrbitalSourceSyncState,
+    SatelliteGroupType,
+    SatelliteOrbits,
+    Satellites,
+    Transmitters,
+)
+from tlesync.celestrak import (
+    build_celestrak_gp_url,
+    celestrak_group_from_url,
+    is_celestrak_url,
+    validate_celestrak_source,
+)
+from tlesync.sourcestate import clear_source_suspension
+from tlesync.utils import normalize_satellite_ids
 
-SUPPORTED_CENTRAL_BODIES = {"earth", "moon", "mars"}
 SUPPORTED_AUTH_TYPES = {"none", "basic", "token"}
 SUPPORTED_QUERY_MODES = {"url"}
-LEGACY_PROVIDER_ALIASES = {"celestrak": "generic_http"}
+LEGACY_PROVIDER_ALIASES: Dict[str, str] = {}
 SPACE_TRACK_GP_BASE_URL = "https://www.space-track.org/basicspacedata/query/class/gp"
 
 
@@ -69,6 +85,8 @@ def _coerce_optional_uuid(value: Any) -> Optional[uuid.UUID]:
 
 def _infer_provider(url: Optional[str]) -> str:
     lowered = (url or "").lower()
+    if is_celestrak_url(url):
+        return "celestrak"
     if "space-track" in lowered:
         return "space_track"
     return "generic_http"
@@ -132,6 +150,34 @@ def _normalize_source_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     normalized["format"] = source_format.lower()
 
     normalized["provider"] = _normalize_provider(normalized.get("provider"), normalized["url"])
+
+    # CelesTrak is intentionally a constrained source type. The UI sends a
+    # group selection; the server is still authoritative and builds the URL so
+    # API callers cannot bypass the GP/CSV contract with a hand-written URL.
+    if normalized["provider"] == "celestrak":
+        selected_group = _clean_optional_text(normalized.pop("celestrak_group", None))
+        if selected_group is None:
+            selected_group = celestrak_group_from_url(normalized["url"] or "")
+            existing_query = parse_qs(urlparse(normalized["url"] or "").query)
+            if existing_query.get("FORMAT", [""])[0].lower() != "csv":
+                raise ValueError("CelesTrak sources must request FORMAT=CSV")
+        if selected_group is None:
+            raise ValueError("CelesTrak sources require a supported source group")
+        normalized["url"] = build_celestrak_gp_url(selected_group)
+        normalized["format"] = "omm"
+        normalized["adapter"] = "http_omm"
+    elif is_celestrak_url(normalized["url"]):
+        # Convert known canonical legacy URLs during their next edit. Unknown
+        # historical CelesTrak URLs were disabled by the remediation migration
+        # and must be recreated through the constrained source type.
+        selected_group = celestrak_group_from_url(normalized["url"])
+        if selected_group is None:
+            raise ValueError("CelesTrak sources require a supported source group")
+        normalized["provider"] = "celestrak"
+        normalized["url"] = build_celestrak_gp_url(selected_group)
+        normalized["format"] = "omm"
+        normalized["adapter"] = "http_omm"
+
     query_mode = (_clean_optional_text(normalized.get("query_mode")) or "url").lower()
     if query_mode == "group_norad":
         query_mode = "url"
@@ -148,22 +194,30 @@ def _normalize_source_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     )
     normalized["adapter"] = adapter.lower()
 
+    if normalized["provider"] == "celestrak":
+        normalized["format"] = "omm"
+        normalized["adapter"] = "http_omm"
+
+    if is_celestrak_url(normalized["url"]):
+        # CelesTrak is intentionally handled as a stricter subset of generic
+        # HTTP sources. Other providers may continue to offer 3LE feeds.
+        validate_celestrak_source(normalized["url"], normalized["format"], normalized["adapter"])
+
     if "enabled" in normalized:
         normalized["enabled"] = _coerce_bool(normalized.get("enabled"))
     else:
         normalized["enabled"] = True
+
+    normalized["show_on_earth_view"] = _coerce_bool(normalized.get("show_on_earth_view", True))
 
     if "priority" in normalized and normalized.get("priority") is not None:
         normalized["priority"] = int(normalized["priority"])
     else:
         normalized["priority"] = 100
 
-    central_body = (_clean_optional_text(normalized.get("central_body")) or "earth").lower()
-    if central_body not in SUPPORTED_CENTRAL_BODIES:
-        raise ValueError(
-            f"Invalid central_body '{central_body}'. Expected one of: {sorted(SUPPORTED_CENTRAL_BODIES)}"
-        )
-    normalized["central_body"] = central_body
+    # Non-Earth orbit propagation is not implemented. Keep this fixed even
+    # for API callers so a source cannot be saved in an unusable state.
+    normalized["central_body"] = "earth"
 
     auth_type = (_clean_optional_text(normalized.get("auth_type")) or "none").lower()
     if auth_type not in SUPPORTED_AUTH_TYPES:
@@ -224,6 +278,42 @@ def _normalize_source_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     return {key: value for key, value in normalized.items() if key in allowed_fields}
 
 
+def _serialize_source_sync_state(state: OrbitalSourceSyncState) -> Dict[str, Any]:
+    """Expose suspension state without leaking source credentials or internals."""
+    return {
+        "last_success_at": state.last_success_at.isoformat() if state.last_success_at else None,
+        "last_attempt_at": state.last_attempt_at.isoformat() if state.last_attempt_at else None,
+        "last_http_status": state.last_http_status,
+        "last_error": state.last_error,
+        "suspended_at": state.suspended_at.isoformat() if state.suspended_at else None,
+        "suspension_reason": state.suspension_reason,
+    }
+
+
+async def _attach_source_sync_state(session: AsyncSession, sources: Any) -> None:
+    """Attach persistent source status to serialized API records in-place."""
+    source_records = sources if isinstance(sources, list) else [sources]
+    source_ids = []
+    for record in source_records:
+        if not isinstance(record, dict) or not record.get("id"):
+            continue
+        try:
+            source_ids.append(uuid.UUID(str(record["id"])))
+        except (TypeError, ValueError):
+            continue
+    if not source_ids:
+        return
+    result = await session.execute(
+        select(OrbitalSourceSyncState).where(OrbitalSourceSyncState.source_id.in_(source_ids))
+    )
+    states = {str(state.source_id): state for state in result.scalars().all()}
+    for record in source_records:
+        if not isinstance(record, dict):
+            continue
+        state = states.get(str(record.get("id")))
+        record["sync_state"] = _serialize_source_sync_state(state) if state else None
+
+
 async def fetch_satellite_tle_source(
     session: AsyncSession, satellite_tle_source_id: Optional[Union[uuid.UUID, str]] = None
 ) -> dict:
@@ -237,6 +327,7 @@ async def fetch_satellite_tle_source(
             sources = result.scalars().all()
             sources = json.loads(json.dumps(sources, default=serialize_object))
             sources = serialize_object(sources)
+            await _attach_source_sync_state(session, sources)
             return {"success": True, "data": sources}
 
         else:
@@ -250,6 +341,7 @@ async def fetch_satellite_tle_source(
             source = result.scalars().first()
             if source:
                 source = serialize_object(source)
+                await _attach_source_sync_state(session, source)
                 return {"success": True, "data": source}
 
             return {"success": False, "error": "Satellite TLE source not found"}
@@ -312,6 +404,7 @@ async def edit_satellite_tle_source(
         if not source:
             return {"success": False, "error": "Satellite TLE source not found"}
 
+        was_enabled = bool(source.enabled)
         merged_payload = {
             column.name: getattr(source, column.name) for column in OrbitalSources.__table__.columns
         }
@@ -324,8 +417,22 @@ async def edit_satellite_tle_source(
             if hasattr(source, key):
                 setattr(source, key, value)
 
+        # Apply shortcut visibility immediately, even when the next sync is deferred.
+        await session.execute(
+            update(Groups)
+            .where(
+                Groups.identifier == source.identifier,
+                Groups.type == SatelliteGroupType.SYSTEM,
+            )
+            .values(show_on_earth_view=source.show_on_earth_view)
+        )
+
         await session.commit()
         await session.refresh(source)
+        if not was_enabled and source.enabled:
+            # Re-enabling a source is the user's explicit acknowledgement that
+            # a previously suspended configuration has been corrected.
+            await clear_source_suspension(session, source.id)
         source = serialize_object(source)
         return {"success": True, "data": source}
 
@@ -341,26 +448,43 @@ async def delete_satellite_tle_sources(
 ) -> dict:
     """
     Deletes multiple satellite TLE source records using their IDs.
-    Before deleting each TLE source, it finds the corresponding satellite group,
-    deletes all transmitters and satellites that came from this TLE source, then deletes the group.
+    Removes the selected sources and their system groups. Member satellites,
+    transmitters, and orbits are deleted only if no remaining source lists them.
     """
     try:
-        assert isinstance(satellite_tle_source_ids, list), "TLE source list must be a list"
+        if not isinstance(satellite_tle_source_ids, list):
+            raise ValueError("TLE source list must be a list")
 
-        satellite_tle_source_ids = convert_strings_to_uuids(satellite_tle_source_ids)
+        source_ids = convert_strings_to_uuids(satellite_tle_source_ids)
 
         # Fetch sources that match the provided IDs
         result = await session.execute(
-            select(OrbitalSources).filter(OrbitalSources.id.in_(satellite_tle_source_ids))
+            select(OrbitalSources).filter(OrbitalSources.id.in_(source_ids))
         )
         sources = result.scalars().all()
 
         # Determine which IDs were found
         found_ids = [source.id for source in sources]
-        not_found_ids = [sat_id for sat_id in satellite_tle_source_ids if sat_id not in found_ids]
+        not_found_ids = [source_id for source_id in source_ids if source_id not in found_ids]
 
         if not sources:
             return {"success": False, "error": "None of the Satellite TLE sources were found."}
+
+        # Exclude the entire selection up front: sources being deleted together
+        # must not preserve each other's members. Disabled sources still own data.
+        remaining_groups_result = await session.execute(
+            select(Groups)
+            .join(OrbitalSources, Groups.identifier == OrbitalSources.identifier)
+            .where(
+                Groups.type == SatelliteGroupType.SYSTEM,
+                OrbitalSources.id.not_in(found_ids),
+            )
+        )
+        retained_satellite_ids = {
+            norad_id
+            for group in remaining_groups_result.scalars().all()
+            for norad_id in normalize_satellite_ids(group.satellite_ids)
+        }
 
         deletion_summary = []
 
@@ -368,9 +492,13 @@ async def delete_satellite_tle_sources(
             source_identifier = source.identifier
             source_name = source.name
 
-            # Find the corresponding satellite group by identifier
+            # User groups can reuse an identifier; only the system group belongs
+            # to this source and should be removed with it.
             group_result = await session.execute(
-                select(Groups).filter(Groups.identifier == source_identifier)
+                select(Groups).filter(
+                    Groups.identifier == source_identifier,
+                    Groups.type == SatelliteGroupType.SYSTEM,
+                )
             )
             satellite_group = group_result.scalar_one_or_none()
 
@@ -379,8 +507,12 @@ async def delete_satellite_tle_sources(
             group_deleted = False
 
             if satellite_group:
-                # Get the list of satellite NORAD IDs from the group
-                satellite_norad_ids = satellite_group.satellite_ids or []
+                # Normalize legacy JSON/string IDs before comparing memberships.
+                satellite_norad_ids = [
+                    norad_id
+                    for norad_id in normalize_satellite_ids(satellite_group.satellite_ids)
+                    if norad_id not in retained_satellite_ids
+                ]
 
                 if satellite_norad_ids:
                     # First, delete all transmitters associated with these satellites
@@ -396,6 +528,14 @@ async def delete_satellite_tle_sources(
                         await session.delete(transmitter)
                         transmitters_deleted += 1
 
+                    # Remove every orbit model and central body explicitly because
+                    # SQLite connections may not enforce ON DELETE CASCADE.
+                    await session.execute(
+                        delete(SatelliteOrbits).where(
+                            SatelliteOrbits.satellite_norad_id.in_(satellite_norad_ids)
+                        )
+                    )
+
                     # Now delete all satellites that came from this TLE source
                     satellites_result = await session.execute(
                         select(Satellites).filter(Satellites.norad_id.in_(satellite_norad_ids))
@@ -406,17 +546,25 @@ async def delete_satellite_tle_sources(
                         await session.delete(satellite)
                         satellites_deleted += 1
 
-                # Delete the satellite group
-                await session.delete(satellite_group)
-                group_deleted = True
-
-            # Finally, delete the TLE source record
+            # Retained orbits keep their data even if this source supplied it.
+            # Only detach their provenance before removing the source record.
             await session.execute(
                 update(SatelliteOrbits)
                 .where(SatelliteOrbits.source_id == source.id)
                 .values(source_id=None)
             )
+            # Explicit cleanup also works when SQLite cascades are disabled.
+            await session.execute(
+                delete(OrbitalSourceSyncState).where(OrbitalSourceSyncState.source_id == source.id)
+            )
             await session.delete(source)
+            # Delete the source before its group because group_id can reference it.
+            # Flush stays inside this transaction, so any later failure rolls back all sources.
+            await session.flush()
+
+            if satellite_group:
+                await session.delete(satellite_group)
+                group_deleted = True
 
             deletion_summary.append(
                 {

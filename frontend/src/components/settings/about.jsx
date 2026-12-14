@@ -39,52 +39,78 @@ import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import GitHubIcon from '@mui/icons-material/GitHub';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import { useTranslation } from 'react-i18next';
-import { GroundStationLogoGreenBlue } from '../common/dataurl-icons.jsx';
+import { GroundStationLogoMeridian } from '../common/logo-dataurl.js';
+import { APP_NAME } from '../../config/branding.jsx';
+import CalendarFeedSources from '../calendar/feed-sources.jsx';
 
 const AboutPage = () => {
     const theme = useTheme();
     const { t } = useTranslation('settings');
+    const { t: aircraftT } = useTranslation('common');
     const versionInfo = useSelector((state) => state.version?.data);
+    const aircraftDatabase = versionInfo?.aircraftDatabase;
 
     const featureItems = [
-        'Real-time Satellite Tracking: Track hundreds of satellites with high-precision orbital models. Orbital data is automatically updated from CelesTrak and SatNOGS.',
-        'Automated Antenna Rotator Control: Interface with popular antenna rotators to automatically track satellites as they pass overhead.',
-        'SDR Integration: Stream and record live radio signals from a wide range of SDR devices, including RTL-SDR, SoapySDR, and UHD/USRP radios.',
-        'IQ Recording and Playback: Record raw IQ data in SigMF format with complete metadata and replay recordings through a virtual SDR device for analysis.',
-        'Data Decoding: Decode SSTV, FSK, GFSK, GMSK, and BPSK with AX25 USP Geoscan framing.',
-        'AI-Powered Transcription: Real-time speech-to-text for demodulated audio via Gemini Live or Deepgram, with optional translation and output storage.',
-        'Scheduled Observations: Define observation tasks that automatically listen, decode, transcribe, and record during satellite passes.',
-        'SatDump Integration: Decode weather satellite images from METEOR-M2 (LRPT and HRPT) via SatDump workflows.',
-        'Performance Monitoring: Visualize signal processing flow, queue health, throughput, and component statistics.',
-        'Responsive Web Interface: Control the full station from desktop, tablet, or phone through a unified web interface.',
+        t('about.real_time_orbit_tracking', { defaultValue: 'Real-time Orbit Tracking: Track Earth-orbiting targets using Skyfield/SGP4 propagation from stored orbital elements.' }),
+        t('about.configurable_orbital_sources_metadata_enrichment', { defaultValue: 'Configurable Orbital Sources + Metadata Enrichment: Sync orbital data from configured sources (default CelesTrak feeds) and enrich satellites/transmitters from SatNOGS APIs.' }),
+        t('about.multi_target_tracker_instances', { defaultValue: 'Multi-Target Tracker Instances: Run multiple tracker instances in parallel (target-N slots), each with independent runtime state.' }),
+        t('about.automated_antenna_rotator_control', { defaultValue: 'Automated Antenna Rotator Control: Drive connected rotators with continuous az/el updates, limit checks, and anti-thrashing retarget logic.' }),
+        t('about.rig_control_with_doppler_correction', { defaultValue: 'Rig Control with Doppler Correction: Control compatible rigs (rigctld/Hamlib paths) with RX/TX Doppler-corrected tuning during tracking.' }),
+        t('about.sdr_hardware_support', { defaultValue: 'SDR Hardware Support: RTL-SDR (USB/rtl_tcp), SoapySDR (local/remote), UHD/USRP, plus a virtual SigMF Playback SDR.' }),
+        t('about.live_dsp_pipeline', { defaultValue: 'Live DSP Pipeline: Stream IQ to FFT/waterfall, demodulators, decoders, recorders, and browser consumers through queue-based worker orchestration.' }),
+        t('about.iq_recording_sigmf_playback', { defaultValue: 'IQ Recording + SigMF Playback: Record IQ as .sigmf-data/.sigmf-meta with metadata, then replay through the same processing pipeline used for live SDR operation.' }),
+        t('about.data_decoding_framing_protocols', { defaultValue: 'Data Decoding + Framing Protocols: Decode SSTV, FSK, GFSK, GMSK, BPSK, and GNSS paths with AX.25/USP/GEOSCAN framing support in packet pipelines.' }),
+        t('about.transcription_services', { defaultValue: 'Transcription Services: Demodulated-audio transcription via Gemini Live, Deepgram, or Parakeet, with optional translation and file output.' }),
+        t('about.scheduled_observations', { defaultValue: 'Scheduled Observations: APScheduler-driven AOS/LOS orchestration for automatic start/stop of tracking, SDR, decoding, recording, and transcription tasks.' }),
+        t('about.satdump_post_processing', { defaultValue: 'SatDump Post-Processing: Optional SatDump processing for IQ recordings, including METEOR LRPT/HRPT workflows.' }),
+        t('about.performance_monitoring', { defaultValue: 'Performance Monitoring: Stream live pipeline metrics including queue utilization, throughput, drops, and component health.' }),
+        t('about.authentication_user_management', { defaultValue: 'Authentication + User Management: Built-in login with role-based access control for admins and operators.' }),
+        t('about.interactive_solar_system_mission_targeting_track', { defaultValue: 'Interactive Solar System + Mission Targeting: Track selected solar-system bodies and deep-space mission targets through NASA/JPL Horizons-backed vectors.' }),
     ];
 
     const backendTechnologies = [
-        { name: 'FastAPI', description: 'A fast Python web framework for API services.', url: 'https://fastapi.tiangolo.com/' },
-        { name: 'SQLAlchemy', description: 'Python SQL toolkit and ORM.', url: 'https://www.sqlalchemy.org/' },
-        { name: 'Skyfield', description: 'Astronomy library for orbital and celestial positions.', url: 'https://rhodesmill.org/skyfield/' },
-        { name: 'SGP4', description: 'Satellite propagation model implementation.', url: 'https://pypi.org/project/sgp4/' },
-        { name: 'Socket.IO', description: 'Realtime bidirectional communication library.', url: 'https://python-socketio.readthedocs.io/en/latest/' },
-        { name: 'pyrtlsdr', description: 'Python wrapper for RTL-SDR.', url: 'https://pypi.org/project/pyrtlsdr/' },
-        { name: 'SoapySDR', description: 'Vendor-neutral SDR support library.', url: 'https://pypi.org/project/SoapySDR/' },
-        { name: 'SatDump', description: 'Satellite decoder suite for weather image workflows.', url: 'https://github.com/SatDump/SatDump' },
-        { name: 'gr-satellites', description: 'GNU Radio modules for satellite communications.', url: 'https://github.com/daniestevez/gr-satellites' },
+        { name: 'FastAPI', description: t('about.a_fast_python_web_framework_for_api_services', { defaultValue: 'A fast Python web framework for API services.' }), url: 'https://fastapi.tiangolo.com/' },
+        { name: 'SQLAlchemy', description: t('about.python_sql_toolkit_and_orm', { defaultValue: 'Python SQL toolkit and ORM.' }), url: 'https://www.sqlalchemy.org/' },
+        { name: 'Skyfield', description: t('about.astronomy_library_for_orbital_and_celestial_posi', { defaultValue: 'Astronomy library for orbital and celestial positions.' }), url: 'https://rhodesmill.org/skyfield/' },
+        { name: 'NASA/JPL Horizons API', description: t('about.ephemeris_vectors_and_observer_geometry_for_sola', { defaultValue: 'Ephemeris vectors and observer geometry for solar-system body tracking.' }), url: 'https://ssd-api.jpl.nasa.gov/doc/horizons.html' },
+        { name: 'SGP4', description: t('about.satellite_propagation_model_implementation', { defaultValue: 'Satellite propagation model implementation.' }), url: 'https://pypi.org/project/sgp4/' },
+        { name: 'Socket.IO', description: t('about.realtime_bidirectional_communication_library', { defaultValue: 'Realtime bidirectional communication library.' }), url: 'https://python-socketio.readthedocs.io/en/latest/' },
+        { name: 'pyrtlsdr', description: t('about.python_wrapper_for_rtl_sdr', { defaultValue: 'Python wrapper for RTL-SDR.' }), url: 'https://pypi.org/project/pyrtlsdr/' },
+        { name: 'SoapySDR', description: t('about.vendor_neutral_sdr_support_library', { defaultValue: 'Vendor-neutral SDR support library.' }), url: 'https://pypi.org/project/SoapySDR/' },
+        { name: 'SatDump', description: t('about.satellite_decoder_suite_for_weather_image_workfl', { defaultValue: 'Satellite decoder suite for weather image workflows.' }), url: 'https://github.com/SatDump/SatDump' },
+        { name: 'RS (rs1729)', description: t('about.rs_radiosonde_decoder', { defaultValue: 'Radiosonde detection and telemetry decoding for RS41, DFM and M10/M20.' }), url: 'https://github.com/rs1729/RS' },
+        { name: 'gr-satellites', description: t('about.gnu_radio_modules_for_satellite_communications', { defaultValue: 'GNU Radio modules for satellite communications.' }), url: 'https://github.com/daniestevez/gr-satellites' },
+        { name: 'GNSS-SDR', description: t('about.open_source_software_defined_gnss_receiver_used_', { defaultValue: 'Open-source software-defined GNSS receiver used by the GNSS decoder path.' }), url: 'https://github.com/gnss-sdr/gnss-sdr' },
     ];
 
     const frontendTechnologies = [
-        { name: 'React', description: 'UI library for component-based interfaces.', url: 'https://reactjs.org/' },
-        { name: 'Redux Toolkit', description: 'Opinionated Redux tooling for state management.', url: 'https://redux-toolkit.js.org/' },
-        { name: 'Material-UI', description: 'UI component framework for React.', url: 'https://mui.com/' },
-        { name: 'Vite', description: 'Fast frontend bundler and dev server.', url: 'https://vitejs.dev/' },
-        { name: 'Socket.IO Client', description: 'Client runtime for realtime Socket.IO communications.', url: 'https://socket.io/docs/v4/client-api/' },
-        { name: 'Leaflet', description: 'Interactive map library.', url: 'https://leafletjs.com/' },
-        { name: 'satellite.js', description: 'JavaScript library for orbit propagation.', url: 'https://github.com/shashwatak/satellite-js' },
+        { name: 'React', description: t('about.ui_library_for_component_based_interfaces', { defaultValue: 'UI library for component-based interfaces.' }), url: 'https://reactjs.org/' },
+        { name: 'Redux Toolkit', description: t('about.opinionated_redux_tooling_for_state_management', { defaultValue: 'Opinionated Redux tooling for state management.' }), url: 'https://redux-toolkit.js.org/' },
+        { name: 'Material-UI', description: t('about.ui_component_framework_for_react', { defaultValue: 'UI component framework for React.' }), url: 'https://mui.com/' },
+        { name: 'Vite', description: t('about.fast_frontend_bundler_and_dev_server', { defaultValue: 'Fast frontend bundler and dev server.' }), url: 'https://vitejs.dev/' },
+        { name: 'Socket.IO Client', description: t('about.client_runtime_for_realtime_socket_io_communicat', { defaultValue: 'Client runtime for realtime Socket.IO communications.' }), url: 'https://socket.io/docs/v4/client-api/' },
+        { name: 'Leaflet', description: t('about.interactive_map_library', { defaultValue: 'Interactive map library.' }), url: 'https://leafletjs.com/' },
+        { name: 'MapLibre Maps', description: t('about.open_source_map_rendering_engine_used_for_2d_and', { defaultValue: 'Open-source map rendering engine used for 2D and globe map views.' }), url: 'https://maplibre.org/' },
+        { name: 'satellite.js', description: t('about.javascript_library_for_orbit_propagation', { defaultValue: 'JavaScript library for orbit propagation.' }), url: 'https://github.com/shashwatak/satellite-js' },
+    ];
+
+    const externalApis = [
+        { name: 'CelesTrak', description: t('about.orbital_element_feeds_used_for_target_synchroniz', { defaultValue: 'Orbital element feeds used for target synchronization.' }), url: 'https://celestrak.org/' },
+        { name: 'SatNOGS API', description: t('about.satellite_and_transmitter_metadata_synchronizati', { defaultValue: 'Satellite and transmitter metadata synchronization.' }), url: 'https://db.satnogs.org/api/' },
+        { name: 'NASA/JPL Horizons API', description: t('about.ephemeris_vectors_and_observer_geometry_for_sola_2', { defaultValue: 'Ephemeris vectors and observer geometry for solar-system targets.' }), url: 'https://ssd-api.jpl.nasa.gov/doc/horizons.html' },
+        { name: 'Deepgram Streaming API', description: t('about.realtime_speech_to_text_provider_for_demodulated', { defaultValue: 'Realtime speech-to-text provider for demodulated audio.' }), url: 'https://developers.deepgram.com/' },
+        { name: 'Google Gemini Live API', description: t('about.realtime_transcription_provider_with_optional_tr', { defaultValue: 'Realtime transcription provider with optional translation workflows.' }), url: 'https://ai.google.dev/gemini-api/docs/live' },
+        { name: 'Parakeet', description: t('about.parakeet_transcription', { defaultValue: 'Self-hosted speech transcription for demodulated audio.' }), url: 'https://github.com/mudler/parakeet.cpp' },
+        { name: 'Google Cloud Translation API', description: t('about.optional_translation_for_deepgram_transcription_', { defaultValue: 'Optional translation for Deepgram and Parakeet transcription outputs.' }), url: 'https://cloud.google.com/translate/docs/reference/rest' },
     ];
 
     const sdrSupport = [
-        'RTL-SDR (USB or rtl_tcp) workers',
-        'SoapySDR devices locally or through SoapyRemote (Airspy, HackRF, LimeSDR, etc.)',
-        'UHD/USRP radios via a UHD worker',
+        t('about.rtl_sdr_usb_or_rtl_tcp_workers', { defaultValue: 'RTL-SDR (USB or rtl_tcp) workers' }),
+        t('about.airspy_airspyhf_native_worker_support_airspyhf_c', { defaultValue: 'Airspy / AirspyHF+ native worker support (AirspyHF+ currently untested)' }),
+        t('about.soapysdr_devices_locally_or_through_soapyremote_', { defaultValue: 'SoapySDR devices locally or through SoapyRemote: RTL-SDR, Airspy, HackRF, HydraSDR, LimeSDR, PlutoSDR, UHD/USRP, and SDRplay (RSP series)' }),
+        t('about.uhd_usrp_radios_via_a_uhd_worker', { defaultValue: 'UHD/USRP radios via a UHD worker' }),
+        t('about.gnss_sdr_integration_for_gnss_decoding_workflows', { defaultValue: 'GNSS-SDR integration for GNSS decoding workflows (requires gnss-sdr available in PATH)' }),
+        t('about.need_another_soapysdr_device_open_a_github_issue', { defaultValue: 'Need another SoapySDR device? Open a GitHub issue and request support.' }),
     ];
 
     return (
@@ -94,13 +120,14 @@ const AboutPage = () => {
                     <Grid container spacing={2} columns={12} alignItems="center">
                         <Grid size={{ xs: 12, md: 8 }}>
                             <Stack direction="row" spacing={2} alignItems="center">
-                                <img src={GroundStationLogoGreenBlue} alt="Ground Station Logo" style={{ height: '56px', width: 'auto' }} />
+                                {/* Brand name: APP_NAME stays English in every language. */}
+                                <img src={GroundStationLogoMeridian} alt={APP_NAME} style={{ height: '56px', width: 'auto' }} />
                                 <Box>
                                     <Typography variant="h4" sx={{ fontWeight: 700 }}>
-                                        Ground Station
+                                        {APP_NAME}
                                     </Typography>
                                     <Typography variant="body2" color="text.secondary">
-                                        {t('about.intro', { defaultValue: 'Open-source software platform for satellite tracking, SDR operations, and automated observation workflows.' })}
+                                        {t('about.intro', { defaultValue: 'Open-source, browser-based application for tracking satellites and celestial targets, controlling station hardware, and receiving, decoding, and recording SDR signals.' })}
                                     </Typography>
                                 </Box>
                             </Stack>
@@ -211,36 +238,12 @@ const AboutPage = () => {
                 <Accordion defaultExpanded>
                     <AccordionSummary expandIcon={<ExpandMoreIcon />}>
                         <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                            {t('about.architecture_title', { defaultValue: 'System Architecture' })}
-                        </Typography>
-                    </AccordionSummary>
-                    <AccordionDetails>
-                        <Stack spacing={1.2}>
-                            <Typography variant="body2">
-                                <strong>{t('about.frontend_label', { defaultValue: 'Frontend' })}:</strong>{' '}
-                                {t('about.frontend_desc', { defaultValue: 'React single-page application with Redux Toolkit and Material UI, connected to backend through Socket.IO for real-time updates.' })}
-                            </Typography>
-                            <Typography variant="body2">
-                                <strong>{t('about.backend_label', { defaultValue: 'Backend' })}:</strong>{' '}
-                                {t('about.backend_desc', { defaultValue: 'Python/FastAPI service exposing REST and Socket.IO endpoints and orchestrating station workers.' })}
-                            </Typography>
-                            <Typography variant="body2">
-                                <strong>{t('about.workers_label', { defaultValue: 'Workers' })}:</strong>{' '}
-                                {t('about.workers_desc', { defaultValue: 'Dedicated worker processes for tracking, hardware control, SDR streaming, and discovery tasks.' })}
-                            </Typography>
-                        </Stack>
-                    </AccordionDetails>
-                </Accordion>
-
-                <Accordion>
-                    <AccordionSummary expandIcon={<ExpandMoreIcon />}>
-                        <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                            {t('about.technologies_title', { defaultValue: 'Third-Party Libraries and Technologies' })}
+                            {t('about.technologies_title', { defaultValue: 'Third-Party Libraries and APIs' })}
                         </Typography>
                     </AccordionSummary>
                     <AccordionDetails>
                         <Grid container spacing={2} columns={12}>
-                            <Grid size={{ xs: 12, md: 6 }}>
+                            <Grid size={{ xs: 12, md: 4 }}>
                                 <Card variant="outlined" sx={{ p: 1.5, height: '100%' }}>
                                     <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
                                         {t('about.backend_stack', { defaultValue: 'Backend Stack' })}
@@ -267,7 +270,7 @@ const AboutPage = () => {
                                 </Card>
                             </Grid>
 
-                            <Grid size={{ xs: 12, md: 6 }}>
+                            <Grid size={{ xs: 12, md: 4 }}>
                                 <Card variant="outlined" sx={{ p: 1.5, height: '100%' }}>
                                     <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
                                         {t('about.frontend_stack', { defaultValue: 'Frontend Stack' })}
@@ -293,9 +296,77 @@ const AboutPage = () => {
                                     </Stack>
                                 </Card>
                             </Grid>
+
+                            <Grid size={{ xs: 12, md: 4 }}>
+                                <Card variant="outlined" sx={{ p: 1.5, height: '100%' }}>
+                                    <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
+                                        {t('about.external_apis', { defaultValue: 'External APIs and Data Sources' })}
+                                    </Typography>
+                                    <Divider sx={{ my: 1 }} />
+                                    <Stack spacing={1}>
+                                        {externalApis.map((api) => (
+                                            <Box key={api.name}>
+                                                <Link
+                                                    href={api.url}
+                                                    target="_blank"
+                                                    rel="noopener noreferrer"
+                                                    aria-label={`${api.name} (opens in new tab)`}
+                                                    sx={{ fontWeight: 600 }}
+                                                >
+                                                    {api.name}
+                                                </Link>
+                                                <Typography variant="caption" sx={{ display: 'block', color: 'text.secondary' }}>
+                                                    {api.description}
+                                                </Typography>
+                                            </Box>
+                                        ))}
+                                    </Stack>
+                                </Card>
+                            </Grid>
                         </Grid>
                     </AccordionDetails>
                 </Accordion>
+
+                <Card elevation={1} sx={{ p: 2 }}>
+                    <CalendarFeedSources headingComponent="h2" />
+                </Card>
+
+                <Card elevation={1} sx={{ p: 2 }}>
+                    <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
+                        {aircraftT('aircraft.database_title', 'Aircraft database')}
+                    </Typography>
+                    <Typography component="div" variant="body2" color="text.secondary">
+                        {aircraftT('aircraft.attribution_prefix', 'Contains information from the')}{' '}
+                        <Link href="https://github.com/Mictronics/aircraft-database" target="_blank" rel="noopener noreferrer">
+                            Mictronics Aircraft Database
+                        </Link>{' '}
+                        {aircraftT('aircraft.attribution_license', 'available under the')}{' '}
+                        <Link href="https://opendatacommons.org/licenses/by/1-0/" target="_blank" rel="noopener noreferrer">
+                            ODC Attribution License
+                        </Link>.
+                        {aircraftDatabase?.version != null && <> {aircraftT('aircraft.database_version', 'Version')}: {aircraftDatabase.version}.</>}
+                        {aircraftDatabase?.date && <> {aircraftT('aircraft.snapshot', 'Snapshot')}: {aircraftDatabase.date}.</>}
+                    </Typography>
+                </Card>
+
+                <Card elevation={1} sx={{ p: 2 }}>
+                    <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
+                        {t('about.aircraft_icons_title', {defaultValue: 'Aircraft map icons'})}
+                    </Typography>
+                    <Typography component="div" variant="body2" color="text.secondary">
+                        <Link href="https://github.com/wiedehopf/tar1090" target="_blank" rel="noopener noreferrer">tar1090</Link>
+                        {' (GPL-2.0-or-later), '}
+                        <Link href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">
+                            C130: Peter Lowden (CC BY 4.0)
+                        </Link>
+                        {', '}
+                        <Link href="https://github.com/tabler/tabler-icons" target="_blank" rel="noopener noreferrer">Tabler</Link>
+                        {' (MIT, Paweł Kuna). '}
+                        <Link href="/aircraft-icon-preview/NOTICE.md" target="_blank" rel="noopener noreferrer">
+                            {t('about.aircraft_icons_credits', {defaultValue: 'Full credits and licenses'})}
+                        </Link>
+                    </Typography>
+                </Card>
 
                 <Card elevation={1} sx={{ p: 2, border: `1px solid ${theme.palette.info.main}33` }}>
                     <Typography variant="body2" color="text.secondary">

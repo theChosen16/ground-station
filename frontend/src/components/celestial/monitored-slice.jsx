@@ -10,22 +10,51 @@ const normalizeMonitoredEntry = (entry) => ({
     color: entry?.color ?? null,
     sourceMode: entry?.source_mode ?? entry?.sourceMode ?? null,
     enabled: entry?.enabled !== false,
+    projectionPastHours: Number(entry?.projection_past_hours ?? entry?.projectionPastHours ?? 1),
+    projectionFutureHours: Number(entry?.projection_future_hours ?? entry?.projectionFutureHours ?? 24),
+    projectionStepMinutes: Number(entry?.projection_step_minutes ?? entry?.projectionStepMinutes ?? 60),
     lastRefreshAt: entry?.last_refresh_at ?? entry?.lastRefreshAt ?? null,
     lastError: entry?.last_error ?? entry?.lastError ?? null,
 });
+
+export const MONITORED_TABLE_DEFAULT_COLUMN_VISIBILITY = {
+    displayName: true,
+    targetType: true,
+    color: false,
+    command: false,
+    source: false,
+    sourceMode: false,
+    elevationDeg: true,
+    azimuthDeg: true,
+    distanceFromSunAu: true,
+    speedKmS: true,
+    lightTimeMinutes: false,
+    lastRefreshAt: false,
+    lastRefreshAge: true,
+    projectionSpan: true,
+    cacheStatus: false,
+    stale: false,
+    sampleCount: false,
+    lastError: false,
+};
+export const MONITORED_TABLE_DEFAULT_PAGE_SIZE = 10;
+export const MONITORED_TABLE_DEFAULT_SORT_MODEL = [{ field: 'elevationDeg', sort: 'desc' }];
 
 export const fetchMonitoredCelestial = createAsyncThunk(
     'celestialMonitored/fetchMonitoredCelestial',
     async ({ socket }, { rejectWithValue }) => {
         try {
             return await new Promise((resolve, reject) => {
-                socket.emit('data_request', 'get-monitored-celestial', null, (response) => {
-                    if (response?.success) {
-                        resolve((response.data || []).map(normalizeMonitoredEntry));
-                    } else {
-                        reject(new Error(response?.error || 'Failed to fetch monitored celestial targets'));
-                    }
-                });
+                socket.emit("api.call", {
+  cmd: 'get-monitored-celestial',
+  data: null
+}, response => {
+  if (response?.success) {
+    resolve((response.data || []).map(normalizeMonitoredEntry));
+  } else {
+    reject(new Error(response?.error || 'Failed to fetch monitored celestial targets'));
+  }
+});
             });
         } catch (error) {
             return rejectWithValue(error.message);
@@ -38,25 +67,26 @@ export const createMonitoredCelestial = createAsyncThunk(
     async ({ socket, entry }, { rejectWithValue }) => {
         try {
             return await new Promise((resolve, reject) => {
-                socket.emit(
-                    'data_submission',
-                    'create-monitored-celestial',
-                    {
-                        target_type: entry.targetType || 'mission',
-                        display_name: entry.displayName,
-                        command: entry.targetType === 'mission' ? entry.command : null,
-                        body_id: entry.targetType === 'body' ? entry.bodyId : null,
-                        enabled: entry.enabled ?? true,
-                        source_mode: entry.sourceMode || 'catalog',
-                    },
-                    (response) => {
-                        if (response?.success) {
-                            resolve(normalizeMonitoredEntry(response.data));
-                        } else {
-                            reject(new Error(response?.error || 'Failed to create monitored celestial target'));
-                        }
-                    },
-                );
+                socket.emit("api.call", {
+  cmd: 'create-monitored-celestial',
+  data: {
+    target_type: entry.targetType || 'mission',
+    display_name: entry.displayName,
+    command: entry.targetType === 'mission' ? entry.command : null,
+    body_id: entry.targetType === 'body' ? entry.bodyId : null,
+    enabled: entry.enabled ?? true,
+    source_mode: entry.sourceMode || 'catalog',
+    projection_past_hours: entry.projectionPastHours ?? 1,
+    projection_future_hours: entry.projectionFutureHours ?? 24,
+    projection_step_minutes: entry.projectionStepMinutes ?? 60
+  }
+}, response => {
+  if (response?.success) {
+    resolve(normalizeMonitoredEntry(response.data));
+  } else {
+    reject(new Error(response?.error || 'Failed to create monitored celestial target'));
+  }
+});
             });
         } catch (error) {
             return rejectWithValue(error.message);
@@ -69,26 +99,33 @@ export const updateMonitoredCelestial = createAsyncThunk(
     async ({ socket, entry }, { rejectWithValue }) => {
         try {
             return await new Promise((resolve, reject) => {
-                socket.emit(
-                    'data_submission',
-                    'update-monitored-celestial',
-                    {
-                        id: entry.id,
-                        target_type: entry.targetType || 'mission',
-                        display_name: entry.displayName,
-                        command: entry.targetType === 'mission' ? entry.command : null,
-                        body_id: entry.targetType === 'body' ? entry.bodyId : null,
-                        color: entry.color ?? null,
-                        enabled: entry.enabled,
-                    },
-                    (response) => {
-                        if (response?.success) {
-                            resolve(normalizeMonitoredEntry(response.data));
-                        } else {
-                            reject(new Error(response?.error || 'Failed to update monitored celestial target'));
-                        }
-                    },
-                );
+                socket.emit("api.call", {
+  cmd: 'update-monitored-celestial',
+  data: {
+    id: entry.id,
+    target_type: entry.targetType || 'mission',
+    display_name: entry.displayName,
+    command: entry.targetType === 'mission' ? entry.command : null,
+    body_id: entry.targetType === 'body' ? entry.bodyId : null,
+    color: entry.color ?? null,
+    enabled: entry.enabled,
+    ...(entry.projectionPastHours != null
+      ? { projection_past_hours: entry.projectionPastHours }
+      : {}),
+    ...(entry.projectionFutureHours != null
+      ? { projection_future_hours: entry.projectionFutureHours }
+      : {}),
+    ...(entry.projectionStepMinutes != null
+      ? { projection_step_minutes: entry.projectionStepMinutes }
+      : {})
+  }
+}, response => {
+  if (response?.success) {
+    resolve(normalizeMonitoredEntry(response.data));
+  } else {
+    reject(new Error(response?.error || 'Failed to update monitored celestial target'));
+  }
+});
             });
         } catch (error) {
             return rejectWithValue(error.message);
@@ -101,13 +138,18 @@ export const deleteMonitoredCelestial = createAsyncThunk(
     async ({ socket, ids }, { rejectWithValue }) => {
         try {
             return await new Promise((resolve, reject) => {
-                socket.emit('data_submission', 'delete-monitored-celestial', { ids }, (response) => {
-                    if (response?.success) {
-                        resolve(ids);
-                    } else {
-                        reject(new Error(response?.error || 'Failed to delete monitored celestial target(s)'));
-                    }
-                });
+                socket.emit("api.call", {
+  cmd: 'delete-monitored-celestial',
+  data: {
+    ids
+  }
+}, response => {
+  if (response?.success) {
+    resolve(ids);
+  } else {
+    reject(new Error(response?.error || 'Failed to delete monitored celestial target(s)'));
+  }
+});
             });
         } catch (error) {
             return rejectWithValue(error.message);
@@ -120,18 +162,22 @@ export const toggleMonitoredCelestialEnabled = createAsyncThunk(
     async ({ socket, id, enabled }, { rejectWithValue }) => {
         try {
             return await new Promise((resolve, reject) => {
-                socket.emit(
-                    'data_submission',
-                    'toggle-monitored-celestial-enabled',
-                    { id, enabled },
-                    (response) => {
-                        if (response?.success) {
-                            resolve({ id, enabled });
-                        } else {
-                            reject(new Error(response?.error || 'Failed to toggle monitored celestial target'));
-                        }
-                    },
-                );
+                socket.emit("api.call", {
+  cmd: 'toggle-monitored-celestial-enabled',
+  data: {
+    id,
+    enabled
+  }
+}, response => {
+  if (response?.success) {
+    resolve({
+      id,
+      enabled
+    });
+  } else {
+    reject(new Error(response?.error || 'Failed to toggle monitored celestial target'));
+  }
+});
             });
         } catch (error) {
             return rejectWithValue(error.message);
@@ -151,35 +197,18 @@ const monitoredSlice = createSlice({
             displayName: '',
             command: '',
             bodyId: '',
+            projectionPastHours: 1,
+            projectionFutureHours: 24,
+            projectionStepMinutes: 60,
         },
         formError: '',
         loading: false,
         saveLoading: false,
         error: null,
-        openGridSettingsDialog: false,
-        tableColumnVisibility: {
-            displayName: true,
-            targetType: true,
-            color: true,
-            command: true,
-            source: true,
-            sourceMode: true,
-            enabled: true,
-            elevationDeg: true,
-            azimuthDeg: true,
-            distanceFromSunAu: true,
-            speedKmS: true,
-            lightTimeMinutes: true,
-            lastRefreshAt: true,
-            lastRefreshAge: true,
-            projectionSpan: true,
-            cacheStatus: true,
-            stale: true,
-            sampleCount: true,
-            lastError: true,
-        },
-        tablePageSize: 10,
-        tableSortModel: [{ field: 'elevationDeg', sort: 'desc' }, { field: 'displayName', sort: 'asc' }],
+        tableDefaultsVersion: 5,
+        tableColumnVisibility: { ...MONITORED_TABLE_DEFAULT_COLUMN_VISIBILITY },
+        tablePageSize: MONITORED_TABLE_DEFAULT_PAGE_SIZE,
+        tableSortModel: [...MONITORED_TABLE_DEFAULT_SORT_MODEL],
     },
     reducers: {
         openAddDialog: (state) => {
@@ -193,6 +222,9 @@ const monitoredSlice = createSlice({
             state.form.displayName = '';
             state.form.command = '';
             state.form.bodyId = '';
+            state.form.projectionPastHours = 1;
+            state.form.projectionFutureHours = 24;
+            state.form.projectionStepMinutes = 60;
         },
         openManageDialog: (state) => {
             state.manageDialogOpen = true;
@@ -212,9 +244,6 @@ const monitoredSlice = createSlice({
         setSelectedMonitoredIds: (state, action) => {
             const next = Array.isArray(action.payload) ? action.payload : [];
             state.selectedIds = next.length ? [next[0]] : [];
-        },
-        setOpenGridSettingsDialog: (state, action) => {
-            state.openGridSettingsDialog = action.payload;
         },
         setMonitoredTableColumnVisibility: (state, action) => {
             state.tableColumnVisibility = action.payload;
@@ -254,6 +283,9 @@ const monitoredSlice = createSlice({
                 state.form.displayName = '';
                 state.form.command = '';
                 state.form.bodyId = '';
+                state.form.projectionPastHours = 1;
+                state.form.projectionFutureHours = 24;
+                state.form.projectionStepMinutes = 60;
                 state.formError = '';
             })
             .addCase(createMonitoredCelestial.rejected, (state, action) => {
@@ -295,7 +327,6 @@ export const {
     setMonitoredFormField,
     setMonitoredFormError,
     setSelectedMonitoredIds,
-    setOpenGridSettingsDialog,
     setMonitoredTableColumnVisibility,
     setMonitoredTablePageSize,
     setMonitoredTableSortModel,

@@ -22,15 +22,17 @@ class VFOState:
     squelch: int = -150
     squelch_mode: str = "carrier"  # carrier, voice, hybrid
     vad_sensitivity: str = "medium"  # low, medium, high
-    vad_close_delay_ms: int = 300  # 50-500 ms hangover
+    vad_close_delay_ms: int = 300  # 50-1000 ms hangover
     transcription_enabled: bool = False  # Enable/disable transcription for this VFO
-    transcription_provider: str = "gemini"  # Transcription provider (gemini, deepgram)
+    transcription_provider: str = "gemini"  # Transcription provider (gemini, deepgram, parakeet)
     transcription_language: str = "auto"  # Language code for transcription (auto-detect by default)
     transcription_translate_to: str = (
         "none"  # Target language for translation (none = no translation)
     )
-    decoder: str = "none"  # Decoder type: none, sstv, afsk, gmsk, gfsk, bpsk, morse
+    transcription_translation_backend: str = "none"
+    decoder: str = "none"  # Decoder type: none, sstv, aprs, fsk, gmsk, gfsk, bpsk, morse, gnss
     locked_transmitter_id: str = "none"
+    doppler_status: str = "idle"  # idle, waiting, tracking, unavailable
     parameters_enabled: bool = True  # Enable/disable custom decoder parameters
 
 
@@ -43,7 +45,7 @@ class VFOManager:
     SQUELCH_MODES = {"carrier", "voice", "hybrid"}
     VAD_SENSITIVITY_LEVELS = {"low", "medium", "high"}
     VAD_CLOSE_DELAY_MS_MIN = 50
-    VAD_CLOSE_DELAY_MS_MAX = 500
+    VAD_CLOSE_DELAY_MS_MAX = 1000
 
     def __new__(cls):
         if cls._instance is None:
@@ -63,6 +65,10 @@ class VFOManager:
     def get_all_session_ids(self) -> List[str]:
         """Returns a list of all session IDs currently in the VFOManager."""
         return list(self._session_vfo_states.keys())
+
+    def clear_session_vfos(self, session_id: str) -> None:
+        """Discard a departed joiner's VFO state without affecting other sessions."""
+        self._session_vfo_states.pop(session_id, None)
 
     def get_vfo_state(self, session_id: str, vfo_id: int) -> Optional[VFOState]:
         self._ensure_session_vfos(session_id)
@@ -86,8 +92,10 @@ class VFOManager:
         transcription_provider: Optional[str] = None,
         transcription_language: Optional[str] = None,
         transcription_translate_to: Optional[str] = None,
+        transcription_translation_backend: Optional[str] = None,
         decoder: Optional[str] = None,
         locked_transmitter_id: Optional[str] = None,
+        doppler_status: Optional[str] = None,
         parameters_enabled: Optional[bool] = None,
     ) -> None:
 
@@ -180,6 +188,23 @@ class VFOManager:
         if transcription_translate_to is not None:
             vfo_state.transcription_translate_to = transcription_translate_to
 
+        if transcription_translation_backend in {"none", "google", "libretranslate"}:
+            vfo_state.transcription_translation_backend = transcription_translation_backend
+        elif (
+            transcription_translate_to is not None
+            and transcription_translate_to != "none"
+            and vfo_state.transcription_translation_backend == "none"
+        ):
+            # Older clients sent only a target language and used Google implicitly.
+            vfo_state.transcription_translation_backend = "google"
+
+        # The separate translation service is optional for Deepgram and Parakeet.
+        if (
+            vfo_state.transcription_provider in {"deepgram", "parakeet"}
+            and vfo_state.transcription_translation_backend == "none"
+        ):
+            vfo_state.transcription_translate_to = "none"
+
         # check decoder setting
         if decoder is not None:
             vfo_state.decoder = decoder
@@ -187,6 +212,9 @@ class VFOManager:
         # check locked transmitter ID
         if locked_transmitter_id is not None:
             vfo_state.locked_transmitter_id = locked_transmitter_id
+
+        if doppler_status in {"idle", "waiting", "tracking", "unavailable"}:
+            vfo_state.doppler_status = doppler_status
 
         # check parameters enabled
         if parameters_enabled is not None:
@@ -386,7 +414,7 @@ class VFOManager:
             center_freq: Center frequency in Hz
             bandwidth: Bandwidth in Hz
             modulation: Modulation type (FM, AM, SSB, etc.)
-            decoder: Decoder type (afsk, bpsk, gmsk, sstv, morse, none)
+            decoder: Decoder type (aprs, bpsk, fsk, gmsk, gfsk, sstv, morse, gnss, none)
             locked_transmitter_id: Transmitter ID for doppler tracking (default: "none")
             squelch: Squelch level in dB (default: -150, wide open)
             volume: Audio volume 0-100 (default: 50)
@@ -430,6 +458,9 @@ class VFOManager:
             vad_close_delay_ms=vad_close_delay_ms,
             decoder=decoder,
             locked_transmitter_id=locked_transmitter_id,
+            doppler_status=(
+                "waiting" if locked_transmitter_id and locked_transmitter_id != "none" else "idle"
+            ),
             parameters_enabled=True,
             transcription_enabled=False,  # Disable transcription by default
         )

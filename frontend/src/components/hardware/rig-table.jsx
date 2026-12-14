@@ -26,6 +26,7 @@ import {
     Button,
     FormControl,
     FormHelperText,
+    IconButton,
     InputLabel,
     MenuItem,
     Select,
@@ -53,11 +54,13 @@ import {
 import { toast } from '../../utils/toast-with-timestamp.jsx';
 import {DataGrid, gridClasses} from "@mui/x-data-grid";
 import Paper from "@mui/material/Paper";
+import CapsButton from '../common/capsbutton.jsx';
 import {toRowSelectionModel, toSelectedIds} from '../../utils/datagrid-selection.js';
 import SelectionActionBar from './selection-action-bar.jsx';
 import { useLocation, useNavigate } from 'react-router-dom';
 import RigEditDialog from './rig-edit-dialog.jsx';
 import { DEFAULT_RIG, validateRigForm } from './rig-edit-logic.js';
+import EditOutlinedIcon from '@mui/icons-material/EditOutlined';
 
 
 export default function RigTable() {
@@ -120,6 +123,29 @@ export default function RigTable() {
             flex: 1,
             minWidth: 140,
         },
+        {
+            field: 'row_actions',
+            headerName: '',
+            width: 56,
+            sortable: false,
+            filterable: false,
+            disableColumnMenu: true,
+            align: 'center',
+            headerAlign: 'center',
+            renderCell: (params) => (
+                <IconButton
+                    size="small"
+                    aria-label={t('rig.edit')}
+                    onClick={(event) => {
+                        event.stopPropagation();
+                        dispatch(setFormValues(params.row));
+                        dispatch(setOpenAddDialog(true));
+                    }}
+                >
+                    <EditOutlinedIcon fontSize="small" />
+                </IconButton>
+            ),
+        },
     ];
 
     // useEffect(() => {
@@ -176,12 +202,8 @@ export default function RigTable() {
     const hasValidationErrors = Object.keys(validationErrors).length > 0;
 
     return (
-        <Paper elevation={3} sx={{padding: 2, marginTop: 0, borderRadius: 0}}>
-            <Alert severity="info">
-                <AlertTitle>{t('rig.title')}</AlertTitle>
-                {t('rig.subtitle')}
-            </Alert>
-            <Box component="form" sx={{mt: 2}}>
+        <Paper elevation={3} sx={{ px: 2, pb: 2, pt: 1, marginTop: 0, borderRadius: 0 }}>
+            <Box component="form">
                 <Box sx={{width: '100%'}}>
                     <DataGrid
                         loading={loading}
@@ -209,7 +231,7 @@ export default function RigTable() {
                         }}
                         sx={{
                             border: 0,
-                            marginTop: 2,
+                            marginTop: 1,
                             [`& .${gridClasses.cell}:focus, & .${gridClasses.cell}:focus-within`]: {
                                 outline: 'none',
                             },
@@ -222,7 +244,9 @@ export default function RigTable() {
                                     theme.palette.primary.main,
                                     theme.palette.mode === 'dark' ? 0.18 : 0.10
                                 ),
-                                borderBottom: (theme) => `2px solid ${alpha(theme.palette.primary.main, 0.45)}`,
+                                // Keep the separator inside MUI's measured header height to avoid wheel-catching overflow.
+                                borderBottom: 0,
+                                boxShadow: (theme) => `inset 0 -2px 0 ${alpha(theme.palette.primary.main, 0.45)}`,
                             },
                             '& .MuiDataGrid-columnHeader': {
                                 backgroundColor: 'transparent',
@@ -244,7 +268,7 @@ export default function RigTable() {
                         onClearSelection={() => dispatch(setSelected([]))}
                         primaryActions={
                             <>
-                                <Button
+                                <CapsButton
                                     variant="contained"
                                     onClick={() => {
                                         dispatch(setFormValues(DEFAULT_RIG));
@@ -253,8 +277,8 @@ export default function RigTable() {
                                     disabled={loading}
                                 >
                                     {t('rig.add')}
-                                </Button>
-                                <Button
+                                </CapsButton>
+                                <CapsButton
                                     variant="contained"
                                     disabled={selected.length !== 1 || loading}
                                     onClick={() => {
@@ -266,8 +290,8 @@ export default function RigTable() {
                                     }}
                                 >
                                     {t('rig.edit')}
-                                </Button>
-                                <Button
+                                </CapsButton>
+                                <CapsButton
                                     variant="contained"
                                     disabled={selected.length < 1 || loading}
                                     color="error"
@@ -277,7 +301,7 @@ export default function RigTable() {
                                     }}
                                 >
                                     {t('rig.delete')}
-                                </Button>
+                                </CapsButton>
                             </>
                         }
                     />
@@ -415,19 +439,19 @@ export default function RigTable() {
                                 gap: 1.5,
                             }}
                         >
-                            <Button
+                            <CapsButton
                                 onClick={() => dispatch(setOpenDeleteConfirm(false))}
                                 variant="outlined"
                                 color="inherit"
                                 sx={{
                                     minWidth: 100,
-                                    textTransform: 'none',
+
                                     fontWeight: 500,
                                 }}
                             >
                                 {t('rig.cancel')}
-                            </Button>
-                            <Button
+                            </CapsButton>
+                            <CapsButton
                                 variant="contained"
                                 onClick={() => {
                                     handleDelete();
@@ -436,16 +460,20 @@ export default function RigTable() {
                                 disabled={!canConfirmDelete || loading}
                                 sx={{
                                     minWidth: 100,
-                                    textTransform: 'none',
+
                                     fontWeight: 600,
                                 }}
                             >
                                 {t('rig.delete')}
-                            </Button>
+                            </CapsButton>
                         </DialogActions>
                     </Dialog>
                 </Box>
             </Box>
+            <Alert severity="info" sx={{ mt: 2 }}>
+                <AlertTitle>{t('rig.title')}</AlertTitle>
+                {t('rig.subtitle')}
+            </Alert>
         </Paper>
     );
 }

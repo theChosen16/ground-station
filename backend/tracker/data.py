@@ -16,20 +16,22 @@
 
 import hashlib
 import logging
+import math
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, TypedDict, Union
 
+from sgp4.api import Satrec
+
 import crud
-from common.common import is_geostationary, serialize_object
+from common.common import serialize_object
 from db import AsyncSessionLocal
-from orbits import CentralBody, get_propagation_input
+from orbits import CentralBody, PropagationInput, get_propagation_input
 from tracker.contracts import get_tracking_state_name
-from tracking.footprint import get_satellite_coverage_circle
 from tracking.satellite import (
-    get_satellite_az_el,
-    get_satellite_path,
-    get_satellite_position_from_tle,
+    get_satellite_az_el_from_propagation,
+    get_satellite_path_from_propagation,
+    get_satellite_position_from_propagation,
 )
 
 
@@ -37,9 +39,11 @@ class SatelliteDetails(TypedDict):
     """Type definition for satellite details."""
 
     name: str
-    tle1: str
-    tle2: str
+    tle1: Optional[str]
+    tle2: Optional[str]
     norad_id: int
+    orbit_format: str
+    orbit_payload: Optional[Dict[str, Any]]
     is_geostationary: bool
 
 
@@ -66,7 +70,6 @@ class SatelliteData(TypedDict):
     details: SatelliteDetails
     position: SatellitePosition
     paths: SatellitePaths
-    coverage: List[Any]
     transmitters: List[Any]
     error: bool
 
@@ -83,6 +86,17 @@ class CacheManager:
     def __init__(self):
         self._cache: Dict[str, Dict[str, Any]] = {}
 
+    def _get_valid_entry(self, cache_key: str) -> Optional[Dict[str, Any]]:
+        """Return cache entry when present and not expired."""
+        if cache_key not in self._cache:
+            return None
+
+        cache_entry = self._cache[cache_key]
+        if datetime.now(timezone.utc) > cache_entry["expires_at"]:
+            del self._cache[cache_key]
+            return None
+        return cache_entry
+
     def _generate_cache_key(self, prefix: str, **kwargs) -> str:
         """Generate a unique cache key based on prefix and parameters."""
         # Sort kwargs to ensure consistent key generation
@@ -95,18 +109,19 @@ class CacheManager:
 
     def get(self, cache_key: str) -> Optional[Any]:
         """Retrieve cached value if it exists and hasn't expired."""
-        if cache_key not in self._cache:
+        cache_entry = self._get_valid_entry(cache_key)
+        if cache_entry is None:
             return None
-
-        cache_entry = self._cache[cache_key]
-
-        # Check if cache has expired
-        if datetime.now(timezone.utc) > cache_entry["expires_at"]:
-            del self._cache[cache_key]
-            return None
-
         logger.debug(f"Cache hit for key: {cache_key}")
         return cache_entry["data"]
+
+    def get_entry(self, cache_key: str) -> Optional[Dict[str, Any]]:
+        """Retrieve the full cache entry (data + metadata) when still valid."""
+        return self._get_valid_entry(cache_key)
+
+    def delete(self, cache_key: str) -> None:
+        """Delete a cache entry if it exists."""
+        self._cache.pop(cache_key, None)
 
     def set(self, cache_key: str, data: Any, ttl_minutes: int = 30) -> None:
         """Store data in cache with specified time-to-live."""
@@ -147,6 +162,66 @@ class CacheManager:
 
 # Global cache manager instance
 cache_manager = CacheManager()
+SATELLITE_PATHS_CACHE_SCHEMA_VERSION = 2
+SATELLITE_PATHS_MIN_FUTURE_BUFFER_SECONDS = 30.0
+SATELLITE_PATHS_MIN_REMAINING_STEPS = 2
+
+
+def _orbit_cache_keys(propagation_input: PropagationInput) -> tuple[str, str]:
+    """Produce stable cache keys without requiring a TLE compatibility cache."""
+    if propagation_input.satrec is None and propagation_input.tle1 and propagation_input.tle2:
+        return propagation_input.tle1, propagation_input.tle2
+    if propagation_input.satrec is None:
+        raise ValueError("Orbit has neither TLE nor initialized OMM propagation data")
+    satrec = propagation_input.satrec
+    return (
+        f"omm:{satrec.satnum}",
+        ":".join(
+            f"{getattr(satrec, field):.16g}"
+            for field in (
+                "jdsatepoch",
+                "jdsatepochF",
+                "no_kozai",
+                "ecco",
+                "inclo",
+                "nodeo",
+                "argpo",
+                "mo",
+                "bstar",
+                "ndot",
+                "nddot",
+            )
+        ),
+    )
+
+
+def _is_geostationary_orbit(propagation_input: PropagationInput) -> bool:
+    """Apply one element-based GEO rule to the canonical orbit in either format."""
+    satrec = propagation_input.satrec
+    if satrec is None and propagation_input.tle1 and propagation_input.tle2:
+        satrec = Satrec.twoline2rv(propagation_input.tle1, propagation_input.tle2)
+    if satrec is None or satrec.error:
+        return False
+    mean_motion_rev_per_day = satrec.no_kozai * 1440.0 / (2.0 * math.pi)
+    return bool(
+        0.995 <= mean_motion_rev_per_day <= 1.005
+        and abs(math.degrees(satrec.inclo)) <= 3.0
+        and satrec.ecco <= 0.01
+    )
+
+
+def _resolve_min_future_buffer_seconds(step_minutes: float) -> float:
+    """Minimum remaining future window required to reuse a cached path."""
+    try:
+        step_seconds = float(step_minutes) * 60.0
+    except (TypeError, ValueError):
+        step_seconds = 60.0
+    if step_seconds <= 0:
+        step_seconds = 60.0
+    return max(
+        SATELLITE_PATHS_MIN_FUTURE_BUFFER_SECONDS,
+        step_seconds * float(SATELLITE_PATHS_MIN_REMAINING_STEPS),
+    )
 
 
 def get_cached_satellite_paths(
@@ -162,10 +237,47 @@ def get_cached_satellite_paths(
     :return: Cached paths or None if not available
     """
     cache_key = cache_manager._generate_cache_key(
-        "satellite_paths", tle1=tle1, tle2=tle2, duration=duration_minutes, step=step_minutes
+        "satellite_paths",
+        tle1=tle1,
+        tle2=tle2,
+        duration=duration_minutes,
+        step=step_minutes,
+        schema=SATELLITE_PATHS_CACHE_SCHEMA_VERSION,
     )
 
-    return cache_manager.get(cache_key)
+    cache_entry = cache_manager.get_entry(cache_key)
+    if cache_entry is None:
+        return None
+
+    # A cached path is centered on the creation timestamp (past and future windows
+    # around that "now"). Refresh it early when its future window is nearly consumed,
+    # even if the generic TTL has not expired yet.
+    created_at = cache_entry.get("created_at")
+    if isinstance(created_at, datetime):
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        else:
+            created_at = created_at.astimezone(timezone.utc)
+
+        try:
+            duration_window_minutes = float(duration_minutes)
+        except (TypeError, ValueError):
+            duration_window_minutes = 0.0
+        duration_window_minutes = max(duration_window_minutes, 0.0)
+
+        future_window_end = created_at + timedelta(minutes=duration_window_minutes)
+        now_utc = datetime.now(timezone.utc)
+        minimum_future_window = timedelta(seconds=_resolve_min_future_buffer_seconds(step_minutes))
+        if now_utc + minimum_future_window >= future_window_end:
+            logger.debug(
+                "Refreshing cached satellite paths early (duration=%s step=%s)",
+                duration_minutes,
+                step_minutes,
+            )
+            cache_manager.delete(cache_key)
+            return None
+
+    return cache_entry.get("data")
 
 
 def cache_satellite_paths(
@@ -187,13 +299,20 @@ def cache_satellite_paths(
     :param ttl_minutes: Time to live in minutes (default: 30)
     """
     cache_key = cache_manager._generate_cache_key(
-        "satellite_paths", tle1=tle1, tle2=tle2, duration=duration_minutes, step=step_minutes
+        "satellite_paths",
+        tle1=tle1,
+        tle2=tle2,
+        duration=duration_minutes,
+        step=step_minutes,
+        schema=SATELLITE_PATHS_CACHE_SCHEMA_VERSION,
     )
 
     cache_manager.set(cache_key, paths, ttl_minutes)
 
 
-async def compiled_satellite_data(dbsession, norad_id: int) -> Dict[str, Any]:
+async def compiled_satellite_data(
+    dbsession, norad_id: int, *, include_context: bool = True
+) -> Dict[str, Any]:
     """
     Compiles detailed information about a satellite, including its orbital details,
     transmitters, and sky position based on tracking data and user's location.
@@ -201,6 +320,7 @@ async def compiled_satellite_data(dbsession, norad_id: int) -> Dict[str, Any]:
 
     :param dbsession: Database session object used to interact with the database
     :param norad_id: Tracking state dictionary containing satellite tracking data
+    :param include_context: Load paths and transmitters for an explicit context request
     :return: Dictionary containing satellite details, transmitters, and position
     :rtype: dict
     :raises Exception: If satellite tracking data is unavailable or incomplete
@@ -209,14 +329,9 @@ async def compiled_satellite_data(dbsession, norad_id: int) -> Dict[str, Any]:
     :raises Exception: If user location is not found in the database
     """
 
-    satellite_data: Dict[str, Any] = {
-        "details": {},
-        "position": {},
-        "paths": {"past": [], "future": []},
-        "coverage": [],
-        "transmitters": [],
-        "error": False,
-    }
+    satellite_data: Dict[str, Any] = {"details": {}, "error": False}
+    if include_context:
+        satellite_data.update({"paths": {"past": [], "future": []}, "transmitters": []})
 
     try:
 
@@ -236,21 +351,17 @@ async def compiled_satellite_data(dbsession, norad_id: int) -> Dict[str, Any]:
         satellite_data["details"] = dict(satellite_details)
         satellite_data["details"]["tle1"] = propagation_input.tle1
         satellite_data["details"]["tle2"] = propagation_input.tle2
-        satellite_data["details"]["is_geostationary"] = is_geostationary(
-            [propagation_input.tle1, propagation_input.tle2]
-        )
+        satellite_data["details"]["is_geostationary"] = _is_geostationary_orbit(propagation_input)
 
-        # get target map settings
-        target_map_settings_reply = await crud.preferences.get_map_settings(
-            dbsession, "target-map-settings"
-        )
-        target_map_settings = target_map_settings_reply["data"].get("value", {})
-
-        # fetch transmitters
-        transmitters = await crud.transmitters.fetch_transmitters_for_satellite(
-            dbsession, norad_id=norad_id
-        )
-        satellite_data["transmitters"] = transmitters["data"]
+        if include_context:
+            target_map_settings_reply = await crud.preferences.get_map_settings(
+                dbsession, "target-map-settings"
+            )
+            target_map_settings = target_map_settings_reply["data"].get("value", {})
+            transmitters = await crud.transmitters.fetch_transmitters_for_satellite(
+                dbsession, norad_id=norad_id
+            )
+            satellite_data["transmitters"] = transmitters["data"]
 
         location = await crud.locations.fetch_all_locations(dbsession)
         if (
@@ -264,52 +375,38 @@ async def compiled_satellite_data(dbsession, norad_id: int) -> Dict[str, Any]:
         location_data: Dict[str, Any] = location["data"][0]
 
         # get current position
-        position = get_satellite_position_from_tle(
-            [
-                satellite_details["name"],
-                propagation_input.tle1,
-                propagation_input.tle2,
-            ]
-        )
+        position = get_satellite_position_from_propagation(propagation_input)
 
         # get position in the sky
         home_lat = location_data["lat"]
         home_lon = location_data["lon"]
-        sky_point = get_satellite_az_el(
+        sky_point = get_satellite_az_el_from_propagation(
             home_lat,
             home_lon,
-            propagation_input.tle1,
-            propagation_input.tle2,
+            propagation_input,
             datetime.now(timezone.utc),
         )
 
-        # calculate paths with caching
-        tle1 = propagation_input.tle1
-        tle2 = propagation_input.tle2
-        duration_minutes = int(target_map_settings.get("orbitProjectionDuration", 240))
-        step_minutes = 0.5
-
-        # Try to get cached paths first
-        cached_paths = get_cached_satellite_paths(tle1, tle2, duration_minutes, step_minutes)
-
-        # Check for cached items
-        if cached_paths is not None:
-            logger.debug(f"Using cached satellite paths for NORAD ID: {norad_id}")
-            satellite_data["paths"] = cached_paths
-        else:
-            logger.info(f"Computing new satellite paths for NORAD ID: {norad_id}")
-            paths = get_satellite_path(
-                [tle1, tle2], duration_minutes=duration_minutes, step_minutes=step_minutes
-            )
-
-            # Cache the computed paths for 30 minutes
-            cache_satellite_paths(tle1, tle2, duration_minutes, step_minutes, paths, ttl_minutes=30)
-            satellite_data["paths"] = paths
-
-        # Add the coverage (footprint)
-        satellite_data["coverage"] = get_satellite_coverage_circle(
-            position["lat"], position["lon"], position["alt"] / 1000, num_points=300
-        )
+        if include_context:
+            # A state-only bootstrap does not need to touch orbit-path caches.
+            tle1, tle2 = _orbit_cache_keys(propagation_input)
+            duration_minutes = int(target_map_settings.get("orbitProjectionDuration", 240))
+            step_minutes = 0.5
+            cached_paths = get_cached_satellite_paths(tle1, tle2, duration_minutes, step_minutes)
+            if cached_paths is not None:
+                logger.debug(f"Using cached satellite paths for NORAD ID: {norad_id}")
+                satellite_data["paths"] = cached_paths
+            else:
+                logger.info(f"Computing new satellite paths for NORAD ID: {norad_id}")
+                paths = get_satellite_path_from_propagation(
+                    propagation_input,
+                    duration_minutes=duration_minutes,
+                    step_minutes=step_minutes,
+                )
+                cache_satellite_paths(
+                    tle1, tle2, duration_minutes, step_minutes, paths, ttl_minutes=30
+                )
+                satellite_data["paths"] = paths
 
         position["az"] = sky_point[0]
         position["el"] = sky_point[1]
@@ -330,15 +427,15 @@ def compiled_satellite_data_from_inputs(
     location: Dict[str, Any],
     transmitters: Optional[List[Any]] = None,
     map_settings: Optional[Dict[str, Any]] = None,
+    observation_time: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """
     Compile satellite data using in-memory inputs instead of database access.
     """
     satellite_data: Dict[str, Any] = {
         "details": {},
-        "position": {},
+        # Position is added only after a successful az/el computation.
         "paths": {"past": [], "future": []},
-        "coverage": [],
         "transmitters": transmitters or [],
         "error": False,
     }
@@ -353,37 +450,34 @@ def compiled_satellite_data_from_inputs(
             "tle1": propagation_input.tle1,
             "tle2": propagation_input.tle2,
             "norad_id": satellite.get("norad_id"),
+            # Include the canonical orbit in the stream, including explicit nulls
+            # when a target switches from OMM to TLE.
+            "orbit_format": propagation_input.model_kind.value,
+            "orbit_model_kind": propagation_input.model_kind.value,
+            "orbit_central_body": satellite.get("orbit_central_body") or "earth",
+            "orbit_epoch": satellite.get("orbit_epoch"),
+            "orbit_payload": satellite.get("orbit_payload"),
         }
-        satellite_details["is_geostationary"] = is_geostationary(
-            [propagation_input.tle1, propagation_input.tle2]
-        )
+        satellite_details["is_geostationary"] = _is_geostationary_orbit(propagation_input)
         satellite_data["details"] = satellite_details
 
         # get current position
-        position = get_satellite_position_from_tle(
-            [
-                satellite_details["name"],
-                propagation_input.tle1,
-                propagation_input.tle2,
-            ]
-        )
+        position = get_satellite_position_from_propagation(propagation_input)
 
         home_lat = location["lat"]
         home_lon = location["lon"]
-        sky_point = get_satellite_az_el(
+        sky_point = get_satellite_az_el_from_propagation(
             home_lat,
             home_lon,
-            propagation_input.tle1,
-            propagation_input.tle2,
-            datetime.now(timezone.utc),
+            propagation_input,
+            observation_time or datetime.now(timezone.utc),
         )
 
         # calculate paths with caching
         duration_minutes = int((map_settings or {}).get("orbitProjectionDuration", 240))
         step_minutes = 0.5
 
-        tle1 = propagation_input.tle1
-        tle2 = propagation_input.tle2
+        tle1, tle2 = _orbit_cache_keys(propagation_input)
 
         cached_paths = get_cached_satellite_paths(
             tle1,
@@ -394,8 +488,8 @@ def compiled_satellite_data_from_inputs(
         if cached_paths is not None:
             satellite_data["paths"] = cached_paths
         else:
-            paths = get_satellite_path(
-                [tle1, tle2],
+            paths = get_satellite_path_from_propagation(
+                propagation_input,
                 duration_minutes=duration_minutes,
                 step_minutes=step_minutes,
             )
@@ -408,10 +502,6 @@ def compiled_satellite_data_from_inputs(
                 ttl_minutes=30,
             )
             satellite_data["paths"] = paths
-
-        satellite_data["coverage"] = get_satellite_coverage_circle(
-            position["lat"], position["lon"], position["alt"] / 1000, num_points=300
-        )
 
         position["az"] = sky_point[0]
         position["el"] = sky_point[1]

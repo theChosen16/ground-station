@@ -17,7 +17,7 @@
  *
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useSelector } from 'react-redux';
 import {
     Accordion,
@@ -32,10 +32,17 @@ import {
     Chip,
     Stack,
     LinearProgress,
+    FormControl,
+    InputLabel,
+    MenuItem,
+    Select,
 } from "@mui/material";
 import FiberManualRecordIcon from '@mui/icons-material/FiberManualRecord';
 import StopIcon from '@mui/icons-material/Stop';
 import { useTranslation } from 'react-i18next';
+import CapsButton from '../common/capsbutton.jsx';
+
+const RECORDING_BAND_DRAG_STEPS = [100, 1000, 5000, 10000];
 
 const RecordingAccordion = ({
     expanded,
@@ -50,10 +57,23 @@ const RecordingAccordion = ({
     isStreaming,
     selectedSDRId,
     centerFrequency,
+    sampleRate,
+    decimationFactor,
+    onDecimationFactorChange,
+    recordingBandSelectionEnabled,
+    onRecordingBandSelectionToggle,
+    recordingBandCenterOffsetHz,
+    onRecordingBandCenterFrequencyChange,
+    recordingBandDragStepHz,
+    onRecordingBandDragStepChange,
+    storageFormat,
+    onStorageFormatChange,
 }) => {
     const { t } = useTranslation('waterfall');
     const [localRecordingName, setLocalRecordingName] = useState(recordingName);
     const [recordingStartFilename, setRecordingStartFilename] = useState('');
+    const [localRecordingCenterMHz, setLocalRecordingCenterMHz] = useState('');
+    const isRecordingCenterFieldFocused = useRef(false);
 
     // Get target satellite name from Redux
     const targetSatelliteName = useSelector((state) => state.targetSatTrack?.satelliteData?.details?.name || '');
@@ -65,6 +85,14 @@ const RecordingAccordion = ({
         setLocalRecordingName(recordingName);
     }, [recordingName]);
 
+    const recordingCenterFrequencyHz = Number(centerFrequency) + (Number(recordingBandCenterOffsetHz) || 0);
+
+    useEffect(() => {
+        if (!isRecordingCenterFieldFocused.current && Number.isFinite(recordingCenterFrequencyHz)) {
+            setLocalRecordingCenterMHz((recordingCenterFrequencyHz / 1e6).toFixed(6));
+        }
+    }, [recordingCenterFrequencyHz]);
+
     // Clear textbox when recording stops
     useEffect(() => {
         if (!isRecording && localRecordingName) {
@@ -72,6 +100,22 @@ const RecordingAccordion = ({
             onRecordingNameChange('');
         }
     }, [isRecording]);
+
+    const decimationOptions = useMemo(() => {
+        const inputRate = Number(sampleRate);
+        if (!Number.isFinite(inputRate) || inputRate <= 0) return [1];
+
+        const maxFactor = Math.min(40, Math.floor(inputRate / 1000));
+        const options = Array.from({ length: maxFactor }, (_, index) => index + 1)
+            .filter((factor) => inputRate % factor === 0);
+        return options.length > 0 ? options : [1];
+    }, [sampleRate]);
+
+    useEffect(() => {
+        if (!decimationOptions.includes(decimationFactor)) {
+            onDecimationFactorChange(1);
+        }
+    }, [decimationFactor, decimationOptions, onDecimationFactorChange]);
 
     const formatDuration = (seconds) => {
         const hours = Math.floor(seconds / 3600);
@@ -146,7 +190,33 @@ const RecordingAccordion = ({
         return `${(bytes / Math.pow(k, i)).toFixed(2)} ${sizes[i]}`;
     };
 
+    const formatSampleRate = (rate) => {
+        if (rate >= 1000000) return `${(rate / 1000000).toFixed(rate % 1000000 === 0 ? 0 : 1)} MHz`;
+        return `${Math.round(rate / 1000)} kS/s`;
+    };
+
+    const inputRate = Number(sampleRate);
+    const outputRate = Number.isFinite(inputRate) && inputRate > 0
+        ? inputRate / decimationFactor
+        : null;
+
     const usagePercent = diskUsage.total > 0 ? ((diskUsage.used / diskUsage.total) * 100) : 0;
+
+    const handleRecordingCenterFrequencyChange = (event) => {
+        const value = event.target.value;
+        setLocalRecordingCenterMHz(value);
+        const frequencyHz = Number(value) * 1e6;
+        if (Number.isFinite(frequencyHz)) {
+            onRecordingBandCenterFrequencyChange(frequencyHz);
+        }
+    };
+
+    const normalizeRecordingCenterFrequency = () => {
+        isRecordingCenterFieldFocused.current = false;
+        if (Number.isFinite(recordingCenterFrequencyHz)) {
+            setLocalRecordingCenterMHz((recordingCenterFrequencyHz / 1e6).toFixed(6));
+        }
+    };
 
     return (
         <Accordion expanded={expanded} onChange={onAccordionChange}>
@@ -197,6 +267,102 @@ const RecordingAccordion = ({
                         placeholder="unknown_recording"
                     />
 
+                    <FormControl fullWidth size="small" disabled={isRecording || !outputRate}>
+                        <InputLabel id="recording-sample-rate-label">
+                            {t('recording.sampleRate', 'Recorded Sample Rate')}
+                        </InputLabel>
+                        <Select
+                            labelId="recording-sample-rate-label"
+                            value={decimationOptions.includes(decimationFactor) ? decimationFactor : 1}
+                            label={t('recording.sampleRate', 'Recorded Sample Rate')}
+                            onChange={(event) => onDecimationFactorChange(Number(event.target.value))}
+                        >
+                            {decimationOptions.map((factor) => (
+                                <MenuItem key={factor} value={factor}>
+                                    {factor === 1
+                                        ? t('recording.fullBandwidth', {
+                                            rate: formatSampleRate(inputRate),
+                                            defaultValue: `Full bandwidth (${formatSampleRate(inputRate)})`,
+                                        })
+                                        : `${formatSampleRate(inputRate / factor)} (÷${factor})`}
+                                </MenuItem>
+                            ))}
+                        </Select>
+                        <Typography variant="caption" color="text.secondary" sx={{ mt: 0.5 }}>
+                            {recordingBandSelectionEnabled
+                                ? t(
+                                    'recording.selectedBandwidthHelp',
+                                    'Recording-band selection is enabled. Drag the highlighted band in the bandscope before recording.'
+                                )
+                                : decimationFactor > 1
+                                ? t(
+                                    'recording.centeredBandwidthHelp',
+                                    'Records the centered portion of the SDR spectrum. Center the signal before recording.'
+                                )
+                                : t('recording.fullBandwidthHelp', 'Records the full SDR spectrum.')}
+                        </Typography>
+                    </FormControl>
+
+                    <Stack direction="row" spacing={1}>
+                        <TextField
+                            label={t('recording.centerFrequency', 'Recording Centre (MHz)')}
+                            value={localRecordingCenterMHz}
+                            onFocus={() => { isRecordingCenterFieldFocused.current = true; }}
+                            onChange={handleRecordingCenterFrequencyChange}
+                            onBlur={normalizeRecordingCenterFrequency}
+                            type="number"
+                            disabled={!recordingBandSelectionEnabled || isRecording}
+                            inputProps={{ step: 0.000001 }}
+                            size="small"
+                            fullWidth
+                        />
+                        <FormControl size="small" sx={{ minWidth: 130 }} disabled={!recordingBandSelectionEnabled || isRecording}>
+                            <InputLabel id="recording-band-step-label">
+                                {t('recording.dragStep', 'Drag Step')}
+                            </InputLabel>
+                            <Select
+                                labelId="recording-band-step-label"
+                                value={recordingBandDragStepHz}
+                                label={t('recording.dragStep', 'Drag Step')}
+                                onChange={(event) => onRecordingBandDragStepChange(Number(event.target.value))}
+                            >
+                                {RECORDING_BAND_DRAG_STEPS.map((stepHz) => (
+                                    <MenuItem key={stepHz} value={stepHz}>
+                                        {stepHz >= 1000 ? `${stepHz / 1000} kHz` : `${stepHz} Hz`}
+                                    </MenuItem>
+                                ))}
+                            </Select>
+                        </FormControl>
+                    </Stack>
+
+                    <FormControl fullWidth size="small" disabled={isRecording}>
+                        <InputLabel id="recording-storage-format-label">
+                            {t('recording.storageFormat', 'IQ Storage Format')}
+                        </InputLabel>
+                        <Select
+                            labelId="recording-storage-format-label"
+                            value={storageFormat}
+                            label={t('recording.storageFormat', 'IQ Storage Format')}
+                            onChange={(event) => onStorageFormatChange(event.target.value)}
+                        >
+                            <MenuItem value="cf32_le">
+                                {t('recording.storageFormatFloat', '32-bit float IQ (cf32_le)')}
+                            </MenuItem>
+                            <MenuItem value="ci16_le">
+                                {t('recording.storageFormatInt16', '16-bit signed IQ (ci16_le)')}
+                            </MenuItem>
+                        </Select>
+                        {storageFormat === 'cf32_le' ? (
+                            <Typography variant="caption" color="text.secondary" sx={{ mt: 0.5 }}>
+                                {t('recording.storageFormatFloatHelp', 'Lossless, full-precision IQ. Uses twice the disk space of ci16_le.')}
+                            </Typography>
+                        ) : (
+                            <Typography variant="caption" color="text.secondary" sx={{ mt: 0.5 }}>
+                                {t('recording.storageFormatInt16Help', '50% smaller. Lossy only if exceptionally strong samples clip.')}
+                            </Typography>
+                        )}
+                    </FormControl>
+
                     {/* Disk Space Progress Bar */}
                     {diskUsage.total > 0 && (
                         <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5 }}>
@@ -225,7 +391,18 @@ const RecordingAccordion = ({
                     )}
 
                     <Stack direction="row" spacing={1}>
-                        <Button
+                        <CapsButton
+                            variant={recordingBandSelectionEnabled ? 'contained' : 'outlined'}
+                            color={recordingBandSelectionEnabled ? 'warning' : 'primary'}
+                            onClick={onRecordingBandSelectionToggle}
+                            disabled={isRecording}
+                            fullWidth
+                        >
+                            {recordingBandSelectionEnabled
+                                ? t('recording.disableBandSelection', 'DISABLE')
+                                : t('recording.enableBandSelection', 'ENABLE')}
+                        </CapsButton>
+                        <CapsButton
                             variant="contained"
                             color="error"
                             startIcon={<FiberManualRecordIcon />}
@@ -233,9 +410,9 @@ const RecordingAccordion = ({
                             disabled={!canStartRecording}
                             fullWidth
                         >
-                            {t('recording.start', 'RECORD')}
-                        </Button>
-                        <Button
+                            {t('recording.start', 'REC')}
+                        </CapsButton>
+                        <CapsButton
                             variant="outlined"
                             color="inherit"
                             startIcon={<StopIcon />}
@@ -244,7 +421,7 @@ const RecordingAccordion = ({
                             fullWidth
                         >
                             {t('recording.stop', 'Stop')}
-                        </Button>
+                        </CapsButton>
                     </Stack>
                 </Box>
             </AccordionDetails>
@@ -265,7 +442,18 @@ function areRecordingAccordionPropsEqual(prevProps, nextProps) {
         prevProps.onStopRecording === nextProps.onStopRecording &&
         prevProps.isStreaming === nextProps.isStreaming &&
         prevProps.selectedSDRId === nextProps.selectedSDRId &&
-        prevProps.centerFrequency === nextProps.centerFrequency
+        prevProps.centerFrequency === nextProps.centerFrequency &&
+        prevProps.sampleRate === nextProps.sampleRate &&
+        prevProps.decimationFactor === nextProps.decimationFactor &&
+        prevProps.onDecimationFactorChange === nextProps.onDecimationFactorChange &&
+        prevProps.recordingBandSelectionEnabled === nextProps.recordingBandSelectionEnabled &&
+        prevProps.onRecordingBandSelectionToggle === nextProps.onRecordingBandSelectionToggle &&
+        prevProps.recordingBandCenterOffsetHz === nextProps.recordingBandCenterOffsetHz &&
+        prevProps.onRecordingBandCenterFrequencyChange === nextProps.onRecordingBandCenterFrequencyChange &&
+        prevProps.recordingBandDragStepHz === nextProps.recordingBandDragStepHz &&
+        prevProps.onRecordingBandDragStepChange === nextProps.onRecordingBandDragStepChange &&
+        prevProps.storageFormat === nextProps.storageFormat &&
+        prevProps.onStorageFormatChange === nextProps.onStorageFormatChange
     );
 }
 

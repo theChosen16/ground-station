@@ -20,6 +20,7 @@ Unit tests for transmitter CRUD operations.
 import uuid
 
 import pytest
+from sqlalchemy import update
 
 from crud.satellites import add_satellite
 from crud.transmitters import (
@@ -29,10 +30,12 @@ from crud.transmitters import (
     fetch_transmitter,
     fetch_transmitters_for_satellite,
 )
+from db.models import Transmitters
 
 # TLE templates for testing
 TLE1_TEMPLATE = "1 {norad:05d}U 00000A   21001.00000000  .00000000  00000-0  00000-0 0  9990"
 TLE2_TEMPLATE = "2 {norad:05d}  51.0000 000.0000 0000000   0.0000   0.0000 15.00000000000000"
+SHORT_ID_ALPHABET = set("23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
 
 
 @pytest.mark.asyncio
@@ -82,6 +85,8 @@ class TestTransmittersCRUD:
         assert result["data"]["uplink_low"] == 145800000
         assert result["data"]["downlink_low"] == 437800000
         assert "id" in result["data"]
+        assert len(result["data"]["id"]) == 22
+        assert set(result["data"]["id"]).issubset(SHORT_ID_ALPHABET)
         assert "added" in result["data"]
 
     async def test_add_transmitter_with_dash_values(self, db_session):
@@ -205,7 +210,14 @@ class TestTransmittersCRUD:
             },
         )
 
-        transmitter_id_str = add_result["data"]["id"]
+        transmitter_id_short = add_result["data"]["id"]
+        transmitter_id_str = str(uuid.uuid4())
+        await db_session.execute(
+            update(Transmitters)
+            .where(Transmitters.id == transmitter_id_short)
+            .values(id=transmitter_id_str)
+        )
+        await db_session.commit()
         transmitter_id_uuid = uuid.UUID(transmitter_id_str)
 
         # Fetch by UUID (should convert to string)
@@ -725,3 +737,48 @@ class TestTransmittersCRUD:
 
         assert result["success"] is True
         assert result["data"]["itu_notification"] == {"urls": []}
+
+
+@pytest.mark.asyncio
+async def test_lora_config_can_be_edited_and_is_validated(db_session):
+    await add_satellite(
+        db_session,
+        {
+            "name": "LoRa Satellite",
+            "sat_id": "LORA-001",
+            "norad_id": 44001,
+            "status": "alive",
+            "is_frequency_violator": False,
+            "tle1": TLE1_TEMPLATE.format(norad=44001),
+            "tle2": TLE2_TEMPLATE.format(norad=44001),
+        },
+    )
+    profile = {"sf": 10, "bw": 250000, "cr": 5, "sync_word": [18], "ldro_mode": 1}
+    added = await add_transmitter(
+        db_session,
+        {
+            "description": "LoRa profile",
+            "satelliteId": 44001,
+            "alive": True,
+            "status": "active",
+            "type": "Transmitter",
+            "downlinkLow": 436701300,
+            "mode": "LoRa",
+            "lora_config": profile,
+        },
+    )
+    assert added["success"] is True
+    transmitter_id = added["data"]["id"]
+    assert added["data"]["lora_config"] == {**profile, "cr": 1}
+
+    edited = await edit_transmitter(
+        db_session, {"id": transmitter_id, "lora_config": {"sf": 9, "bw": 125000}}
+    )
+    assert edited["success"] is True
+    fetched = await fetch_transmitters_for_satellite(db_session, 44001)
+    assert fetched["data"][0]["lora_config"] == {"sf": 9, "bw": 125000}
+
+    invalid = await edit_transmitter(db_session, {"id": transmitter_id, "lora_config": {"sf": 6}})
+    assert invalid["success"] is False
+    fetched_again = await fetch_transmitters_for_satellite(db_session, 44001)
+    assert fetched_again["data"][0]["lora_config"] == {"sf": 9, "bw": 125000}

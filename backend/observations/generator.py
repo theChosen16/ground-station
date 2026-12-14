@@ -36,7 +36,11 @@ from crud.scheduledobservations import (
     edit_scheduled_observation,
 )
 from db.models import ScheduledObservations
-from observations.conflicts import find_any_time_conflict, find_overlapping_observation
+from observations.conflicts import (
+    find_any_time_conflict,
+    find_overlapping_observation,
+    should_update_observation,
+)
 from observations.constants import (
     CONFLICT_STRATEGY_FORCE,
     CONFLICT_STRATEGY_PRIORITY,
@@ -227,6 +231,9 @@ async def generate_observations_for_monitored_satellites(
                 }
             monitored_sats = result["data"] or []
 
+        # Targeted generation must respect the same enabled flag as background generation.
+        monitored_sats = [mon_sat for mon_sat in monitored_sats if mon_sat.get("enabled", True)]
+
         if not monitored_sats:
             return {
                 "success": True,
@@ -400,9 +407,12 @@ async def _generate_observations_for_satellite(
     # Process each pass
     for pass_data in valid_passes:
         try:
-            # Add TLE to pass_data for elevation calculations
+            # Carry the canonical orbit into derived pass data. TLE remains an
+            # optional compatibility cache for five-digit catalogue entries.
             pass_data["tle1"] = satellite_propagation_input.tle1
             pass_data["tle2"] = satellite_propagation_input.tle2
+            pass_data["orbit_format"] = satellite_data.get("orbit_format")
+            pass_data["orbit_payload"] = satellite_data.get("orbit_payload")
 
             event_start = datetime.fromisoformat(pass_data["event_start"].replace("Z", "+00:00"))
             event_end = datetime.fromisoformat(pass_data["event_end"].replace("Z", "+00:00"))
@@ -413,11 +423,13 @@ async def _generate_observations_for_satellite(
             )
 
             if existing:
-                # Always update auto-generated observations from monitored satellites
-                # This ensures they get the latest tasks, SDR config, etc.
-                if not dry_run:
-                    await _update_observation(session, existing, monitored_sat, pass_data)
-                stats["updated"] += 1
+                # Preserve observations that have started or reached a terminal state.
+                if should_update_observation(existing):
+                    if not dry_run:
+                        await _update_observation(session, existing, monitored_sat, pass_data)
+                    stats["updated"] += 1
+                else:
+                    stats["skipped"] += 1
             else:
                 # Calculate task times for this pass to use in conflict detection
                 task_start_elevation = monitored_sat.get("task_start_elevation", 10)
@@ -425,13 +437,8 @@ async def _generate_observations_for_satellite(
                 task_end_time = None
 
                 if task_start_elevation > 0:
-                    pass_propagation_input = get_propagation_input(
-                        pass_data, central_body=CentralBody.EARTH
-                    )
-                    satellite_tle = {
-                        "tle1": pass_propagation_input.tle1,
-                        "tle2": pass_propagation_input.tle2,
-                    }
+                    get_propagation_input(pass_data, central_body=CentralBody.EARTH)
+                    satellite_tle = dict(pass_data)
                     location_result = await crud_locations.fetch_all_locations(session)
                     if (
                         location_result
@@ -457,6 +464,17 @@ async def _generate_observations_for_satellite(
                     task_start_time = event_start
                 if not task_end_time:
                     task_end_time = event_end
+
+                # Predictions include the pass currently above the horizon.
+                # A past task start would create only a stop job, which could
+                # report success without ever starting the observation.
+                if task_start_time <= datetime.now(timezone.utc):
+                    logger.info(
+                        "Skipping %s pass because its task start has already passed",
+                        satellite_data["name"],
+                    )
+                    stats["skipped"] += 1
+                    continue
 
                 # Force strategy bypasses conflict resolution and always schedules.
                 if CONFLICT_RESOLUTION_STRATEGY == CONFLICT_STRATEGY_FORCE:
@@ -497,8 +515,17 @@ async def _generate_observations_for_satellite(
                     continue
 
                 new_elevation = pass_data["peak_altitude"]
+                # Replacing an active observation would orphan its tracker,
+                # SDR session and stop job. Preserve the whole group if any
+                # blocker has started, including during startup before RUNNING.
+                replacement_allowed = all(
+                    should_update_observation(obs) for obs, _ in blocking_observations
+                )
                 strategy_action = "keep_existing"
-                if CONFLICT_RESOLUTION_STRATEGY == CONFLICT_STRATEGY_PRIORITY:
+                if (
+                    replacement_allowed
+                    and CONFLICT_RESOLUTION_STRATEGY == CONFLICT_STRATEGY_PRIORITY
+                ):
                     max_existing_elevation = max(
                         obs.pass_config.get("peak_altitude", 0) for obs, _ in blocking_observations
                     )
@@ -515,6 +542,10 @@ async def _generate_observations_for_satellite(
                     if user_action in {"keep_existing", "replace_blockers"}
                     else strategy_action
                 )
+                # A preview choice can become stale before confirmation; user
+                # overrides must respect the same lifecycle boundary.
+                if not replacement_allowed:
+                    effective_action = "keep_existing"
 
                 blockers_preview = []
                 for conflicting_obs, reasons in blocking_observations:
@@ -550,6 +581,7 @@ async def _generate_observations_for_satellite(
                             "strategy_action": strategy_action,
                             "user_action": user_action,
                             "effective_action": effective_action,
+                            "replacement_allowed": replacement_allowed,
                         }
                     )
                     if effective_action == "replace_blockers":
@@ -566,7 +598,17 @@ async def _generate_observations_for_satellite(
                         satellite_data["name"],
                         new_elevation,
                     )
-                    await delete_scheduled_observations(session, blocking_ids)
+                    delete_result = await delete_scheduled_observations(
+                        session, blocking_ids, only_future_scheduled=True
+                    )
+                    if not delete_result["success"]:
+                        logger.warning(
+                            "Skipping %s replacement: %s",
+                            satellite_data["name"],
+                            delete_result.get("error"),
+                        )
+                        stats["skipped"] += 1
+                        continue
                     await _create_observation(session, monitored_sat, pass_data)
                     stats["generated"] += 1
                 else:
@@ -630,13 +672,8 @@ async def _create_observation(session: AsyncSession, monitored_sat: dict, pass_d
     if task_start_elevation > 0:
         # Get satellite TLE
         try:
-            pass_propagation_input = get_propagation_input(
-                pass_data, central_body=CentralBody.EARTH
-            )
-            satellite_tle = {
-                "tle1": pass_propagation_input.tle1,
-                "tle2": pass_propagation_input.tle2,
-            }
+            get_propagation_input(pass_data, central_body=CentralBody.EARTH)
+            satellite_tle = dict(pass_data)
         except OrbitServiceError as e:
             logger.warning(
                 "Skipping elevation crossing calculation for %s: %s", satellite["name"], e
@@ -733,13 +770,8 @@ async def _update_observation(
     if task_start_elevation > 0:
         # Get satellite TLE
         try:
-            pass_propagation_input = get_propagation_input(
-                pass_data, central_body=CentralBody.EARTH
-            )
-            satellite_tle = {
-                "tle1": pass_propagation_input.tle1,
-                "tle2": pass_propagation_input.tle2,
-            }
+            get_propagation_input(pass_data, central_body=CentralBody.EARTH)
+            satellite_tle = dict(pass_data)
         except OrbitServiceError as e:
             logger.warning(
                 "Skipping elevation crossing calculation for %s: %s", satellite["name"], e
@@ -780,7 +812,7 @@ async def _update_observation(
         "id": existing_obs.id,
         "name": obs_name,
         "enabled": True,
-        "status": STATUS_SCHEDULED,  # Reset status to scheduled
+        "status": existing_obs.status,
         "satellite": satellite,
         "pass": {
             "event_start": pass_data["event_start"],

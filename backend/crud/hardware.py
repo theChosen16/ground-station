@@ -13,18 +13,24 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+import math
 import traceback
 import uuid
 from datetime import datetime, timezone
-from typing import List, Optional, Union
+from typing import Any, List, Optional, Union
 
 from sqlalchemy import delete, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.common import logger, serialize_object
-from db.models import Cameras, Rigs, Rotators, SDRs
+from db.models import Cameras, ContinuousObservations, Rigs, Rotators, SDRs
+from hardware.synthetic import SYNTHETIC_SDR_ID, synthetic_device
 
-VALID_AZIMUTH_MODES = {"0_360", "-180_180"}
+VALID_AZIMUTH_MODES = {"0_360", "-180_180", "0_450"}
+SUPPORTED_CAMERA_TYPES = {"hls", "mjpeg"}
+MAX_ANTENNA_LABEL_LENGTH = 64
+DEFAULT_TRACKING_LEAD_SECONDS = 2.0
+MAX_TRACKING_LEAD_SECONDS = 10.0
 
 
 def _normalize_optional_float(value):
@@ -33,6 +39,68 @@ def _normalize_optional_float(value):
     if isinstance(value, str) and value.strip() == "":
         return None
     return float(value)
+
+
+def _normalize_tracking_lead_seconds(value: Any) -> float:
+    """Validate the persisted satellite pointing lead for a rotator."""
+    normalized = float(value)
+    if not math.isfinite(normalized) or not 0 <= normalized <= MAX_TRACKING_LEAD_SECONDS:
+        raise ValueError(
+            f"tracking_lead_seconds must be between 0 and {MAX_TRACKING_LEAD_SECONDS:g}"
+        )
+    return normalized
+
+
+def _normalize_camera_type(value: object) -> str:
+    """Normalize and validate supported camera stream types."""
+    normalized = str(value or "").strip().lower()
+    if normalized not in SUPPORTED_CAMERA_TYPES:
+        supported = ", ".join(sorted(SUPPORTED_CAMERA_TYPES))
+        raise ValueError(f"camera type must be one of: {supported}")
+    return normalized
+
+
+def _normalize_stream_protocol(value: object) -> str:
+    """Older SDR definitions omit transport and keep SoapyRemote's UDP default."""
+    protocol = "udp" if value is None else str(value).strip().lower()
+    if protocol not in ("udp", "tcp"):
+        raise ValueError("stream_protocol must be 'udp' or 'tcp'")
+    return protocol
+
+
+def _normalize_antenna_labels(value: object) -> dict:
+    """
+    Normalize persisted user antenna labels.
+
+    Stored shape (empty labels are allowed and preserved):
+      {
+        "rx": {"<internal_port_name>": "<user_label>"},
+        "tx": {"<internal_port_name>": "<user_label>"}
+      }
+    """
+    if not isinstance(value, dict):
+        return {}
+
+    normalized: dict = {}
+    for direction in ("rx", "tx"):
+        direction_labels = value.get(direction)
+        if not isinstance(direction_labels, dict):
+            continue
+
+        cleaned_labels = {}
+        for internal_name, user_label in direction_labels.items():
+            port_name = str(internal_name).strip()
+            if not port_name:
+                continue
+
+            # Keep empty labels so the persisted payload can represent all known ports.
+            label = "" if user_label is None else str(user_label)
+            cleaned_labels[port_name] = label[:MAX_ANTENNA_LABEL_LENGTH]
+
+        if cleaned_labels:
+            normalized[direction] = cleaned_labels
+
+    return normalized
 
 
 async def fetch_rotators(
@@ -72,12 +140,18 @@ async def add_rotator(session: AsyncSession, data: dict) -> dict:
     """
     try:
         azimuth_mode = data.get("azimuth_mode", "0_360")
-        assert azimuth_mode in VALID_AZIMUTH_MODES, "azimuth_mode must be 0_360 or -180_180"
+        if azimuth_mode not in VALID_AZIMUTH_MODES:
+            raise ValueError("azimuth_mode must be one of: 0_360, -180_180, 0_450")
         parkaz = _normalize_optional_float(data.get("parkaz"))
         parkel = _normalize_optional_float(data.get("parkel"))
-        assert (parkaz is None) == (
-            parkel is None
-        ), "parkaz and parkel must either both be set or both be null"
+        if (parkaz is None) != (parkel is None):
+            raise ValueError("parkaz and parkel must either both be set or both be null")
+        tracking_lead_seconds = _normalize_tracking_lead_seconds(
+            data.get("tracking_lead_seconds", DEFAULT_TRACKING_LEAD_SECONDS)
+        )
+        stop_supported = data.get("stop_supported", True)
+        if not isinstance(stop_supported, bool):
+            raise ValueError("stop_supported must be a boolean")
 
         new_id = uuid.uuid4()
         now = datetime.now(timezone.utc)
@@ -97,6 +171,8 @@ async def add_rotator(session: AsyncSession, data: dict) -> dict:
                 parkel=parkel,
                 aztolerance=data.get("aztolerance", 2.0),
                 eltolerance=data.get("eltolerance", 2.0),
+                tracking_lead_seconds=tracking_lead_seconds,
+                stop_supported=stop_supported,
                 added=now,
                 updated=now,
             )
@@ -128,12 +204,19 @@ async def edit_rotator(session: AsyncSession, data: dict) -> dict:
 
         if "azimuth_mode" in data:
             azimuth_mode = data["azimuth_mode"]
-            assert azimuth_mode in VALID_AZIMUTH_MODES, "azimuth_mode must be 0_360 or -180_180"
+            if azimuth_mode not in VALID_AZIMUTH_MODES:
+                raise ValueError("azimuth_mode must be one of: 0_360, -180_180, 0_450")
 
         if "parkaz" in data:
             data["parkaz"] = _normalize_optional_float(data.get("parkaz"))
         if "parkel" in data:
             data["parkel"] = _normalize_optional_float(data.get("parkel"))
+        if "tracking_lead_seconds" in data:
+            data["tracking_lead_seconds"] = _normalize_tracking_lead_seconds(
+                data["tracking_lead_seconds"]
+            )
+        if "stop_supported" in data and not isinstance(data["stop_supported"], bool):
+            raise ValueError("stop_supported must be a boolean")
 
         data.pop("updated", None)
         data.pop("added", None)
@@ -147,9 +230,8 @@ async def edit_rotator(session: AsyncSession, data: dict) -> dict:
 
         effective_parkaz = data["parkaz"] if "parkaz" in data else rotator.parkaz
         effective_parkel = data["parkel"] if "parkel" in data else rotator.parkel
-        assert (effective_parkaz is None) == (
-            effective_parkel is None
-        ), "parkaz and parkel must either both be set or both be null"
+        if (effective_parkaz is None) != (effective_parkel is None):
+            raise ValueError("parkaz and parkel must either both be set or both be null")
 
         # Add updated timestamp
         data["updated"] = datetime.now(timezone.utc)
@@ -229,30 +311,28 @@ async def add_rig(session: AsyncSession, data: dict) -> dict:
     Create and add a new rig record.
     """
     try:
-        assert data.get("name", "") != "", "name is required"
-        assert data.get("host", "") != "", "host is required"
-        assert data.get("port", "") != "", "port is required"
-        assert data.get("radiotype", "") != "", "radiotype is required"
+        if data.get("name", "") == "":
+            raise ValueError("name is required")
+        if data.get("host", "") == "":
+            raise ValueError("host is required")
+        if data.get("port", "") == "":
+            raise ValueError("port is required")
+        if data.get("radiotype", "") == "":
+            raise ValueError("radiotype is required")
         vfotype = data.get("vfotype", 0)
         radio_mode = data.get("radio_mode", "duplex")
-        assert radio_mode in {
-            "monitor",
-            "uplink_only",
-            "simplex",
-            "duplex",
-            "ptt_guarded",
-        }, "radio_mode must be monitor, uplink_only, simplex, duplex, or ptt_guarded"
+        if radio_mode not in {"monitor", "uplink_only", "simplex", "duplex", "ptt_guarded"}:
+            raise ValueError(
+                "radio_mode must be monitor, uplink_only, simplex, duplex, or ptt_guarded"
+            )
         tx_control_mode = data.get("tx_control_mode", "auto")
-        assert tx_control_mode in {
-            "auto",
-            "vfo_switch",
-            "split_tx_cmd",
-            "vfo_explicit",
-        }, "tx_control_mode must be auto, vfo_switch, split_tx_cmd, or vfo_explicit"
+        if tx_control_mode not in {"auto", "vfo_switch", "split_tx_cmd", "vfo_explicit"}:
+            raise ValueError(
+                "tx_control_mode must be auto, vfo_switch, split_tx_cmd, or vfo_explicit"
+            )
         retune_interval_ms = int(data.get("retune_interval_ms", 2000))
-        assert (
-            100 <= retune_interval_ms <= 60000
-        ), "retune_interval_ms must be between 100 and 60000"
+        if retune_interval_ms < 100 or retune_interval_ms > 60000:
+            raise ValueError("retune_interval_ms must be between 100 and 60000")
         follow_downlink_tuning = bool(data.get("follow_downlink_tuning", False))
 
         new_id = uuid.uuid4()
@@ -415,6 +495,7 @@ async def add_camera(session: AsyncSession, data: dict) -> dict:
     Create and add a new camera record.
     """
     try:
+        camera_type = _normalize_camera_type(data.get("type", "mjpeg"))
         new_id = uuid.uuid4()
         now = datetime.now(timezone.utc)
         stmt = (
@@ -423,7 +504,7 @@ async def add_camera(session: AsyncSession, data: dict) -> dict:
                 id=new_id,
                 name=data["name"],
                 url=data.get("url", ""),
-                type=data.get("type", "webrtc"),
+                type=camera_type,
                 added=now,
                 updated=now,
             )
@@ -447,6 +528,7 @@ async def edit_camera(session: AsyncSession, data: dict) -> dict:
     Edit an existing camera record by updating provided fields.
     """
     try:
+        data = dict(data or {})
         # Extract camera_id from data
         camera_id = data.pop("id", None)
         camera_id = uuid.UUID(camera_id)
@@ -463,6 +545,9 @@ async def edit_camera(session: AsyncSession, data: dict) -> dict:
         camera = result.scalar_one_or_none()
         if not camera:
             return {"success": False, "error": f"Camera with id {camera_id} not found."}
+
+        if "type" in data:
+            data["type"] = _normalize_camera_type(data["type"])
 
         # Add updated timestamp
         data["updated"] = datetime.now(timezone.utc)
@@ -555,6 +640,9 @@ async def fetch_sdr(session: AsyncSession, sdr_id: Optional[Union[uuid.UUID, str
         exception occurred.
     :rtype: dict
     """
+    # The synthetic receiver has a stable identity without a saved hardware row.
+    if sdr_id == SYNTHETIC_SDR_ID:
+        return {"success": True, "data": synthetic_device(), "error": None}
     try:
         if sdr_id == "none":
             return {"success": False, "data": None, "error": "'none' was given as sdr_id"}
@@ -601,6 +689,8 @@ async def add_sdr(session: AsyncSession, data: dict) -> dict:
     :rtype: dict
     """
     try:
+        data = dict(data)
+
         # Name is always required
         if "name" not in data or data["name"] is None:
             raise AssertionError("Field 'name' is required")
@@ -617,6 +707,9 @@ async def add_sdr(session: AsyncSession, data: dict) -> dict:
                     raise AssertionError("Field 'host' is required for TCP type SDRs")
                 if "port" not in data or data["port"] is None:
                     raise AssertionError("Field 'port' is required for TCP type SDRs")
+
+        data["antenna_labels"] = _normalize_antenna_labels(data.get("antenna_labels"))
+        data["stream_protocol"] = _normalize_stream_protocol(data.get("stream_protocol"))
 
         new_sdr = SDRs(**{key: value for key, value in data.items() if hasattr(SDRs, key)})
 
@@ -653,6 +746,8 @@ async def edit_sdr(session: AsyncSession, data: dict) -> dict:
     :rtype: dict
     """
     try:
+        data = dict(data)
+
         # Get sdr_id from data and convert to UUID if necessary
         sdr_id = data.pop("id")
         if isinstance(sdr_id, str):
@@ -660,6 +755,8 @@ async def edit_sdr(session: AsyncSession, data: dict) -> dict:
 
         data.pop("updated", None)
         data.pop("added", None)
+        if "antenna_labels" in data:
+            data["antenna_labels"] = _normalize_antenna_labels(data.get("antenna_labels"))
 
         # Get the existing SDR
         stmt = select(SDRs).filter(SDRs.id == sdr_id)
@@ -668,6 +765,9 @@ async def edit_sdr(session: AsyncSession, data: dict) -> dict:
 
         if not sdr:
             return {"success": False, "error": f"SDR with id {sdr_id} not found"}
+
+        if "stream_protocol" in data:
+            data["stream_protocol"] = _normalize_stream_protocol(data["stream_protocol"])
 
         # Update fields dynamically from the input data
         for key, value in data.items():
@@ -716,6 +816,18 @@ async def delete_sdrs(session: AsyncSession, sdr_ids: List[Union[str, uuid.UUID]
 
         if not sdrs:
             return {"success": False, "error": "No SDRs with the provided IDs were found"}
+
+        # Definitions retain a real receiver reference, including when not running.
+        referenced = await session.scalar(
+            select(ContinuousObservations.id)
+            .where(ContinuousObservations.sdr_id.in_(sdr_ids))
+            .limit(1)
+        )
+        if referenced:
+            return {
+                "success": False,
+                "error": "This SDR is used by a continuous observation. Change or delete that definition first.",
+            }
 
         # Delete the SDRs
         stmt = delete(SDRs).where(SDRs.id.in_(sdr_ids))

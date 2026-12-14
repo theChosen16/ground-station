@@ -32,14 +32,20 @@ import os
 import queue
 import threading
 import time
+import uuid
 from abc import ABC, abstractmethod
 from asyncio import Task
 from concurrent.futures import Future
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, TextIO
 
 import numpy as np
+from langdetect import DetectorFactory, LangDetectException, detect_langs
 from scipy import signal
+
+from handlers.entities.filebrowser import emit_file_browser_state
+
+DetectorFactory.seed = 0
 
 # Configure logging
 logger = logging.getLogger("transcription")
@@ -66,6 +72,8 @@ class TranscriptionWorker(ABC, threading.Thread):
         provider_name: str = "unknown",
         satellite: Optional[Dict[str, Any]] = None,
         transmitter: Optional[Dict[str, Any]] = None,
+        output_dir: Optional[str] = None,
+        translation_backend: str = "google",
     ):
         """
         Initialize the transcription worker.
@@ -97,12 +105,22 @@ class TranscriptionWorker(ABC, threading.Thread):
         # VFO-specific settings (immutable after creation)
         self.session_id = session_id
         self.vfo_number = vfo_number
+        # Status events from a replaced worker may arrive after its successor starts.
+        self.decoder_id = f"transcription_{session_id}_{vfo_number}_{uuid.uuid4().hex}"
+        self.worker_started_at = time.time()
         self.language = language
         self.translate_to = translate_to
+        self.translation_backend = translation_backend
+        self._last_translation_error = 0.0
+        self._source_language_sample = ""
+        self._last_detected_language: Optional[str] = None
 
         # Satellite and transmitter metadata
         self.satellite = satellite
         self.transmitter = transmitter
+        # Scheduled observations pass their bundle's transcriptions directory here.
+        # Manual sessions intentionally retain the established shared location.
+        self.output_dir = output_dir
 
         # Audio buffer for this VFO (stores dicts with audio data and type)
         self.audio_buffer: List[Dict[str, Any]] = []
@@ -112,6 +130,8 @@ class TranscriptionWorker(ABC, threading.Thread):
         self.input_sample_rate = 44100  # Input from demodulators
         self.target_sample_rate = 16000  # Most APIs prefer 16kHz
         self.silence_threshold = 0.001  # RMS threshold for silence detection
+        self.requires_api_key = True
+        self.uses_receiver = True
 
         # Connection state
         self.connected: bool = False
@@ -254,10 +274,12 @@ class TranscriptionWorker(ABC, threading.Thread):
             return
 
         try:
-            # Get the backend directory
-            current_dir = os.path.dirname(os.path.abspath(__file__))
-            backend_dir = os.path.dirname(current_dir)
-            transcriptions_dir = os.path.join(backend_dir, "data", "transcriptions")
+            if self.output_dir:
+                transcriptions_dir = self.output_dir
+            else:
+                current_dir = os.path.dirname(os.path.abspath(__file__))
+                backend_dir = os.path.dirname(current_dir)
+                transcriptions_dir = os.path.join(backend_dir, "data", "transcriptions")
 
             # Ensure directory exists
             os.makedirs(transcriptions_dir, exist_ok=True)
@@ -295,7 +317,8 @@ class TranscriptionWorker(ABC, threading.Thread):
                 f"# Transmitter Frequency: {transmitter_freq} Hz\n"
                 f"# Language: {self.language}\n"
                 f"# Translate To: {self.translate_to}\n"
-                f"# Started: {datetime.now().isoformat()}\n"
+                f"# Translation Backend: {self.translation_backend}\n"
+                f"# Started: {datetime.now(timezone.utc).isoformat()}\n"
                 f"#\n"
                 f"# Format: [HH:MM:SS] transcribed text (up to 20 words per line)\n"
                 f"#\n\n"
@@ -305,11 +328,29 @@ class TranscriptionWorker(ABC, threading.Thread):
 
             self.transcription_file_created = True
             logger.info(f"Transcription file created: {self.transcription_file_path}")
+            self._notify_library_file_created()
 
         except Exception as e:
             logger.error(f"Failed to create transcription file: {e}", exc_info=True)
             self.transcription_file = None
             self.transcription_file_path = None
+
+    def _notify_library_file_created(self) -> None:
+        """Refresh library listings when lazy transcription output first exists."""
+        if not self.sio or not self.loop or self.loop.is_closed():
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(
+                emit_file_browser_state(
+                    self.sio,
+                    {"action": "transcription-file-created"},
+                    logger,
+                ),
+                self.loop,
+            )
+        except RuntimeError:
+            # Shutdown can close the main loop while this worker is finishing.
+            logger.debug("Could not announce transcription file creation during shutdown")
 
     def _write_to_file(self, text: str, timestamp: Optional[float] = None, is_final: bool = True):
         """
@@ -492,23 +533,8 @@ class TranscriptionWorker(ABC, threading.Thread):
                     # Check if audio has sufficient energy (not just silence)
                     rms = np.sqrt(np.mean(concatenated**2))
 
-                    if rms >= self.silence_threshold:
-                        # Ensure audio is mono float32
-                        audio_array = np.array(concatenated, dtype=np.float32)
-                        audio_payload = self._prepare_audio_payload(audio_array)
-
-                        # Clear buffer
-                        self.audio_buffer = []
-
-                        # Stream to provider
-                        if self.provider_loop:
-                            asyncio.run_coroutine_threadsafe(
-                                self._stream_audio(audio_payload=audio_payload),
-                                self.provider_loop,
-                            )
-                    else:
-                        # Silence detected, clear buffer
-                        self.audio_buffer = []
+                    self.audio_buffer = []
+                    self._handle_audio_window(np.asarray(concatenated, dtype=np.float32), rms)
 
                 self.transcription_queue.task_done()
 
@@ -577,12 +603,25 @@ class TranscriptionWorker(ABC, threading.Thread):
                 cleanup_future = asyncio.run_coroutine_threadsafe(
                     self._cleanup_provider_resources(), self.provider_loop
                 )
-                cleanup_future.result(timeout=3.0)
+                cleanup_future.result(timeout=getattr(self, "cleanup_timeout_seconds", 3.0))
             except Exception:
                 pass
             self._stop_provider_loop()
 
+        # Provider cleanup may finish a final transcription after stop() was called.
+        self._close_transcription_file()
+        self._send_status_to_ui("closed")
         logger.info(f"{self.provider_name.capitalize()} transcription worker stopped")
+
+    def _handle_audio_window(self, audio_data: np.ndarray, rms: float):
+        """Handle a demodulated window; HTTP providers can group speech windows."""
+        if rms < self.silence_threshold:
+            return
+        payload = self._prepare_audio_payload(audio_data)
+        if self.provider_loop:
+            asyncio.run_coroutine_threadsafe(
+                self._stream_audio(audio_payload=payload), self.provider_loop
+            )
 
     def _send_status_to_ui(self, status: str):
         """
@@ -602,7 +641,8 @@ class TranscriptionWorker(ABC, threading.Thread):
                     "session_id": self.session_id,
                     "vfo": self.vfo_number,
                     "decoder_type": "transcription",
-                    "decoder_id": f"transcription_{self.session_id}_{self.vfo_number}",
+                    "decoder_id": self.decoder_id,
+                    "worker_started_at": self.worker_started_at,
                     "status": status,
                     "timestamp": time.time(),
                     "progress": None,
@@ -611,6 +651,7 @@ class TranscriptionWorker(ABC, threading.Thread):
                         "provider": self.provider_name,
                         "language": self.language,
                         "translate_to": self.translate_to,
+                        "translation_backend": self.translation_backend,
                         "audio_type": stats_copy["audio_type"],
                         "audio_chunks_in": stats_copy["audio_chunks_in"],
                         "audio_samples_in": stats_copy["audio_samples_in"],
@@ -717,8 +758,54 @@ class TranscriptionWorker(ABC, threading.Thread):
             room=self.session_id,
         )
 
+    async def _report_translation_failure(self) -> None:
+        """Surface failures without flooding the UI for each partial transcript."""
+        with self.stats_lock:
+            self.stats["errors"] += 1
+        now = time.monotonic()
+        if now - self._last_translation_error < 60:
+            return
+        self._last_translation_error = now
+        await self._safe_sio_emit(
+            "transcription-error",
+            {
+                "session_id": self.session_id,
+                "vfo_number": self.vfo_number,
+                "provider": self.provider_name,
+                "error_type": "translation_error",
+                "message": f"{self.translation_backend.capitalize()} translation failed; original transcript shown",
+                "details": "Check the translation service configuration and language pair.",
+                "timestamp": datetime.now().isoformat(),
+            },
+            room=self.session_id,
+        )
+
+    def _detect_source_language(self, text: str) -> Optional[str]:
+        """Infer auto-selected source language from a short rolling transcript window."""
+        if self.language != "auto":
+            return None
+
+        # Radio speech often arrives in tiny fragments. Keep recent original
+        # text so callsigns or single words do not drive the subtitle label.
+        self._source_language_sample = f"{self._source_language_sample} {text}".strip()[-500:]
+        if sum(char.isalpha() for char in self._source_language_sample) < 20:
+            return self._last_detected_language
+
+        try:
+            candidates = detect_langs(self._source_language_sample)
+        except LangDetectException:
+            return self._last_detected_language
+        if candidates and candidates[0].prob >= 0.9:
+            self._last_detected_language = str(candidates[0].lang)
+        return self._last_detected_language
+
     async def _emit_transcription(
-        self, text: str, language: str, is_final: bool, confidence: Optional[float] = None
+        self,
+        text: str,
+        language: str,
+        is_final: bool,
+        confidence: Optional[float] = None,
+        detected_language: Optional[str] = None,
     ):
         """
         Emit transcription result to UI.
@@ -728,6 +815,7 @@ class TranscriptionWorker(ABC, threading.Thread):
             language: Detected/configured language code
             is_final: Whether this is a final or partial transcription
             confidence: Optional confidence score (0.0 to 1.0)
+            detected_language: Language inferred from original transcript text
         """
         transcription_data = {
             "text": text,
@@ -740,6 +828,8 @@ class TranscriptionWorker(ABC, threading.Thread):
 
         if confidence is not None:
             transcription_data["confidence"] = confidence
+        if detected_language:
+            transcription_data["detected_language"] = detected_language
 
         # Log based on completeness
         log_type = "final" if is_final else "partial"
@@ -760,6 +850,8 @@ class TranscriptionWorker(ABC, threading.Thread):
         logger.info(f"Stopping {self.provider_name} transcription worker...")
         self.running = False
 
+    def _close_transcription_file(self):
+        """Flush and close the file after provider work has finished."""
         # Close transcription file
         if self.transcription_file:
             try:
@@ -778,7 +870,7 @@ class TranscriptionWorker(ABC, threading.Thread):
                         self.word_buffer = []
 
                 # Write footer with end time
-                footer = f"\n# Ended: {datetime.now().isoformat()}\n"
+                footer = f"\n# Ended: {datetime.now(timezone.utc).isoformat()}\n"
                 self.transcription_file.write(footer)
                 self.transcription_file.close()
                 logger.info(f"Transcription file closed: {self.transcription_file_path}")
@@ -786,9 +878,6 @@ class TranscriptionWorker(ABC, threading.Thread):
                 logger.error(f"Error closing transcription file: {e}")
             finally:
                 self.transcription_file = None
-
-        # Send final status to UI
-        self._send_status_to_ui("closed")
 
     # Abstract methods that must be implemented by subclasses
 
@@ -835,7 +924,7 @@ class TranscriptionWorker(ABC, threading.Thread):
         """
         try:
             # Check if API key is configured
-            if not self.api_key:
+            if self.requires_api_key and not self.api_key:
                 logger.debug(
                     f"No API key configured for {self.provider_name}, skipping transcription"
                 )
@@ -858,7 +947,11 @@ class TranscriptionWorker(ABC, threading.Thread):
                 await self._connect()
 
                 # Start receiver task if not already running
-                if self.connected and (self.receiver_task is None or self.receiver_task.done()):
+                if (
+                    self.connected
+                    and self.uses_receiver
+                    and (self.receiver_task is None or self.receiver_task.done())
+                ):
                     self.receiver_task = asyncio.create_task(self._receive_loop())
 
             # Send audio to provider

@@ -46,12 +46,6 @@ import { useDispatch, useSelector } from "react-redux";
 import { useSocket } from "../common/socket.jsx";
 import CloseIcon from '@mui/icons-material/Close';
 import AddCircleIcon from '@mui/icons-material/AddCircle';
-import LocationSearchingIcon from '@mui/icons-material/LocationSearching';
-import PauseIcon from '@mui/icons-material/Pause';
-import PlayArrowIcon from '@mui/icons-material/PlayArrow';
-import LocalParkingIcon from '@mui/icons-material/LocalParking';
-import WarningIcon from '@mui/icons-material/Warning';
-import ArrowDownwardIcon from '@mui/icons-material/ArrowDownward';
 import {
     setAvailableTransmitters,
     setRadioRig,
@@ -65,9 +59,13 @@ import SatelliteSearchAutocomplete from "./satellite-search.jsx";
 import { useTargetRotatorSelectionDialog } from "./use-target-rotator-selection-dialog.jsx";
 import { deleteTrackerInstance } from "./tracker-instances-slice.jsx";
 import { cancelRunningObservation } from "../scheduler/scheduler-slice.jsx";
-import { resolveTabHardwareLedStatus } from "../common/hardware-status.js";
+import {isHardwareTelemetryFresh, resolveAssignedHardwareId, resolveHardwareStatus} from "../common/hardware-status.js";
+import HardwareStatusIndicator from '../common/hardware-status-indicator.jsx';
+import { resolveTabLedPresentation } from "../common/hardware-status-presentation.jsx";
 import { fetchMonitoredCelestial } from "../celestial/monitored-slice.jsx";
 import { resolveTargetDisplayName } from './celestial-target-utils.js';
+import { useTranslation } from 'react-i18next';
+import CapsButton from '../common/capsbutton.jsx';
 
 const TARGET_SLOT_ID_PATTERN = /^target-(\d+)$/;
 const ADD_TARGET_TAB_VALUE = '__add-target__';
@@ -145,154 +143,30 @@ const deriveNextTrackerSlotId = (instances = []) => {
     return `target-${nextTargetNumber}`;
 };
 
-const resolveTabLedPresentation = ({ source, status, usedRigFallback }) => {
-    const bySource = {
-        rotator: {
-            none: {
-                label: 'No rotator',
-                bgColor: 'action.disabled',
-                borderColor: 'action.disabledBackground',
-                Icon: null,
-                iconColor: 'text.disabled',
-            },
-            disconnected: {
-                label: 'Rotator disconnected',
-                // Neutral gray: disconnected is not an error state.
-                bgColor: 'action.disabled',
-                borderColor: 'action.disabledBackground',
-                Icon: CloseIcon,
-                iconColor: 'text.disabled',
-            },
-            parked: {
-                label: 'Rotator parked',
-                bgColor: 'warning.main',
-                borderColor: 'warning.dark',
-                Icon: LocalParkingIcon,
-                iconColor: 'common.white',
-            },
-            outofbounds: {
-                label: 'Rotator out of bounds',
-                bgColor: 'secondary.main',
-                borderColor: 'secondary.dark',
-                Icon: WarningIcon,
-                iconColor: 'common.white',
-            },
-            minelevation: {
-                label: 'Below minimum elevation',
-                bgColor: 'error.light',
-                borderColor: 'error.main',
-                Icon: ArrowDownwardIcon,
-                iconColor: 'common.white',
-            },
-            slewing: {
-                label: 'Rotator slewing',
-                bgColor: 'warning.main',
-                borderColor: 'warning.dark',
-                Icon: PlayArrowIcon,
-                iconColor: 'common.white',
-            },
-            tracking: {
-                label: 'Rotator tracking',
-                bgColor: 'success.light',
-                borderColor: 'success.main',
-                Icon: LocationSearchingIcon,
-                iconColor: 'common.white',
-            },
-            stopped: {
-                label: 'Rotator stopped',
-                // Neutral informational state (not warning/error).
-                bgColor: 'info.light',
-                borderColor: 'info.main',
-                Icon: PauseIcon,
-                iconColor: 'common.white',
-            },
-            connected: {
-                label: 'Rotator connected',
-                bgColor: 'success.dark',
-                borderColor: 'success.main',
-                Icon: null,
-                iconColor: 'common.white',
-            },
-            unknown: {
-                label: 'Rotator status unknown',
-                bgColor: 'action.disabled',
-                borderColor: 'action.disabledBackground',
-                Icon: null,
-                iconColor: 'text.disabled',
-            },
-        },
-        rig: {
-            none: {
-                label: 'No rig',
-                bgColor: 'action.disabled',
-                borderColor: 'action.disabledBackground',
-                Icon: null,
-                iconColor: 'text.disabled',
-            },
-            disconnected: {
-                label: 'Rig disconnected',
-                bgColor: 'action.disabled',
-                borderColor: 'action.disabledBackground',
-                Icon: CloseIcon,
-                iconColor: 'text.disabled',
-            },
-            tracking: {
-                label: 'Rig tracking',
-                bgColor: 'success.light',
-                borderColor: 'success.main',
-                Icon: LocationSearchingIcon,
-                iconColor: 'common.white',
-            },
-            stopped: {
-                label: 'Rig stopped',
-                bgColor: 'info.light',
-                borderColor: 'info.main',
-                Icon: PauseIcon,
-                iconColor: 'common.white',
-            },
-            connected: {
-                label: 'Rig connected',
-                bgColor: 'success.dark',
-                borderColor: 'success.main',
-                Icon: null,
-                iconColor: 'common.white',
-            },
-            unknown: {
-                label: 'Rig status unknown',
-                bgColor: 'action.disabled',
-                borderColor: 'action.disabledBackground',
-                Icon: null,
-                iconColor: 'text.disabled',
-            },
-        },
-    };
-
-    const fallback = bySource[source]?.unknown || bySource.rig.unknown;
-    const resolved = bySource[source]?.[status] || fallback;
-    return {
-        ...resolved,
-        label: usedRigFallback ? `${resolved.label} (rig fallback)` : resolved.label,
-        fallbackSource: source,
-    };
-};
-
 const TargetSelectorBar = React.memo(function TargetSelectorBar() {
+    const { t } = useTranslation('target');
     const { socket } = useSocket();
     const dispatch = useDispatch();
     const theme = useTheme();
     const isCompactHeader = useMediaQuery(theme.breakpoints.down('lg'));
     const isTightHeader = useMediaQuery(theme.breakpoints.down('md'));
 
-    const {
-        trackingState,
-        trackerId,
-    } = useSelector((state) => state.targetSatTrack);
+    const trackingState = useSelector((state) => state.targetSatTrack.trackingState);
+    const trackerId = useSelector((state) => state.targetSatTrack.trackerId);
     const trackerInstances = useSelector((state) => state.trackerInstances?.instances || []);
     const schedulerObservations = useSelector((state) => state.scheduler?.observations || []);
     const rigRows = useSelector((state) => state.rigs?.rigs || []);
     const rotatorRows = useSelector((state) => state.rotators?.rotators || []);
     const monitoredCelestialRows = useSelector((state) => state.celestialMonitored?.monitored || []);
 
+    const stationConnected = useSelector((state) => Boolean(state.dashboard?.connected));
+    const connectedAt = useSelector((state) => state.dashboard?.connectedAt || 0);
+    const [statusNow, setStatusNow] = useState(Date.now);
+    useEffect(() => {
+        // Expire quiet reports too; switching tabs must not revive cached green states.
+        const timer = window.setInterval(() => setStatusNow(Date.now()), 1000);
+        return () => window.clearInterval(timer);
+    }, []);
     const trackerViews = useSelector((state) => state.targetSatTrack?.trackerViews || {});
     const { requestRotatorForTarget, dialog: rotatorSelectionDialog } = useTargetRotatorSelectionDialog();
     const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
@@ -307,6 +181,8 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
     const [createSearchOpen, setCreateSearchOpen] = useState(false);
     const [createSearchOptions, setCreateSearchOptions] = useState([]);
     const [createSearchLoading, setCreateSearchLoading] = useState(false);
+    const [createSearchKeyword, setCreateSearchKeyword] = useState('');
+    const createSearchRequestRef = useRef(0);
     const [createSelectedSatellite, setCreateSelectedSatellite] = useState(null);
     const [createSelectedMission, setCreateSelectedMission] = useState(null);
     const [createSelectedBodyId, setCreateSelectedBodyId] = useState('');
@@ -326,12 +202,13 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
     const missionCatalogEntries = useMemo(
         () => (Array.isArray(catalogEntries) ? catalogEntries : [])
             .map((entry) => ({
+                target_key: String(entry?.target_key || '').trim(),
                 command: String(entry?.command || '').trim(),
                 display_name: String(entry?.display_name || entry?.command || '').trim(),
                 mission_status: String(entry?.mission_status || 'unknown').trim().toLowerCase(),
                 status_label: String(entry?.status_label || '').trim(),
             }))
-            .filter((entry) => entry.command.length > 0),
+            .filter((entry) => entry.target_key.length > 0 && entry.command.length > 0),
         [catalogEntries]
     );
     const monitoredMissionCommands = useMemo(
@@ -353,12 +230,18 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
     const bodyCatalogOptions = useMemo(
         () => (Array.isArray(bodyCatalogEntries) ? bodyCatalogEntries : [])
             .map((entry) => ({
+                target_key: String(entry?.target_key || '').trim(),
                 body_id: String(entry?.body_id || '').trim().toLowerCase(),
                 name: String(entry?.name || entry?.body_id || '').trim(),
                 body_type: String(entry?.body_type || '').trim(),
                 parent_body_id: String(entry?.parent_body_id || '').trim().toLowerCase(),
             }))
-            .filter((entry) => entry.body_id.length > 0),
+            // The ground station is Earth-based, so Earth cannot be a tracking target.
+            .filter((entry) => (
+                entry.target_key.length > 0
+                && entry.body_id.length > 0
+                && entry.body_id !== 'earth'
+            )),
         [bodyCatalogEntries]
     );
     const trackingStateRef = useRef(trackingState);
@@ -378,6 +261,9 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
             const instanceTrackerId = String(instance?.tracker_id || '').trim();
             if (!instanceTrackerId) return false;
             if (parseTargetSlotNumber(instanceTrackerId) !== null) return true;
+            // A failed disconnect keeps OBS alive for manual recovery, even after
+            // the observation itself has reached a terminal status.
+            if (instanceTrackerId.startsWith('obs-')) return true;
             return runningObservationTrackerIds.has(instanceTrackerId);
         });
     }, [trackerInstances, runningObservationTrackerIds]);
@@ -414,17 +300,22 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
         let active = true;
         setCatalogLoading(true);
         setCatalogError('');
-        socket.emit('data_request', 'get-spacecraft-index', { limit: 1000 }, (response) => {
-            if (!active) return;
-            if (response?.success) {
-                setCatalogEntries(Array.isArray(response?.data) ? response.data : []);
-                setCatalogError('');
-            } else {
-                setCatalogEntries([]);
-                setCatalogError(response?.error || 'Failed to load mission catalog.');
-            }
-            setCatalogLoading(false);
-        });
+        socket.emit("api.call", {
+  cmd: 'get-spacecraft-index',
+  data: {
+    limit: 1000
+  }
+}, response => {
+  if (!active) return;
+  if (response?.success) {
+    setCatalogEntries(Array.isArray(response?.data) ? response.data : []);
+    setCatalogError('');
+  } else {
+    setCatalogEntries([]);
+    setCatalogError(response?.error || 'Failed to load mission catalog.');
+  }
+  setCatalogLoading(false);
+});
         return () => {
             active = false;
         };
@@ -444,17 +335,20 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
         let active = true;
         setBodyCatalogLoading(true);
         setBodyCatalogError('');
-        socket.emit('data_request', 'get-celestial-body-catalog', null, (response) => {
-            if (!active) return;
-            if (response?.success) {
-                setBodyCatalogEntries(Array.isArray(response?.data) ? response.data : []);
-                setBodyCatalogError('');
-            } else {
-                setBodyCatalogEntries([]);
-                setBodyCatalogError(response?.error || 'Failed to load celestial body catalog.');
-            }
-            setBodyCatalogLoading(false);
-        });
+        socket.emit("api.call", {
+  cmd: 'get-celestial-body-catalog',
+  data: null
+}, response => {
+  if (!active) return;
+  if (response?.success) {
+    setBodyCatalogEntries(Array.isArray(response?.data) ? response.data : []);
+    setBodyCatalogError('');
+  } else {
+    setBodyCatalogEntries([]);
+    setBodyCatalogError(response?.error || 'Failed to load celestial body catalog.');
+  }
+  setBodyCatalogLoading(false);
+});
         return () => {
             active = false;
         };
@@ -539,6 +433,8 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
     }, []);
 
     const resetCreateDialogState = useCallback(() => {
+        createSearchRequestRef.current += 1;
+        setCreateSearchKeyword('');
         setCreateTargetType(TARGET_TYPES.SATELLITE);
         setCreateSearchOpen(false);
         setCreateSearchOptions([]);
@@ -562,32 +458,62 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
         resetCreateDialogState();
     }, [createTargetBusy, resetCreateDialogState]);
 
-    const handleCreateSearchInputChange = useCallback((event, value) => {
-        const keyword = String(value || '').trim();
-        if (keyword.length < 3) {
+    const handleCreateSearchInputChange = useCallback((event, value, reason) => {
+        // Selecting a result resets the input label; it should not start another search.
+        if (reason !== 'input' && reason !== 'clear') return;
+        const keyword = String(value || '');
+        if (keyword === createSearchKeyword) return;
+        createSearchRequestRef.current += 1;
+        setCreateSearchKeyword(keyword);
+    }, [createSearchKeyword]);
+
+    useEffect(() => {
+        const requestId = ++createSearchRequestRef.current;
+        const keyword = createSearchKeyword.trim();
+        if (!socket || !createDialogOpen || !createSearchOpen
+            || createTargetType !== TARGET_TYPES.SATELLITE || keyword.length < 3) {
             setCreateSearchOptions([]);
             setCreateSearchLoading(false);
             return;
         }
+        setCreateSearchOptions([]);
         setCreateSearchLoading(true);
-        socket.emit('data_request', 'get-satellite-search', keyword, (response) => {
-            if (response?.success) {
-                setCreateSearchOptions(Array.isArray(response?.data) ? response.data : []);
-            } else {
-                setCreateSearchOptions([]);
-                toast.error(response?.error || 'Error searching for satellites');
-            }
-            setCreateSearchLoading(false);
-        });
-    }, [socket]);
+        const timer = setTimeout(() => {
+            socket.emit('api.call', {
+                cmd: 'get-satellite-search',
+                data: { keyword, limit: 20 },
+            }, response => {
+                if (requestId !== createSearchRequestRef.current) return;
+                if (response?.success) {
+                    setCreateSearchOptions(Array.isArray(response?.data) ? response.data : []);
+                } else {
+                    setCreateSearchOptions([]);
+                    toast.error(response?.error || 'Error searching for satellites');
+                }
+                setCreateSearchLoading(false);
+            });
+        }, 300);
+        return () => {
+            clearTimeout(timer);
+            // Clearing, closing, switching target types, and unmounting invalidate replies.
+            createSearchRequestRef.current += 1;
+        };
+    }, [createDialogOpen, createSearchKeyword, createSearchOpen, createTargetType, socket]);
 
     const buildTargetTrackingPatch = useCallback((target) => {
         const targetType = target?.targetType || TARGET_TYPES.SATELLITE;
         const targetName = String(target?.targetName || '').trim();
+        const targetKey = String(target?.targetKey || target?.target_key || '').trim();
         if (targetType === TARGET_TYPES.MISSION) {
+            const mission_id_value = String(target?.mission_id || '').trim().toLowerCase();
+            const normalizedMissionId = mission_id_value.startsWith('mission:')
+                ? mission_id_value.slice('mission:'.length)
+                : (mission_id_value.includes(':') ? '' : mission_id_value);
             return {
                 target_type: TARGET_TYPES.MISSION,
+                target_key: targetKey,
                 target_name: targetName || String(target?.command || '').trim(),
+                mission_id: normalizedMissionId || null,
                 command: String(target?.command || '').trim(),
                 body_id: null,
                 norad_id: null,
@@ -597,7 +523,9 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
         if (targetType === TARGET_TYPES.BODY) {
             return {
                 target_type: TARGET_TYPES.BODY,
+                target_key: targetKey,
                 target_name: targetName || String(target?.bodyId || '').trim().toLowerCase(),
+                mission_id: null,
                 body_id: String(target?.bodyId || '').trim().toLowerCase(),
                 command: null,
                 norad_id: null,
@@ -606,7 +534,9 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
         }
         return {
             target_type: TARGET_TYPES.SATELLITE,
+            target_key: null,
             target_name: targetName || String(target?.noradId || '').trim(),
+            mission_id: null,
             norad_id: target?.noradId,
             group_id: target?.groupId || '',
             command: null,
@@ -623,6 +553,9 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
             return;
         }
         if (targetType === TARGET_TYPES.BODY && !String(target?.bodyId || '').trim()) {
+            return;
+        }
+        if (targetType !== TARGET_TYPES.SATELLITE && !String(target?.targetKey || target?.target_key || '').trim()) {
             return;
         }
 
@@ -648,9 +581,7 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                 const selectedGroupId = targetType === TARGET_TYPES.SATELLITE
                     ? (target?.groupId || selectedTrackerState?.group_id || trackingState?.group_id || '')
                     : null;
-                const nextTransmitters = targetType === TARGET_TYPES.SATELLITE
-                    ? (target?.transmitters || [])
-                    : [];
+                const nextTransmitters = Array.isArray(target?.transmitters) ? target.transmitters : [];
                 const nextRigId = isCreateNewSlot
                     ? assignmentRigId
                     : String(
@@ -675,7 +606,7 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                         rig_id: nextRigId,
                         rotator_id: nextRotatorId,
                         transmitter_id: 'none',
-                        rig_state: targetType === TARGET_TYPES.SATELLITE ? 'disconnected' : 'stopped',
+                        rig_state: 'disconnected',
                         rotator_state: 'disconnected',
                         rig_vfo: 'none',
                         vfo1: 'uplink',
@@ -764,13 +695,21 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
             }
             payloadTarget = buildTargetTrackingPatch({
                 targetType: TARGET_TYPES.MISSION,
+                targetKey: createSelectedMission?.target_key,
                 command: missionCommand,
+                mission_id: String(createSelectedMission?.mission_id || '')
+                    .replace(/^mission:/i, '')
+                    .trim()
+                    .toLowerCase(),
                 targetName: String(
                     createSelectedMission?.target_name
                     || createSelectedMission?.display_name
                     || missionCommand
                 ).trim(),
             });
+            nextTransmitters = Array.isArray(createSelectedMission?.transmitters)
+                ? createSelectedMission.transmitters
+                : [];
         } else {
             const bodyId = String(createSelectedBodyId || '').trim().toLowerCase();
             if (!bodyId) {
@@ -780,6 +719,9 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
             payloadTarget = buildTargetTrackingPatch({
                 targetType: TARGET_TYPES.BODY,
                 bodyId,
+                targetKey: bodyCatalogOptions.find(
+                    (entry) => String(entry?.body_id || '').trim().toLowerCase() === bodyId,
+                )?.target_key,
                 targetName: String(
                     bodyCatalogOptions.find((entry) => String(entry?.body_id || '').trim().toLowerCase() === bodyId)?.name
                     || bodyId
@@ -793,7 +735,7 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
             rig_id: normalizedRigId,
             rotator_id: normalizedRotatorId,
             transmitter_id: 'none',
-            rig_state: createTargetType === TARGET_TYPES.SATELLITE ? 'disconnected' : 'stopped',
+            rig_state: 'disconnected',
             rotator_state: 'disconnected',
             rig_vfo: 'none',
             vfo1: 'uplink',
@@ -849,8 +791,14 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
             }
             await handleRetargetTargetRef.current({
                 targetType: TARGET_TYPES.MISSION,
+                targetKey: targetOption?.target_key,
                 targetName: String(targetOption?.target_name || targetOption?.display_name || command).trim(),
+                mission_id: String(targetOption?.mission_id || '')
+                    .replace(/^mission:/i, '')
+                    .trim()
+                    .toLowerCase(),
                 command,
+                transmitters: Array.isArray(targetOption?.transmitters) ? targetOption.transmitters : [],
             });
             return;
         }
@@ -862,8 +810,10 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
             }
             await handleRetargetTargetRef.current({
                 targetType: TARGET_TYPES.BODY,
+                targetKey: targetOption?.target_key,
                 targetName: String(targetOption?.target_name || targetOption?.name || normalizedBodyId).trim(),
                 bodyId: normalizedBodyId,
+                transmitters: Array.isArray(targetOption?.transmitters) ? targetOption.transmitters : [],
             });
             return;
         }
@@ -885,7 +835,12 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
     const targetOptions = useMemo(() => tabTrackerInstances.map((instance, index) => {
         const instanceTrackerId = instance?.tracker_id || '';
         const parsedTargetNumber = parseTargetSlotNumber(instanceTrackerId);
-        const targetNumber = parsedTargetNumber != null ? Number(parsedTargetNumber) : null;
+        const instanceTargetNumber = Number(instance?.target_number);
+        const targetNumber = parsedTargetNumber != null
+            ? Number(parsedTargetNumber)
+            : (Number.isFinite(instanceTargetNumber) && instanceTargetNumber > 0
+                ? instanceTargetNumber
+                : null);
         const isObservationTracker = parsedTargetNumber == null;
         const view = trackerViews?.[instanceTrackerId] || {};
         const effectiveTrackingState = view?.trackingState || instance?.tracking_state || {};
@@ -898,32 +853,34 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
             monitoredRows: monitoredCelestialRows,
         }) || 'No target';
         const targetIdentifier = getTrackingTargetIdentifier(effectiveTrackingState) || 'none';
-        const rotatorId = view?.selectedRotator || instance?.rotator_id || effectiveTrackingState?.rotator_id || 'none';
-        const normalizedTabRotatorId = normalizeAssignedResourceId(rotatorId);
-        const rigId = view?.selectedRadioRig || instance?.rig_id || effectiveTrackingState?.rig_id || 'none';
+        const rotatorId = resolveAssignedHardwareId(view.selectedRotator, effectiveTrackingState.rotator_id, instance?.rotator_id);
+        // Associate upcoming observations with the mount selected by this slot.
+        const normalizedTabRotatorId = normalizeAssignedResourceId(instance?.rotator_id);
+        const rigId = resolveAssignedHardwareId(view.selectedRadioRig, effectiveTrackingState.rig_id, instance?.rig_id);
         const rotatorName = String(rotatorId) === 'none'
             ? 'No rotator'
             : (rotatorRows.find((row) => String(row.id) === String(rotatorId))?.name || String(rotatorId));
         const isTracking = Boolean(rigData?.tracking || rotatorData?.tracking);
         const satAz = Number.isFinite(view?.satelliteData?.position?.az) ? view.satelliteData.position.az : null;
         const satEl = Number.isFinite(view?.satelliteData?.position?.el) ? view.satelliteData.position.el : null;
-        const tabHardwareLedStatus = resolveTabHardwareLedStatus({
-            rotatorId,
-            rigId,
-            rotatorData,
-            rigData,
-            trackingState: effectiveTrackingState,
-        });
-        const tabHardwareLed = {
-            source: tabHardwareLedStatus.source,
-            status: tabHardwareLedStatus.status,
-            ...resolveTabLedPresentation(tabHardwareLedStatus),
-        };
+        const available = isHardwareTelemetryFresh(view, stationConnected, Date.now(), connectedAt);
+        const confirmedState = view.confirmedTrackingState || {};
+        const rotatorStatus = resolveHardwareStatus({kind: 'rotator', deviceId: rotatorId,
+            data: rotatorData, trackingState: confirmedState, available});
+        const rigStatus = resolveHardwareStatus({kind: 'rig', deviceId: rigId,
+            data: rigData, trackingState: confirmedState, available});
+        const rigName = rigRows.find((row) => String(row.id) === String(rigId))?.name || '';
         const linkedObservations = schedulerObservations
             .filter((obs) => obs?.enabled)
             .filter((obs) => {
-                // Observation ownership should follow tracker/rotator assignment only.
-                // Matching by NORAD can incorrectly mark multiple same-satellite target tabs.
+                // RUNNING is announced before hardware handoff finishes. The old
+                // slot can still reference this mount, but only the OBS slot owns
+                // the observation's stripes, retarget lock, and abort action.
+                if (obs?.status === 'running') {
+                    return resolveObservationTrackerId(obs) === String(instanceTrackerId);
+                }
+                // Future observations can be associated with a selected mount.
+                // Matching by NORAD would link unrelated same-satellite tabs.
                 const obsRotatorId = normalizeAssignedResourceId(obs?.rotator?.id || obs?.rotator_id);
                 if (obsRotatorId) {
                     return obsRotatorId === normalizedTabRotatorId;
@@ -947,7 +904,7 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
             rigId,
             rotatorName,
             isTracking,
-            tabHardwareLed,
+            rotatorStatus, rigStatus, rigName,
             satAz,
             satEl,
             runningObsCount: runningObs.length,
@@ -956,7 +913,7 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
             hasScheduledObservation: upcomingObs.length > 0,
             linkedObservations,
         };
-    }), [tabTrackerInstances, trackerViews, schedulerObservations, rotatorRows, monitoredCelestialRows]);
+    }), [tabTrackerInstances, trackerViews, schedulerObservations, rotatorRows, rigRows, monitoredCelestialRows, stationConnected, connectedAt, statusNow]);
 
     const tabValue = targetOptions.some((option) => option.trackerId === trackerId)
         ? trackerId
@@ -1030,21 +987,21 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                     py: 2,
                 }}
             >
-                Delete Target
+                {t('target_selector_bar.delete_target', { defaultValue: 'Delete Target' })}
             </DialogTitle>
-            <DialogContent sx={{ bgcolor: 'background.paper', px: 3, pb: 2.5 }}>
+            <DialogContent sx={{ px: 3, pb: 2.5 }}>
                 <Box sx={{ pt: 2 }}>
                     <DialogContentText sx={{ mb: 1 }}>
                         {`Delete ${pendingDeleteTarget ? `Target ${pendingDeleteTarget.targetNumber}` : 'this target'}?`}
                     </DialogContentText>
                     <DialogContentText color="text.secondary">
-                        This will remove the target tracking state and stop its tracker process.
+                        {t('target_selector_bar.this_will_remove_the_target_tracking_state_and_stop_its_', { defaultValue: 'This will remove the target tracking state and stop its tracker process.' })}
                     </DialogContentText>
                     {deleteTargetBusy && (
                         <Box sx={{ mt: 1.2, display: 'flex', alignItems: 'center', gap: 1 }}>
                             <CircularProgress size={16} />
                             <Typography variant="caption" color="text.secondary">
-                                Deleting target...
+                                {t('target_selector_bar.deleting_target', { defaultValue: 'Deleting target...' })}
                             </Typography>
                         </Box>
                     )}
@@ -1059,7 +1016,7 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                     gap: 1.5,
                 }}
             >
-                <Button
+                <CapsButton
                     variant="outlined"
                     disabled={deleteTargetBusy}
                     onClick={() => {
@@ -1068,8 +1025,8 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                         setDeleteTargetBusy(false);
                     }}
                 >
-                    Cancel
-                </Button>
+                    {t('target_selector_bar.cancel', { defaultValue: 'Cancel' })}
+                </CapsButton>
                 <Button
                     color="error"
                     variant="contained"
@@ -1109,12 +1066,12 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
             >
                 {pendingAbortObservation?.status === 'running' ? 'Stop Observation' : 'Abort Observation'}
             </DialogTitle>
-            <DialogContent sx={{ bgcolor: 'background.paper', px: 3, pb: 2.5 }}>
+            <DialogContent sx={{ px: 3, pb: 2.5 }}>
                 <Box sx={{ pt: 2 }}>
                     <DialogContentText sx={{ mb: 1 }}>
                         {pendingAbortObservation?.status === 'running'
-                            ? <>Are you sure you want to stop the observation <strong>{pendingAbortObservation?.satellite?.name || 'Unknown'}</strong>?</>
-                            : <>Are you sure you want to abort the observation <strong>{pendingAbortObservation?.satellite?.name || 'Unknown'}</strong>?</>
+                            ? <>{t('target_selector_bar.are_you_sure_you_want_to_stop_the_observation', { defaultValue: 'Are you sure you want to stop the observation' })} <strong>{pendingAbortObservation?.satellite?.name || 'Unknown'}</strong>?</>
+                            : <>{t('target_selector_bar.are_you_sure_you_want_to_abort_the_observation', { defaultValue: 'Are you sure you want to abort the observation' })} <strong>{pendingAbortObservation?.satellite?.name || 'Unknown'}</strong>?</>
                         }
                     </DialogContentText>
                     <DialogContentText color="text.secondary">
@@ -1127,7 +1084,7 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                         <Box sx={{ mt: 1.2, display: 'flex', alignItems: 'center', gap: 1 }}>
                             <CircularProgress size={16} />
                             <Typography variant="caption" color="text.secondary">
-                                Processing observation...
+                                {t('target_selector_bar.processing_observation', { defaultValue: 'Processing observation...' })}
                             </Typography>
                         </Box>
                     )}
@@ -1142,7 +1099,7 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                     gap: 1.5,
                 }}
             >
-                <Button
+                <CapsButton
                     variant="outlined"
                     disabled={abortObservationBusy}
                     onClick={() => {
@@ -1150,8 +1107,8 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                         setPendingAbortObservation(null);
                     }}
                 >
-                    Cancel
-                </Button>
+                    {t('target_selector_bar.cancel', { defaultValue: 'Cancel' })}
+                </CapsButton>
                 <Button
                     color="error"
                     variant="contained"
@@ -1191,10 +1148,10 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                 <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1 }}>
                     <Box sx={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
                         <Typography variant="subtitle1" sx={{ fontWeight: 800, lineHeight: 1.2 }}>
-                            Add New Target
+                            {t('target_selector_bar.add_new_target', { defaultValue: 'Add New Target' })}
                         </Typography>
                         <Typography variant="caption" color="text.secondary" sx={{ mt: 0.2 }}>
-                            Configure target and hardware in two quick steps
+                            {t('target_selector_bar.configure_target_and_hardware_in_two_quick_steps', { defaultValue: 'Configure target and hardware in two quick steps' })}
                         </Typography>
                     </Box>
                     <Chip
@@ -1206,7 +1163,7 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                     />
                 </Box>
             </DialogTitle>
-            <DialogContent sx={{ bgcolor: 'background.paper', px: 3, pb: 2.5, pt: 5 }}>
+            <DialogContent sx={{ px: 3, pb: 2.5, pt: 5 }}>
                 <Box sx={{ display: 'grid', gap: 1.25, pt: 2 }}>
                     <Box
                         sx={{
@@ -1216,17 +1173,17 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                         }}
                     >
                         <Typography variant="overline" sx={{ fontWeight: 800, color: 'primary.main', letterSpacing: 0.4 }}>
-                            Step 1 · Target
+                            {t('target_selector_bar.step_1_target', { defaultValue: 'Step 1 · Target' })}
                         </Typography>
                         <Typography variant="caption" sx={{ display: 'block', color: 'text.secondary', mb: 1 }}>
-                            Select a target type and choose a satellite, mission, or body.
+                            {t('target_selector_bar.select_a_target_type_and_choose_a_satellite_mission_or_b', { defaultValue: 'Select a target type and choose a satellite, mission, or body.' })}
                         </Typography>
                         <FormControl size="small" fullWidth sx={{ mb: 1 }}>
-                            <InputLabel id="create-target-type-label">Target Type</InputLabel>
+                            <InputLabel id="create-target-type-label">{t('target_selector_bar.target_type', { defaultValue: 'Target Type' })}</InputLabel>
                             <Select
                                 labelId="create-target-type-label"
                                 value={createTargetType}
-                                label="Target Type"
+                                label={t('target_selector_bar.target_type', { defaultValue: 'Target Type' })}
                                 onChange={(event) => {
                                     const nextType = String(event.target.value || TARGET_TYPES.SATELLITE);
                                     setCreateTargetType(nextType);
@@ -1234,14 +1191,11 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                                     setCreateSelectedSatellite(null);
                                     setCreateSelectedMission(null);
                                     setCreateSelectedBodyId('');
-                                    if (nextType !== TARGET_TYPES.SATELLITE) {
-                                        setCreateSelectedRigId('none');
-                                    }
                                 }}
                             >
-                                <MenuItem value={TARGET_TYPES.SATELLITE}>Satellite</MenuItem>
-                                <MenuItem value={TARGET_TYPES.MISSION}>Mission</MenuItem>
-                                <MenuItem value={TARGET_TYPES.BODY}>Body</MenuItem>
+                                <MenuItem value={TARGET_TYPES.SATELLITE}>{t('target_selector_bar.satellite', { defaultValue: 'Satellite' })}</MenuItem>
+                                <MenuItem value={TARGET_TYPES.MISSION}>{t('target_selector_bar.mission', { defaultValue: 'Mission' })}</MenuItem>
+                                <MenuItem value={TARGET_TYPES.BODY}>{t('target_selector_bar.body', { defaultValue: 'Body' })}</MenuItem>
                             </Select>
                         </FormControl>
                         {createTargetType === TARGET_TYPES.SATELLITE && (
@@ -1255,18 +1209,19 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                                 value={createSelectedSatellite}
                                 onInputChange={handleCreateSearchInputChange}
                                 onChange={(event, value) => {
+                                    setCreateSearchKeyword('');
                                     setCreateSelectedSatellite(value || null);
                                     if (createDialogError) {
                                         setCreateDialogError('');
                                     }
                                 }}
                                 isOptionEqualToValue={(option, value) => option?.norad_id === value?.norad_id}
-                                getOptionLabel={(option) => `${option?.norad_id || ''} - ${option?.name || ''}`}
+                                getOptionLabel={(option) => `${option?.name || ''} - ${option?.norad_id || ''}`}
                                 renderInput={(params) => (
                                     <TextField
                                         {...params}
-                                        label="Satellite Target"
-                                        placeholder="Search satellite by name or NORAD ID"
+                                        label={t('target_selector_bar.satellite_target', { defaultValue: 'Satellite Target' })}
+                                        placeholder={t('target_selector_bar.search_satellite_by_name_or_norad_id', { defaultValue: 'Search satellite by name or NORAD ID' })}
                                         slotProps={{
                                             input: {
                                                 ...params.InputProps,
@@ -1321,8 +1276,8 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                                 renderInput={(params) => (
                                     <TextField
                                         {...params}
-                                        label="Mission Target"
-                                        placeholder="Search mission name or command"
+                                        label={t('target_selector_bar.mission_target', { defaultValue: 'Mission Target' })}
+                                        placeholder={t('target_selector_bar.search_mission_name_or_command', { defaultValue: 'Search mission name or command' })}
                                         helperText={catalogError || ''}
                                         slotProps={{
                                             input: {
@@ -1385,8 +1340,8 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                                 renderInput={(params) => (
                                     <TextField
                                         {...params}
-                                        label="Body Target"
-                                        placeholder="Search body name or ID"
+                                        label={t('target_selector_bar.body_target', { defaultValue: 'Body Target' })}
+                                        placeholder={t('target_selector_bar.search_body_name_or_id', { defaultValue: 'Search body name or ID' })}
                                         helperText={bodyCatalogError || ''}
                                         slotProps={{
                                             input: {
@@ -1410,7 +1365,7 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                         )}
                         {createTargetType === TARGET_TYPES.BODY && !bodyCatalogError && bodyCatalogLoading && (
                             <Typography variant="caption" color="text.secondary" sx={{ mt: 0.5 }}>
-                                Loading body catalog...
+                                {t('target_selector_bar.loading_body_catalog', { defaultValue: 'Loading body catalog...' })}
                             </Typography>
                         )}
                     </Box>
@@ -1423,10 +1378,10 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                         }}
                     >
                         <Typography variant="overline" sx={{ fontWeight: 800, color: 'secondary.main', letterSpacing: 0.4 }}>
-                            Step 2 · Hardware (Optional)
+                            {t('target_selector_bar.step_2_hardware_optional', { defaultValue: 'Step 2 · Hardware (Optional)' })}
                         </Typography>
                         <Typography variant="caption" sx={{ display: 'block', color: 'text.secondary', mb: 1 }}>
-                            Assign hardware now, or leave as none.
+                            {t('target_selector_bar.assign_hardware_now_or_leave_as_none', { defaultValue: 'Assign hardware now, or leave as none.' })}
                         </Typography>
 
                     <FormControl
@@ -1435,11 +1390,11 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                         variant="outlined"
                         sx={{ minWidth: 200, mt: 0, mb: 1 }}
                     >
-                        <InputLabel id="create-target-rotator-label">Rotator</InputLabel>
+                        <InputLabel id="create-target-rotator-label">{t('target_selector_bar.rotator', { defaultValue: 'Rotator' })}</InputLabel>
                         <Select
                             labelId="create-target-rotator-label"
                             value={createSelectedRotatorId}
-                            label="Rotator"
+                            label={t('target_selector_bar.rotator', { defaultValue: 'Rotator' })}
                             onChange={(event) => setCreateSelectedRotatorId(String(event.target.value))}
                             renderValue={(selected) => {
                                 if (String(selected) === 'none') return 'No rotator control';
@@ -1475,10 +1430,10 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                             <MenuItem value="none">
                                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, width: '100%' }}>
                                     <Typography variant="body2" sx={{ color: 'text.secondary' }}>
-                                        No rotator control
+                                        {t('target_selector_bar.no_rotator_control', { defaultValue: 'No rotator control' })}
                                     </Typography>
                                     <Chip
-                                        label="None"
+                                        label={t('target_selector_bar.none', { defaultValue: 'None' })}
                                         size="small"
                                         variant="outlined"
                                         sx={{ ml: 'auto', height: 18, fontSize: '0.62rem' }}
@@ -1523,12 +1478,11 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                         variant="outlined"
                         sx={{ minWidth: 200, mt: 0, mb: 0.5 }}
                     >
-                        <InputLabel id="create-target-rig-label">Rig</InputLabel>
+                        <InputLabel id="create-target-rig-label">{t('target_selector_bar.rig', { defaultValue: 'Rig' })}</InputLabel>
                         <Select
                             labelId="create-target-rig-label"
                             value={createSelectedRigId}
-                            label="Rig"
-                            disabled={createTargetType !== TARGET_TYPES.SATELLITE}
+                            label={t('target_selector_bar.rig', { defaultValue: 'Rig' })}
                             onChange={(event) => setCreateSelectedRigId(String(event.target.value))}
                             renderValue={(selected) => {
                                 if (String(selected) === 'none') return 'No rig control';
@@ -1564,10 +1518,10 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                             <MenuItem value="none">
                                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, width: '100%' }}>
                                     <Typography variant="body2" sx={{ color: 'text.secondary' }}>
-                                        No rig control
+                                        {t('target_selector_bar.no_rig_control', { defaultValue: 'No rig control' })}
                                     </Typography>
                                     <Chip
-                                        label="None"
+                                        label={t('target_selector_bar.none', { defaultValue: 'None' })}
                                         size="small"
                                         variant="outlined"
                                         sx={{ ml: 'auto', height: 18, fontSize: '0.62rem' }}
@@ -1605,11 +1559,6 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                             })}
                         </Select>
                     </FormControl>
-                        {createTargetType !== TARGET_TYPES.SATELLITE && (
-                            <Typography variant="caption" color="text.secondary">
-                                Mission and body targets are rotator-first. Rig controls stay idle.
-                            </Typography>
-                        )}
                     </Box>
 
                 </Box>
@@ -1643,14 +1592,14 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                     gap: 1.5,
                 }}
             >
-                <Button
+                <CapsButton
                     variant="outlined"
                     disabled={createTargetBusy}
                     onClick={handleCloseCreateDialog}
                 >
-                    Cancel
-                </Button>
-                <Button
+                    {t('target_selector_bar.cancel', { defaultValue: 'Cancel' })}
+                </CapsButton>
+                <CapsButton
                     variant="contained"
                     color="success"
                     disabled={
@@ -1664,8 +1613,8 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                     onClick={handleCreateTargetSubmit}
                     startIcon={createTargetBusy ? <CircularProgress color="inherit" size={16} /> : <AddCircleIcon />}
                 >
-                    Create Target
-                </Button>
+                    {t('target_selector_bar.create_target', { defaultValue: 'Create Target' })}
+                </CapsButton>
             </DialogActions>
         </Dialog>
         <Box
@@ -1714,7 +1663,7 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                                 gap: 0.5,
                             }}
                         >
-                            <Tooltip title="Add target slot (satellite, mission, or body)" arrow>
+                            <Tooltip title={t('target_selector_bar.add_target_slot_satellite_mission_or_body', { defaultValue: 'Add target slot (satellite, mission, or body)' })} arrow>
                                 <IconButton
                                     onClick={handleOpenCreateDialog}
                                     sx={{
@@ -1742,7 +1691,7 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                                     ml: 0.2,
                                 }}
                             >
-                                add target slot
+                                {t('target_selector_bar.add_target_slot', { defaultValue: 'add target slot' })}
                             </Typography>
                         </Box>
                     ) : (
@@ -1750,7 +1699,7 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                             value={tabValue}
                             onChange={handleTargetTabChange}
                             variant="scrollable"
-                            scrollButtons="auto"
+                            scrollButtons
                             allowScrollButtonsMobile
                             sx={{
                                 width: 'auto',
@@ -1766,10 +1715,7 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                                     flexShrink: 0,
                                 },
                                 '& .MuiTabs-scrollButtons.Mui-disabled': {
-                                    width: 0,
-                                    minWidth: 0,
-                                    padding: 0,
-                                    margin: 0,
+                                    opacity: 0.3,
                                 },
                                 '& .MuiTabs-flexContainer': {
                                     minHeight: '100%',
@@ -1791,10 +1737,14 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                                     color: 'text.secondary',
                                     fontWeight: 600,
                                     '&.Mui-selected': {
-                                        color: 'primary.contrastText',
-                                        backgroundColor: 'primary.main',
-                                        borderColor: 'primary.dark',
-                                    }
+                                        color: 'text.primary',
+                                        backgroundColor: 'action.selected',
+                                        borderColor: 'divider',
+                                        boxShadow: 'inset 0 -3px 0 var(--mui-palette-primary-main)',
+                                    },
+                                    '&[data-observation-running="true"]': {
+                                        backgroundImage: 'repeating-linear-gradient(135deg, rgba(255, 193, 7, 0.22) 0px, rgba(255, 193, 7, 0.22) 7px, rgba(255, 87, 34, 0.2) 7px, rgba(255, 87, 34, 0.2) 14px)',
+                                    },
                                 },
                             }}
                         >
@@ -1802,9 +1752,13 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                                 const shortName = option.targetName.length > 20
                                     ? `${option.targetName.slice(0, 20)}...`
                                     : option.targetName;
-                                const trackerLabel = option.isObservationTracker
-                                    ? 'OBS'
-                                    : `T${option.targetNumber}`;
+                                const normalizedTargetNumber = Number(option.targetNumber);
+                                const hasTargetNumber = option.targetNumber != null
+                                    && Number.isFinite(normalizedTargetNumber)
+                                    && normalizedTargetNumber > 0;
+                                const trackerLabel = hasTargetNumber
+                                    ? `T${option.targetNumber}`
+                                    : (option.isObservationTracker ? 'OBS' : 'T?');
                                 const targetIdTooltip = option.targetType === TARGET_TYPES.SATELLITE
                                     ? `NORAD ${option.targetIdentifier}`
                                     : (option.targetType === TARGET_TYPES.MISSION
@@ -1817,12 +1771,12 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                                     `${option.targetName}`,
                                     targetIdTooltip,
                                     `Rotator ${option.rotatorName}`,
-                                    `HW ${option.tabHardwareLed?.label || 'Unknown'}`,
+                                    resolveTabLedPresentation({source: 'rotator', status: option.rotatorStatus, t}).label,
+                                    `${option.rigName ? `${option.rigName} · ` : ''}${resolveTabLedPresentation({source: 'rig', status: option.rigStatus, t}).label}`,
                                 ];
                                 if (option.runningObsCount > 0) {
                                     tooltipLines.push(`Obs running: ${option.runningObsCount}`);
                                 }
-                                const TabHardwareLedIcon = option.tabHardwareLed?.Icon;
                                 return (
                                     <Tab
                                         key={option.trackerId}
@@ -1833,28 +1787,9 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                                                 arrow
                                             >
                                                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.7, maxWidth: 230 }}>
-                                                    <Box
-                                                        sx={{
-                                                            width: 18,
-                                                            height: 18,
-                                                            borderRadius: '50%',
-                                                            bgcolor: option.tabHardwareLed?.bgColor || 'action.disabled',
-                                                            border: '1px solid',
-                                                            borderColor: option.tabHardwareLed?.borderColor || 'action.disabledBackground',
-                                                            display: 'flex',
-                                                            alignItems: 'center',
-                                                            justifyContent: 'center',
-                                                            flexShrink: 0,
-                                                        }}
-                                                    >
-                                                        {TabHardwareLedIcon ? (
-                                                            <TabHardwareLedIcon
-                                                                sx={{
-                                                                    fontSize: '0.78rem',
-                                                                    color: option.tabHardwareLed?.iconColor || 'common.white',
-                                                                }}
-                                                            />
-                                                        ) : null}
+                                                    <Box sx={{display: 'flex', flexDirection: 'column', gap: 0.3}}>
+                                                        <HardwareStatusIndicator kind="rotator" status={option.rotatorStatus} compact showDevice />
+                                                        <HardwareStatusIndicator kind="rig" status={option.rigStatus} compact showDevice />
                                                     </Box>
                                                     <Typography variant="caption" sx={{ fontWeight: 900, fontSize: '1.2rem', lineHeight: 1 }}>
                                                         {trackerLabel}
@@ -1907,21 +1842,14 @@ const TargetSelectorBar = React.memo(function TargetSelectorBar() {
                                                 </Box>
                                             </Tooltip>
                                         }
-                                        sx={{
-                                            ...(option.hasActiveObservation ? {
-                                                backgroundImage: 'repeating-linear-gradient(135deg, rgba(255, 193, 7, 0.22) 0px, rgba(255, 193, 7, 0.22) 7px, rgba(255, 87, 34, 0.2) 7px, rgba(255, 87, 34, 0.2) 14px)',
-                                                '&.Mui-selected': {
-                                                    backgroundImage: 'repeating-linear-gradient(135deg, rgba(255, 193, 7, 0.22) 0px, rgba(255, 193, 7, 0.22) 7px, rgba(255, 87, 34, 0.2) 7px, rgba(255, 87, 34, 0.2) 14px)',
-                                                },
-                                            } : {}),
-                                        }}
+                                        data-observation-running={option.hasActiveObservation || undefined}
                                     />
                                 );
                             })}
                             <Tab
                                 value={ADD_TARGET_TAB_VALUE}
                                 label={
-                                    <Tooltip title="Add target slot (satellite, mission, or body)" arrow>
+                                    <Tooltip title={t('target_selector_bar.add_target_slot_satellite_mission_or_body', { defaultValue: 'Add target slot (satellite, mission, or body)' })} arrow>
                                         <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', width: 20 }}>
                                             <Typography component="span" sx={{ fontSize: '2rem', lineHeight: 1, fontWeight: 700 }}>
                                                 +

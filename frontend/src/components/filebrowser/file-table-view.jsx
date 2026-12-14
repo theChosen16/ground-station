@@ -17,571 +17,211 @@
  *
  */
 
-import React from 'react';
+import React, { useId, useState } from 'react';
 import {
-    Box,
-    Typography,
-    IconButton,
-    Tooltip,
-    Chip,
-    Checkbox,
-    Table,
-    TableBody,
-    TableCell,
-    TableContainer,
-    TableHead,
-    TableRow,
-    Paper,
+    Box, Typography, IconButton, Tooltip, Chip, Checkbox, Table, TableBody,
+    TableCell, TableContainer, TableHead, TableRow, Paper, Menu, MenuItem,
+    ListItemIcon, ListItemText,
 } from '@mui/material';
 import DeleteIcon from '@mui/icons-material/Delete';
 import DownloadIcon from '@mui/icons-material/Download';
 import InfoIcon from '@mui/icons-material/Info';
+import MoreVertIcon from '@mui/icons-material/MoreVert';
 import FiberManualRecordIcon from '@mui/icons-material/FiberManualRecord';
 import CameraAltIcon from '@mui/icons-material/CameraAlt';
 import InsertDriveFileIcon from '@mui/icons-material/InsertDriveFile';
 import AudiotrackIcon from '@mui/icons-material/Audiotrack';
 import SubjectIcon from '@mui/icons-material/Subject';
-import SatelliteAltIcon from '@mui/icons-material/SatelliteAlt';
 import ImageIcon from '@mui/icons-material/Image';
-import FolderIcon from '@mui/icons-material/Folder';
 import BuildIcon from '@mui/icons-material/Build';
 import { useTranslation } from 'react-i18next';
+import FileSearchMatch from './file-search-match.jsx';
+import { CaptureBundleIcon, getCaptureBundleType } from './capture-bundle-type.jsx';
+import {FILE_TABLE_COLUMNS, getFileTableColumnLabel, useFileTableColumns} from './file-table-columns.js';
+import {
+    getFileBrowserDate, isFileBrowserDateApproximate,
+    getFileBrowserSource, getFileBrowserSummary,
+} from './filebrowser-display-item.js';
 
 function formatBytes(bytes) {
-    if (bytes === 0) return '0 Bytes';
-    const k = 1024;
+    if (bytes == null || !Number.isFinite(Number(bytes)) || Number(bytes) < 0) return '—';
+    if (Number(bytes) === 0) return '0 Bytes';
     const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB', 'PB'];
-    const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1);
-    return Math.round(bytes / Math.pow(k, i) * 100) / 100 + ' ' + sizes[i];
+    const index = Math.min(Math.floor(Math.log(Number(bytes)) / Math.log(1024)), sizes.length - 1);
+    return Math.round(Number(bytes) / Math.pow(1024, index) * 100) / 100 + ' ' + sizes[index];
 }
 
-function getLanguageFlag(langCode) {
-    const flagMap = {
-        'en': '🇬🇧', 'en-US': '🇺🇸', 'en-GB': '🇬🇧',
-        'es': '🇪🇸', 'fr': '🇫🇷', 'de': '🇩🇪', 'it': '🇮🇹',
-        'pt': '🇵🇹', 'pt-BR': '🇧🇷', 'pt-PT': '🇵🇹',
-        'ru': '🇷🇺', 'zh': '🇨🇳', 'ja': '🇯🇵', 'ko': '🇰🇷',
-        'el': '🇬🇷', 'uk': '🇺🇦', 'ar': '🇸🇦', 'tl': '🇵🇭',
-        'tr': '🇹🇷', 'sk': '🇸🇰', 'hr': '🇭🇷',
-    };
-    return flagMap[langCode] || '🌐';
+function formatSignalValue(value, units) {
+    const number = Number(value);
+    if (!Number.isFinite(number) || number <= 0) return '—';
+    const [scale, unit] = units.find(([scale]) => number >= scale) || units[units.length - 1];
+    return `${Number((number / scale).toFixed(6))} ${unit}`;
 }
 
-function FileTableRow({ item, selectionMode, isSelected, onToggleSelection, onShowDetails, onDownload, onDelete, onProcessingMenu, timezone, t }) {
-    const isRecording = item.type === 'recording';
-
-    const formatTime = (isoDate) => {
-        const date = new Date(isoDate);
-        return date.toLocaleTimeString('en-US', { timeZone: timezone });
+function getFileType(item, t) {
+    const bundleType = getCaptureBundleType(item);
+    if (bundleType) return t('bundle_types.' + item.folder_kind, {defaultValue: bundleType.label});
+    const types = {
+        recording: 'IQ Recording',
+        audio: 'Audio',
+        transcription: 'Transcription',
+        snapshot: 'Waterfall',
     };
+    if (types[item.type]) return types[item.type];
+    if (item.type === 'decoded_folder') {
+        return item.folder_kind === 'observation' ? 'Observation Folder' : 'SatDump Folder';
+    }
+    if (item.type !== 'decoded') return item.type;
+    if (item.decoder_type === 'SSTV') return 'SSTV Image';
+    if (['BPSK', 'FSK', 'GFSK', 'GMSK'].includes(item.decoder_type)) return 'Packet';
+    return item.decoder_type || 'Decoded';
+}
 
-    const getFileType = () => {
-        if (item.type === 'recording') {
-            return 'IQ Recording';
-        } else if (item.type === 'decoded_folder') {
-            return 'SatDump Folder';
-        } else if (item.type === 'decoded') {
-            if (item.decoder_type === 'SSTV') {
-                return 'SSTV Image';
-            } else if (item.decoder_type === 'BPSK' || item.decoder_type === 'FSK' || item.decoder_type === 'GFSK' || item.decoder_type === 'GMSK') {
-                return 'Packet';
-            } else if (item.decoder_type) {
-                return item.decoder_type;
-            }
-            return 'Decoded';
-        } else if (item.type === 'audio') {
-            return 'Audio';
-        } else if (item.type === 'transcription') {
-            return 'Transcription';
-        } else if (item.type === 'snapshot') {
-            return 'Waterfall';
-        }
-        return item.type;
+function FileTypeIcon({ item }) {
+    const sx = {fontSize: 24};
+    if (item.type === 'decoded_folder') return <CaptureBundleIcon item={item} sx={sx} />;
+    if (item.type === 'recording') return <FiberManualRecordIcon sx={{...sx, color: 'error.main'}} />;
+    if (item.type === 'audio') return <AudiotrackIcon sx={{...sx, color: 'info.main'}} />;
+    if (item.type === 'transcription') return <SubjectIcon sx={{...sx, color: 'secondary.main'}} />;
+    if (item.type === 'snapshot') return <CameraAltIcon sx={{...sx, color: 'primary.main'}} />;
+    return item.decoder_type === 'SSTV'
+        ? <ImageIcon sx={{...sx, color: 'success.main'}} />
+        : <InsertDriveFileIcon sx={{...sx, color: 'success.main'}} />;
+}
+
+function FileTime({ item, sortBy, timezone, t }) {
+    const date = getFileBrowserDate(item, sortBy);
+    const approximate = isFileBrowserDateApproximate(item, sortBy);
+    return (
+        <Tooltip title={approximate ? t('dates.approximate', 'Capture date estimated from file modification time') : ''}>
+            <Typography variant="body2" noWrap sx={{fontVariantNumeric: 'tabular-nums'}}>
+                {approximate && '≈ '}
+                {date ? new Date(date).toLocaleTimeString('en-US', {timeZone: timezone}) : '—'}
+            </Typography>
+        </Tooltip>
+    );
+}
+
+function FileTableRow({
+    item, sortBy, selectionMode, isSelected, onToggleSelection, onShowDetails,
+    onOpenActions, actionsOpen, menuId, timezone, columns, columnVisibility, t,
+}) {
+    const name = item.displayName || item.name || item.filename || item.foldername;
+    const type = getFileType(item, t);
+    const source = getFileBrowserSource(item);
+    // Grouped captures can already use the full source identity as their name.
+    const distinctSource = source && source !== name ? source : '';
+    const isRecording = item.recording_in_progress || (item.type === 'audio' && item.status === 'recording');
+    const activityLabel = isRecording || item.observation_in_progress
+        ? t('file_table_view.' + (isRecording ? 'recording' : 'in_progress'))
+        : '';
+    const iconLabel = activityLabel ? `${type} · ${activityLabel}` : type;
+    const activate = () => selectionMode ? onToggleSelection(item) : onShowDetails(item);
+    const textCellSx = {verticalAlign: 'middle', overflow: 'hidden'};
+    // Audio has a tuned VFO frequency; IQ recordings use their capture center frequency.
+    const frequency = item.frequency_hz ?? item.vfo_frequency ?? item.metadata?.vfo_frequency
+        ?? item.center_frequency ?? item.metadata?.center_frequency
+        ?? (item.frequency_mhz == null ? null : Number(item.frequency_mhz) * 1e6);
+    const values = {
+        type,
+        source: distinctSource || '—',
+        frequency: formatSignalValue(frequency, [[1e9, 'GHz'], [1e6, 'MHz'], [1e3, 'kHz'], [1, 'Hz']]),
+        sampleRate: formatSignalValue(item.sample_rate ?? item.metadata?.sample_rate, [[1e6, 'Msps'], [1e3, 'ksps'], [1, 'sps']]),
+        summary: getFileBrowserSummary(item, t) || '—',
+        size: formatBytes(item.data_size ?? item.size),
     };
-
-    const getTypeIcon = () => {
-        if (item.type === 'recording') {
-            return <FiberManualRecordIcon sx={{
-                color: 'error.main',
-                fontSize: 32,
-                ...(item.recording_in_progress && {
-                    animation: 'pulse 1.5s ease-in-out infinite',
-                    '@keyframes pulse': {
-                        '0%, 100%': { opacity: 1 },
-                        '50%': { opacity: 0.4 }
-                    }
-                })
-            }} />;
-        } else if (item.type === 'decoded_folder') {
-            return <FolderIcon sx={{ color: 'warning.main', fontSize: 32 }} />;
-        } else if (item.type === 'decoded') {
-            // Use image icon for SSTV files
-            if (item.decoder_type === 'SSTV') {
-                return <ImageIcon sx={{ color: 'success.main', fontSize: 32 }} />;
-            }
-            return <InsertDriveFileIcon sx={{ color: 'success.main', fontSize: 32 }} />;
-        } else if (item.type === 'audio') {
-            return <AudiotrackIcon sx={{
-                color: 'info.main',
-                fontSize: 32,
-                ...(item.status === 'recording' && {
-                    animation: 'pulse 1.5s ease-in-out infinite',
-                    '@keyframes pulse': {
-                        '0%, 100%': { opacity: 1 },
-                        '50%': { opacity: 0.4 }
-                    }
-                })
-            }} />;
-        } else if (item.type === 'transcription') {
-            return <SubjectIcon sx={{ color: 'secondary.main', fontSize: 32 }} />;
-        } else {
-            return <CameraAltIcon sx={{ color: 'primary.main', fontSize: 32 }} />;
-        }
-    };
-
-    const getSatelliteName = () => {
-        if (isRecording && item.metadata?.target_satellite_name) {
-            return item.metadata.target_satellite_name;
-        }
-        if (item.type === 'decoded_folder' && item.satellite_name) {
-            return item.satellite_name;
-        }
-        if (item.type === 'decoded' && item.satellite_name) {
-            return item.satellite_name;
-        }
-        if (item.type === 'audio' && item.satellite_name) {
-            return item.satellite_name;
-        }
-        if (item.type === 'transcription' && item.satellite_name) {
-            return item.satellite_name;
-        }
-        return null;
-    };
-
-    const renderDetailChips = () => {
-        const chips = [];
-
-        // Recording chips
-        if (isRecording) {
-            if (item.metadata?.sample_rate) {
-                chips.push(
-                    <Chip
-                        key="sample-rate"
-                        label={`🎚️ ${(item.metadata.sample_rate / 1e6).toFixed(2)} MHz`}
-                        size="small"
-                        variant="outlined"
-                        color="primary"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-            if (item.duration) {
-                chips.push(
-                    <Chip
-                        key="duration"
-                        label={`⏱️ ${item.duration}`}
-                        size="small"
-                        variant="outlined"
-                        color="error"
-                        sx={{ height: '20px', fontSize: '0.65rem', fontFamily: 'monospace' }}
-                    />
-                );
-            }
-            if (item.metadata?.center_frequency) {
-                chips.push(
-                    <Chip
-                        key="frequency"
-                        label={`📡 ${(item.metadata.center_frequency / 1e6).toFixed(2)} MHz`}
-                        size="small"
-                        variant="outlined"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-            if (item.metadata?.description) {
-                chips.push(
-                    <Chip
-                        key="description"
-                        label={`📝 ${item.metadata.description}`}
-                        size="small"
-                        variant="outlined"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-            if (item.recording_in_progress) {
-                chips.push(
-                    <Chip
-                        key="recording"
-                        label="🔴 Recording"
-                        size="small"
-                        color="error"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-        }
-
-        // Decoded folder chips
-        if (item.type === 'decoded_folder') {
-            if (Number(item.image_count) > 0) {
-                chips.push(
-                    <Chip
-                        key="image-count"
-                        label={`${item.image_count} images`}
-                        size="small"
-                        variant="outlined"
-                        color="success"
-                        icon={<ImageIcon />}
-                        sx={{ height: '20px', fontSize: '0.65rem', '& .MuiChip-icon': { fontSize: '0.85rem' } }}
-                    />
-                );
-            }
-            if (item.pipeline) {
-                chips.push(
-                    <Chip
-                        key="pipeline"
-                        label={item.pipeline.toUpperCase()}
-                        size="small"
-                        variant="outlined"
-                        color="info"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-        }
-
-        // Decoded chips
-        if (item.type === 'decoded') {
-            if (item.decoder_type) {
-                chips.push(
-                    <Chip
-                        key="decoder"
-                        label={`🔧 ${item.decoder_type}`}
-                        size="small"
-                        variant="outlined"
-                        color="success"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-            if (item.decoder_mode) {
-                chips.push(
-                    <Chip
-                        key="mode"
-                        label={`📡 ${item.decoder_mode}`}
-                        size="small"
-                        variant="outlined"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-            if (item.baudrate) {
-                chips.push(
-                    <Chip
-                        key="baudrate"
-                        label={`⚡ ${item.baudrate} bd`}
-                        size="small"
-                        variant="outlined"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-            if (item.width && item.height) {
-                chips.push(
-                    <Chip
-                        key="dimensions"
-                        label={`📐 ${item.width}×${item.height}`}
-                        size="small"
-                        variant="outlined"
-                        color="primary"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-            if (item.frequency_mhz) {
-                chips.push(
-                    <Chip
-                        key="frequency"
-                        label={`📻 ${item.frequency_mhz.toFixed(2)} MHz`}
-                        size="small"
-                        variant="outlined"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-            if (item.transmitter_description) {
-                chips.push(
-                    <Chip
-                        key="transmitter"
-                        label={`🛰️ ${item.transmitter_description}`}
-                        size="small"
-                        variant="outlined"
-                        color="secondary"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-        }
-
-        // Audio chips
-        if (item.type === 'audio') {
-            if (item.vfo_number) {
-                chips.push(
-                    <Chip
-                        key="vfo"
-                        label={`📻 VFO ${item.vfo_number}`}
-                        size="small"
-                        variant="outlined"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-            if (item.demodulator_type) {
-                chips.push(
-                    <Chip
-                        key="demod"
-                        label={`🎚️ ${item.demodulator_type.toUpperCase()}`}
-                        size="small"
-                        variant="outlined"
-                        color="info"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-            if (item.center_frequency) {
-                chips.push(
-                    <Chip
-                        key="frequency"
-                        label={`📡 ${(item.center_frequency / 1e6).toFixed(2)} MHz`}
-                        size="small"
-                        variant="outlined"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-            if (item.duration_seconds) {
-                const mins = Math.floor(item.duration_seconds / 60);
-                const secs = Math.floor(item.duration_seconds % 60);
-                chips.push(
-                    <Chip
-                        key="duration"
-                        label={`⏱️ ${mins}:${String(secs).padStart(2, '0')}`}
-                        size="small"
-                        variant="outlined"
-                        color="error"
-                        sx={{ height: '20px', fontSize: '0.65rem', fontFamily: 'monospace' }}
-                    />
-                );
-            }
-            if (item.status === 'recording') {
-                chips.push(
-                    <Chip
-                        key="recording"
-                        label="🔴 Recording"
-                        size="small"
-                        color="error"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-        }
-
-        // Snapshot chips
-        if (item.type === 'snapshot') {
-            if (item.width && item.height) {
-                chips.push(
-                    <Chip
-                        key="dimensions"
-                        label={`📐 ${item.width}×${item.height}`}
-                        size="small"
-                        variant="outlined"
-                        color="primary"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-        }
-
-        // Transcription chips
-        if (item.type === 'transcription') {
-            if (item.vfo_number) {
-                chips.push(
-                    <Chip
-                        key="vfo"
-                        label={`📻 VFO ${item.vfo_number}`}
-                        size="small"
-                        variant="outlined"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-            if (item.provider) {
-                chips.push(
-                    <Chip
-                        key="provider"
-                        label={`🤖 ${item.provider}`}
-                        size="small"
-                        variant="outlined"
-                        color="secondary"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-            if (item.language) {
-                chips.push(
-                    <Chip
-                        key="language"
-                        label={`${getLanguageFlag(item.language)} ${item.language.toUpperCase()}`}
-                        size="small"
-                        variant="outlined"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-            if (item.translate_to) {
-                chips.push(
-                    <Chip
-                        key="translate"
-                        label={`→ ${getLanguageFlag(item.translate_to)} ${item.translate_to.toUpperCase()}`}
-                        size="small"
-                        variant="outlined"
-                        color="info"
-                        sx={{ height: '20px', fontSize: '0.65rem' }}
-                    />
-                );
-            }
-        }
-
-        return chips;
-    };
-
-    const satelliteName = getSatelliteName();
-    const detailChips = renderDetailChips();
 
     return (
         <TableRow
             hover
             selected={isSelected}
-            onClick={() => selectionMode ? onToggleSelection(item) : null}
-            sx={{
-                cursor: selectionMode ? 'pointer' : 'default',
-                ...(item.recording_in_progress && {
-                    backgroundColor: 'rgba(211, 47, 47, 0.08)',
-                }),
-                '&:hover': selectionMode ? {} : {
-                    backgroundColor: item.recording_in_progress ? 'rgba(211, 47, 47, 0.12)' : 'action.hover',
-                },
-                '& > td': {
-                    borderBottom: '1px solid',
-                    borderBottomColor: 'divider',
-                },
-                '&:last-child > td': {
-                    borderBottom: 'none',
+            tabIndex={0}
+            onClick={activate}
+            onKeyDown={(event) => {
+                // Nested controls keep their own keyboard behavior.
+                if (event.target === event.currentTarget && ['Enter', ' '].includes(event.key)) {
+                    event.preventDefault();
+                    activate();
                 }
+            }}
+            sx={{
+                cursor: 'pointer',
+                ...(isRecording && {backgroundColor: 'rgba(211, 47, 47, 0.08)'}),
+                '&:focus-visible': {outline: '2px solid', outlineColor: 'primary.main', outlineOffset: -2},
+                '& > td': {borderBottom: '1px solid', borderBottomColor: 'divider'},
+                '&:last-child > td': {borderBottom: 'none'},
             }}
         >
             {selectionMode && (
-                <TableCell padding="checkbox" sx={{ verticalAlign: 'middle' }} onClick={(e) => e.stopPropagation()}>
+                <TableCell padding="checkbox" onClick={(event) => event.stopPropagation()}>
                     <Checkbox
                         checked={isSelected}
                         onChange={() => onToggleSelection(item)}
+                        slotProps={{input: {'aria-label': t('file_table_view.select_item', {name})}}}
+                        sx={{width: 44, height: 44}}
                     />
                 </TableCell>
             )}
-            <TableCell sx={{ width: 50 }}>
-                <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                    <Tooltip title={item.type}>
-                        {getTypeIcon()}
-                    </Tooltip>
-                </Box>
-            </TableCell>
-            <TableCell sx={{ verticalAlign: 'middle' }}>
-                <Box>
-                    <Tooltip title={item.displayName}>
-                        <Typography
-                            variant="body2"
-                            sx={{
-                                fontFamily: 'monospace',
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
-                            }}
-                        >
-                            {item.displayName}
-                        </Typography>
-                    </Tooltip>
-                    {detailChips.length > 0 && (
-                        <Box sx={{ display: 'flex', gap: 0.5, mt: 0.5, flexWrap: 'wrap' }}>
-                            {detailChips}
+            <TableCell sx={textCellSx}>
+                <Box sx={{display: 'flex', alignItems: 'center', gap: 1, minWidth: 0}}>
+                    <Tooltip title={iconLabel}>
+                        <Box role="img" aria-label={iconLabel} sx={{display: 'flex', flexShrink: 0, position: 'relative'}}>
+                            <FileTypeIcon item={item} />
+                            {/* Overlay activity on the icon so active rows keep the same text layout. */}
+                            {activityLabel && (
+                                <Box component="span" aria-hidden="true" sx={{
+                                    position: 'absolute', bottom: -1, right: -1,
+                                    width: 12, height: 12, boxSizing: 'border-box',
+                                    borderRadius: '50%', border: '2px solid', borderColor: 'background.paper',
+                                    backgroundColor: isRecording ? 'error.main' : 'warning.main',
+                                    animation: 'file-activity-pulse 1.5s ease-in-out infinite',
+                                    '@keyframes file-activity-pulse': {
+                                        '0%, 100%': {opacity: 1},
+                                        '50%': {opacity: 0.4},
+                                    },
+                                    '@media (prefers-reduced-motion: reduce)': {animation: 'none'},
+                                }} />
+                            )}
                         </Box>
-                    )}
-                </Box>
-            </TableCell>
-            <TableCell align="right" sx={{ verticalAlign: 'middle' }}>
-                <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
-                    {formatBytes(item.data_size || item.size)}
-                </Typography>
-            </TableCell>
-            <TableCell sx={{ verticalAlign: 'middle' }}>
-                <Typography variant="body2">
-                    {getFileType()}
-                </Typography>
-            </TableCell>
-            <TableCell sx={{ verticalAlign: 'middle' }}>
-                {satelliteName ? (
-                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
-                        <SatelliteAltIcon sx={{ fontSize: 16, color: 'text.secondary' }} />
-                        <Typography variant="body2">{satelliteName}</Typography>
-                    </Box>
-                ) : (
-                    <Typography variant="body2" color="text.disabled">—</Typography>
-                )}
-            </TableCell>
-            <TableCell sx={{ verticalAlign: 'middle' }}>
-                <Typography variant="body2">
-                    {formatTime(item.modified || item.created)}
-                </Typography>
-            </TableCell>
-            <TableCell align="right" onClick={(e) => e.stopPropagation()} sx={{ verticalAlign: 'middle' }}>
-                <Box sx={{ display: 'flex', gap: 0.5, justifyContent: 'flex-end', alignItems: 'center' }}>
-                    <Tooltip title={t('actions.view_details', 'View Details')}>
-                        <IconButton
-                            size="small"
-                            onClick={() => onShowDetails(item)}
-                        >
-                            <InfoIcon fontSize="small" />
-                        </IconButton>
                     </Tooltip>
-                    <Tooltip title={t('actions.download', 'Download')}>
-                        <IconButton
-                            size="small"
-                            onClick={() => onDownload(item)}
-                        >
-                            <DownloadIcon fontSize="small" />
-                        </IconButton>
-                    </Tooltip>
-                    {item.type === 'recording' && onProcessingMenu && (
-                        <Tooltip title="Recording Actions">
-                            <IconButton
-                                size="small"
-                                color="primary"
-                                onClick={(event) => onProcessingMenu(event, item)}
-                            >
-                                <BuildIcon fontSize="small" />
-                            </IconButton>
+                    <Box sx={{minWidth: 0, flex: 1}}>
+                        <Tooltip title={name}>
+                            <Typography variant="body2" noWrap sx={{fontFamily: 'monospace'}}>{name}</Typography>
                         </Tooltip>
-                    )}
-                    <Tooltip title={t('actions.delete', 'Delete')}>
-                        <IconButton
-                            size="small"
-                            color="error"
-                            onClick={() => onDelete(item)}
-                        >
-                            <DeleteIcon fontSize="small" />
-                        </IconButton>
-                    </Tooltip>
+                        {!columns.type && columnVisibility.type !== false && (
+                            <Typography variant="caption" color="text.secondary" noWrap display="block">{type}</Typography>
+                        )}
+                        {!columns.source && columnVisibility.source !== false && distinctSource && (
+                            <Typography variant="caption" color="text.secondary" noWrap display="block" title={source}>
+                                {distinctSource}
+                            </Typography>
+                        )}
+                        {!columns.time && columnVisibility.time !== false && <FileTime item={item} sortBy={sortBy} timezone={timezone} t={t} />}
+                        <FileSearchMatch item={item} />
+                    </Box>
                 </Box>
+            </TableCell>
+            {FILE_TABLE_COLUMNS.filter(({key}) => columns[key]).map(({key, align}) => (
+                <TableCell key={key} align={align} sx={textCellSx}>
+                    {key === 'time' ? <FileTime item={item} sortBy={sortBy} timezone={timezone} t={t} /> : (
+                        <Typography variant="body2" noWrap={key !== 'summary'} title={values[key]} sx={{
+                            ...(key === 'summary' && {overflowWrap: 'anywhere'}),
+                            ...(['size', 'frequency', 'sampleRate'].includes(key) && {fontFamily: 'monospace'}),
+                        }}>{values[key]}</Typography>
+                    )}
+                </TableCell>
+            ))}
+            <TableCell align="right" onClick={(event) => event.stopPropagation()} sx={{p: 0.5}}>
+                <IconButton
+                    aria-label={t('file_table_view.actions_for', {name})}
+                    aria-haspopup="menu"
+                    aria-expanded={actionsOpen ? true : undefined}
+                    aria-controls={actionsOpen ? menuId : undefined}
+                    onClick={(event) => onOpenActions(event, item)}
+                    sx={{width: 44, height: 44}}
+                >
+                    <MoreVertIcon />
+                </IconButton>
             </TableCell>
         </TableRow>
     );
@@ -589,81 +229,134 @@ function FileTableRow({ item, selectionMode, isSelected, onToggleSelection, onSh
 
 export default function FileTableView({
     filesByDay,
+    sortBy = 'latest_activity',
     selectionMode,
-    selectedItems,
+    selectedItems = [],
     onToggleSelection,
     onShowDetails,
     onDownload,
     onDelete,
     onProcessingMenu,
     timezone,
+    columnVisibility = {},
+    headerActions,
 }) {
     const { t } = useTranslation('filebrowser');
+    const columns = useFileTableColumns(columnVisibility);
+    const visibleColumns = FILE_TABLE_COLUMNS.filter(({key}) => columns[key]);
+    const minWidth = 220 + 60 + (selectionMode ? 52 : 0)
+        + visibleColumns.reduce((width, column) => width + column.width, 0);
+    const [menu, setMenu] = useState(null);
+    const menuId = useId();
+    const openActions = (event, item) => setMenu({anchorEl: event.currentTarget, item});
+    const runAction = (callback) => {
+        const item = menu.item;
+        setMenu(null);
+        callback(item);
+    };
 
     return (
-        <Box>
-            {filesByDay.map((dayGroup) => {
-                return (
-                    <Box key={dayGroup.dateKey} sx={{ mb: 3 }}>
-                        <Box sx={{
-                            p: 2,
-                            backgroundColor: 'action.hover',
-                            borderRadius: '4px 4px 0 0',
-                            display: 'flex',
-                            alignItems: 'center'
-                        }}>
-                            <Typography variant="h6" sx={{ fontWeight: 600 }}>
-                                {dayGroup.dateKey}
-                            </Typography>
-                            <Chip
-                                label={`${dayGroup.files.length} file${dayGroup.files.length !== 1 ? 's' : ''}`}
-                                size="small"
-                                sx={{ ml: 2 }}
-                            />
-                        </Box>
-                        <TableContainer component={Paper} elevation={0}>
-                            <Table size="small">
-                                <TableHead>
-                                    <TableRow>
-                                        {selectionMode && <TableCell padding="checkbox" sx={{ width: 50 }}></TableCell>}
-                                        <TableCell sx={{ width: 50 }}></TableCell>
-                                        <TableCell>Name</TableCell>
-                                        <TableCell align="right">Size</TableCell>
-                                        <TableCell>Type</TableCell>
-                                        <TableCell>🛰️ Satellite</TableCell>
-                                        <TableCell>Time</TableCell>
-                                        <TableCell align="right">Actions</TableCell>
-                                    </TableRow>
-                                </TableHead>
-                                <TableBody>
-                                    {dayGroup.files.map((item) => {
-                                        const isRecording = item.type === 'recording';
-                                        const isFolder = item.type === 'decoded_folder';
-                                        const key = isRecording ? item.name : (isFolder ? item.foldername : item.filename);
-                                        const isSelected = selectedItems.includes(key);
-
-                                        return (
-                                            <FileTableRow
-                                                key={key}
-                                                item={item}
-                                                selectionMode={selectionMode}
-                                                isSelected={isSelected}
-                                                onToggleSelection={onToggleSelection}
-                                                onShowDetails={onShowDetails}
-                                                onDownload={onDownload}
-                                                onDelete={onDelete}
-                                                onProcessingMenu={onProcessingMenu}
-                                                timezone={timezone}
-                                                t={t}
-                                            />
-                                        );
-                                    })}
-                                </TableBody>
-                            </Table>
-                        </TableContainer>
+        <Box sx={{minWidth: 0, width: '100%'}}>
+            {filesByDay.map((dayGroup, groupIndex) => (
+                <Box key={dayGroup.dateKey} sx={{mb: 3, minWidth: 0}}>
+                    <Box sx={{
+                        p: {xs: 1.5, sm: 2},
+                        backgroundColor: 'action.hover',
+                        borderRadius: '4px 4px 0 0',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 1,
+                        minWidth: 0,
+                    }}>
+                        <Typography variant="h6" noWrap sx={{fontWeight: 600, minWidth: 0}}>
+                            {dayGroup.dateKey}
+                        </Typography>
+                        <Chip label={t('file_table_view.files', {count: dayGroup.files.length})} size="small" sx={{flexShrink: 0}} />
+                        {/* One shared control configures every date group in the listing. */}
+                        {groupIndex === 0 && headerActions && (
+                            <Box sx={{ml: 'auto', display: 'flex', flexShrink: 0}}>{headerActions}</Box>
+                        )}
                     </Box>
-                );
-            })}
+                    <TableContainer component={Paper} elevation={0}>
+                        {/* Explicitly enabled columns scroll inside the table instead of widening the page. */}
+                        <Table size="small" aria-label={dayGroup.dateKey} sx={{
+                            tableLayout: 'fixed', width: '100%', minWidth,
+                            '& th, & td': {px: {xs: 1, sm: 1.5}},
+                            '& th:last-child, & td:last-child, & .MuiTableCell-paddingCheckbox': {px: 0.5},
+                            '& th': {overflowWrap: 'anywhere'},
+                        }}>
+                            <colgroup>
+                                {selectionMode && <col style={{width: 52}} />}
+                                <col />
+                                {visibleColumns.map(({key, width}) => <col key={key} style={{width}} />)}
+                                <col style={{width: 60}} />
+                            </colgroup>
+                            <TableHead>
+                                <TableRow>
+                                    {selectionMode && <TableCell padding="checkbox" />}
+                                    <TableCell>{t('file_table_view.name', 'Name')}</TableCell>
+                                    {visibleColumns.map(column => <TableCell key={column.key} align={column.align}>
+                                        {getFileTableColumnLabel(column, sortBy, t)}
+                                    </TableCell>)}
+                                    <TableCell align="right" aria-label={t('file_table_view.actions', 'Actions')} />
+                                </TableRow>
+                            </TableHead>
+                            <TableBody>
+                                {dayGroup.files.map((item) => (
+                                    <FileTableRow
+                                        key={item.id}
+                                        item={item}
+                                        sortBy={sortBy}
+                                        selectionMode={selectionMode}
+                                        isSelected={selectedItems.includes(item.id)}
+                                        onToggleSelection={onToggleSelection}
+                                        onShowDetails={onShowDetails}
+                                        onOpenActions={openActions}
+                                        actionsOpen={menu?.item.id === item.id}
+                                        menuId={menuId}
+                                        timezone={timezone}
+                                        columns={columns}
+                                        columnVisibility={columnVisibility}
+                                        t={t}
+                                    />
+                                ))}
+                            </TableBody>
+                        </Table>
+                    </TableContainer>
+                </Box>
+            ))}
+            <Menu
+                id={menuId}
+                anchorEl={menu?.anchorEl}
+                open={Boolean(menu)}
+                onClose={() => setMenu(null)}
+                slotProps={{list: {'aria-label': menu ? t('file_table_view.actions_for', {name: menu.item.displayName || menu.item.name || menu.item.filename || menu.item.foldername}) : undefined}}}
+            >
+                <MenuItem onClick={() => runAction(onShowDetails)}>
+                    <ListItemIcon><InfoIcon fontSize="small" /></ListItemIcon>
+                    <ListItemText>{t('actions.view_details', 'View Details')}</ListItemText>
+                </MenuItem>
+                <MenuItem onClick={() => runAction(onDownload)}>
+                    <ListItemIcon><DownloadIcon fontSize="small" /></ListItemIcon>
+                    <ListItemText>{t('actions.download', 'Download')}</ListItemText>
+                </MenuItem>
+                {menu?.item.type === 'recording' && onProcessingMenu && (
+                    <MenuItem onClick={() => {
+                        // The row button stays mounted when this menu closes, so the
+                        // existing processing menu receives a stable anchor element.
+                        const {anchorEl, item} = menu;
+                        setMenu(null);
+                        onProcessingMenu({currentTarget: anchorEl}, item);
+                    }}>
+                        <ListItemIcon><BuildIcon fontSize="small" /></ListItemIcon>
+                        <ListItemText>{t('file_table_view.recording_actions', 'Recording Actions')}</ListItemText>
+                    </MenuItem>
+                )}
+                <MenuItem onClick={() => runAction(onDelete)} sx={{color: 'error.main'}}>
+                    <ListItemIcon><DeleteIcon fontSize="small" color="error" /></ListItemIcon>
+                    <ListItemText>{t('actions.delete', 'Delete')}</ListItemText>
+                </MenuItem>
+            </Menu>
         </Box>
     );
 }

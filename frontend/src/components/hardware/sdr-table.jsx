@@ -24,9 +24,13 @@ import {DataGrid, gridClasses} from "@mui/x-data-grid";
 import Stack from "@mui/material/Stack";
 import {
     Alert,
-    AlertTitle,
     Button,
+    Chip,
+    CircularProgress,
+    Divider,
     FormControl,
+    FormHelperText,
+    IconButton,
     InputAdornment,
     InputLabel,
     MenuItem,
@@ -34,6 +38,7 @@ import {
     ToggleButton,
     ToggleButtonGroup,
     TextField,
+    Tooltip,
     Typography
 } from "@mui/material";
 import { alpha } from '@mui/material/styles';
@@ -55,16 +60,26 @@ import {
     setFormValues,
     resetFormValues,
     fetchSoapySDRServers,
+    getSoapyServerKey,
+    querySoapySDRServer,
     setSelectedSdrDevice,
     fetchLocalSoapySDRDevices,
     startSoapySDRDiscovery,
     fetchLocalRtlSdrDevices,
+    fetchLocalUhdDevices,
+    fetchLocalAirspyDevices,
 } from './sdr-slice.jsx';
 import Paper from "@mui/material/Paper";
+import CapsButton from '../common/capsbutton.jsx';
 import MemoryIcon from '@mui/icons-material/Memory';
 import DnsIcon from '@mui/icons-material/Dns';
+import RefreshIcon from '@mui/icons-material/Refresh';
+import EditOutlinedIcon from '@mui/icons-material/EditOutlined';
 import {toRowSelectionModel, toSelectedIds} from '../../utils/datagrid-selection.js';
 import SelectionActionBar from './selection-action-bar.jsx';
+import SoapyProbeControls from './soapy-probe-controls.jsx';
+import SoapyServersPanel from './soapy-servers-panel.jsx';
+import {stopBackgroundTask, taskStopped} from '../tasks/tasks-slice.jsx';
 
 // SDR type field configurations with default values
 const sdrTypeFields = {
@@ -119,6 +134,7 @@ const sdrTypeFields = {
             host: '',
             port: 55132,
             name: 'SoapySDR Remote',
+            stream_protocol: 'udp',
             frequency_min: 24,
             frequency_max: 1800,
             driver: '',
@@ -145,6 +161,28 @@ const sdrTypeFields = {
             frequency_max: 6000,
             serial: ''
         }
+    },
+    airspy: {
+        excludeFields: ['host', 'port'],
+        fields: ['name', 'frequency_min', 'frequency_max', 'driver', 'serial'],
+        defaults: {
+            name: 'Airspy',
+            frequency_min: 24,
+            frequency_max: 1750,
+            driver: 'airspy',
+            serial: ''
+        }
+    },
+    airspyhf: {
+        excludeFields: ['host', 'port'],
+        fields: ['name', 'frequency_min', 'frequency_max', 'driver', 'serial'],
+        defaults: {
+            name: 'Airspy HF+',
+            frequency_min: 0.009,
+            frequency_max: 260,
+            driver: 'airspyhf',
+            serial: ''
+        }
     }
 };
 
@@ -163,6 +201,114 @@ const getMergedRtlValue = (type) => {
 };
 
 const isMergedRtlValue = (value) => value === 'rtlsdrusb' || value === 'rtlsdrtcp';
+const MAX_ANTENNA_LABEL_LENGTH = 64;
+
+const getSdrProbeKey = (values) => JSON.stringify([
+    values.id, values.type, values.host, values.port, values.driver, values.serial,
+]);
+
+const isSoapyDiscoveryTask = (task) => {
+    if (!task) return false;
+    const name = String(task.name || '').toLowerCase();
+    const command = String(task.command || '').toLowerCase();
+    return (
+        command.includes('soapysdr_discovery') ||
+        command.includes('soapysdr_quick_refresh') ||
+        name.includes('soapysdr discovery') ||
+        name.includes('soapysdr refresh')
+    );
+};
+
+const normalizeAntennaPorts = (ports) => {
+    if (!Array.isArray(ports)) return [];
+    const normalized = [];
+    ports.forEach((port) => {
+        const portName = String(port || '').trim();
+        if (portName && !normalized.includes(portName)) {
+            normalized.push(portName);
+        }
+    });
+    return normalized;
+};
+
+const normalizeAntennaInfo = (antennas) => ({
+    rx: normalizeAntennaPorts(antennas?.rx),
+    tx: normalizeAntennaPorts(antennas?.tx),
+});
+
+const mergeAntennaPortLists = (...lists) => {
+    const merged = [];
+    lists.forEach((list) => {
+        if (!Array.isArray(list)) return;
+        list.forEach((port) => {
+            const portName = String(port || '').trim();
+            if (!portName || merged.includes(portName)) return;
+            merged.push(portName);
+        });
+    });
+    return merged;
+};
+
+const normalizeAntennaLabels = (labels) => {
+    if (!labels || typeof labels !== 'object') return {};
+
+    const normalized = {};
+    ['rx', 'tx'].forEach((direction) => {
+        const directionLabels = labels[direction];
+        if (!directionLabels || typeof directionLabels !== 'object') return;
+
+        const cleanEntries = {};
+        Object.entries(directionLabels).forEach(([internalName, userLabel]) => {
+            const key = String(internalName || '').trim();
+            const value = String(userLabel ?? '');
+            if (!key) return;
+            // Keep empty labels so we can persist the full known port map.
+            cleanEntries[key] = value.slice(0, MAX_ANTENNA_LABEL_LENGTH);
+        });
+
+        if (Object.keys(cleanEntries).length > 0) {
+            normalized[direction] = cleanEntries;
+        }
+    });
+
+    return normalized;
+};
+
+const toDisplayServerName = (value) => {
+    const raw = String(value || '').trim();
+    if (!raw) return '';
+
+    const stripped = raw
+        .replace(/\._soapy\._tcp\.local\.?$/i, '')
+        .replace(/\.local\.?$/i, '')
+        .trim();
+    return stripped || raw;
+};
+
+const toTaskTimestampMs = (value) => {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric) || numeric <= 0) return null;
+    return numeric > 1e12 ? numeric : numeric * 1000;
+};
+
+const toTaskDurationMs = (value) => {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric) || numeric <= 0) return null;
+    // Backend durations are in seconds; keep a defensive path for ms values.
+    return numeric > 1_000_000 ? numeric : numeric * 1000;
+};
+
+const formatTaskDuration = (durationMs) => {
+    if (!durationMs || durationMs < 0) return '-';
+    const totalSeconds = Math.floor(durationMs / 1000);
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+
+    if (hours > 0) return `${hours}h ${minutes}m ${seconds}s`;
+    if (minutes > 0) return `${minutes}m ${seconds}s`;
+    return `${seconds}s`;
+};
 
 
 export default function SDRsPage() {
@@ -171,10 +317,24 @@ export default function SDRsPage() {
     const [selected, setSelected] = useState([]);
     const [pageSize, setPageSize] = useState(10);
     const [selectedRtlDevice, setSelectedRtlDevice] = useState('');
+    const [selectedUhdDevice, setSelectedUhdDevice] = useState('');
+    const [selectedAirspyDevice, setSelectedAirspyDevice] = useState('');
     const [deleteConfirmText, setDeleteConfirmText] = useState('');
     const [discovering, setDiscovering] = useState(false);
+    const [discoveryTaskId, setDiscoveryTaskId] = useState(null);
+    const [cancellingDiscovery, setCancellingDiscovery] = useState(false);
+    const [discoveryCancelFailed, setDiscoveryCancelFailed] = useState(false);
+    const discoveryRequestGeneration = useRef(0);
+    const discoveryStopInFlight = useRef(false);
+    const [manualSoapyServer, setManualSoapyServer] = useState(false);
+    const [probing, setProbing] = useState(false);
+    const [autoProbeRequest, setAutoProbeRequest] = useState(null);
+    const [probeTarget, setProbeTarget] = useState(null);
+    const [stickyAntennaPorts, setStickyAntennaPorts] = useState({ rx: [], tx: [] });
     const hasInitialized = useRef(false);
     const rtlProbeRequested = useRef(false);
+    const uhdProbeRequested = useRef(false);
+    const airspyProbeRequested = useRef(false);
     const { t } = useTranslation('hardware');
 
     const {
@@ -186,33 +346,154 @@ export default function SDRsPage() {
         openDeleteConfirm,
         formValues,
         soapyServers,
+        manualSoapyServers,
+        soapyServerQuery,
         selectedSdrDevice,
         localSoapyDevices,
         loadingLocalSDRs,
         localRtlDevices,
         loadingLocalRtlSDRs,
+        localUhdDevices,
+        loadingLocalUhdSDRs,
+        localAirspyDevices,
+        loadingLocalAirspySDRs,
     } = useSelector((state) => state.sdrs);
+    const { tasks: backgroundTasks = {} } = useSelector((state) => state.backgroundTasks);
     const rowSelectionModel = useMemo(() => toRowSelectionModel(selected), [selected]);
     const isEditing = Boolean(formValues.id);
-    const isDialogLoading = loading || loadingLocalSDRs || loadingLocalRtlSDRs;
+    const isLocalSoapyProbeLoading = formValues.type === 'soapysdrlocal' && loadingLocalSDRs;
+    const acknowledgedDiscoveryStatus = backgroundTasks[discoveryTaskId]?.status;
+    // The start acknowledgement may arrive before the shared task event.
+    const acknowledgedDiscoveryRunning = Boolean(discoveryTaskId
+        && (!acknowledgedDiscoveryStatus || acknowledgedDiscoveryStatus === 'running'));
+    useEffect(() => {
+        // Forget finished IDs before task-history pruning removes their records.
+        if (discoveryTaskId && acknowledgedDiscoveryStatus && acknowledgedDiscoveryStatus !== 'running') {
+            setDiscoveryTaskId(null);
+        }
+    }, [discoveryTaskId, acknowledgedDiscoveryStatus]);
+    const isSoapyServerDiscoveryRunning = useMemo(
+        () =>
+            acknowledgedDiscoveryRunning || Object.values(backgroundTasks).some(
+                (task) => task?.status === 'running' && isSoapyDiscoveryTask(task)
+            ),
+        [backgroundTasks, acknowledgedDiscoveryRunning]
+    );
+    // The scan keeps running after its start request has been acknowledged.
+    const isRemoteSoapyDiscoveryLoading = formValues.type === 'soapysdrremote'
+        && (discovering || isSoapyServerDiscoveryRunning);
+    const isRemoteSoapyQueryLoading = formValues.type === 'soapysdrremote'
+        && soapyServerQuery.status === 'loading';
+    const isDialogSoapyDiscoveryLoading = isRemoteSoapyDiscoveryLoading
+        || isRemoteSoapyQueryLoading || isLocalSoapyProbeLoading;
+    const dialogDiscoveryLabel = isRemoteSoapyDiscoveryLoading && cancellingDiscovery ? t('sdr.cancelling_discovery')
+        : isRemoteSoapyQueryLoading ? t('sdr.querying_server')
+        : isLocalSoapyProbeLoading ? t('sdr.probing_local') : t('sdr.discovering_servers');
+    const formServerKey = getSoapyServerKey(formValues.host, formValues.port);
+    const currentServerQuery = soapyServerQuery.endpoint === formServerKey ? soapyServerQuery : null;
+    const availableSoapyServers = useMemo(() => {
+        const servers = {};
+        Object.values(soapyServers || {}).forEach((server) => {
+            servers[getSoapyServerKey(server.ip, server.port)] = server;
+        });
+        // Manual results survive discovery updates and take precedence for their endpoint.
+        return {...servers, ...manualSoapyServers};
+    }, [soapyServers, manualSoapyServers]);
+    const useManualSoapyServer = manualSoapyServer
+        || Boolean(formValues.host && !availableSoapyServers[formServerKey]);
+    const isDialogFormInputsDisabled =
+        probing || loading || isRemoteSoapyDiscoveryLoading || isRemoteSoapyQueryLoading ||
+        loadingLocalRtlSDRs ||
+        loadingLocalUhdSDRs ||
+        loadingLocalAirspySDRs ||
+        isLocalSoapyProbeLoading;
+    // A changed connection remounts its probe controls so old replies cannot
+    // overwrite antenna information for the next selected radio.
+    const formProbeKey = getSdrProbeKey(formValues);
+    const [taskDurationTick, setTaskDurationTick] = useState(() => Date.now());
     const requiresDeleteConfirmationText = selected.length > 1;
     const canConfirmDelete = !requiresDeleteConfirmationText || deleteConfirmText.trim() === 'DELETE';
+    const soapyDiscoveryTasks = useMemo(
+        () => Object.values(backgroundTasks).filter((task) => isSoapyDiscoveryTask(task)),
+        [backgroundTasks]
+    );
+    const runningSoapyDiscoveryTask = useMemo(
+        () => soapyDiscoveryTasks.find((task) => task?.status === 'running') || null,
+        [soapyDiscoveryTasks]
+    );
+    const cancellableDiscoveryTaskId = runningSoapyDiscoveryTask?.task_id
+        || (acknowledgedDiscoveryRunning ? discoveryTaskId : null);
+    const latestSoapyDiscoveryTask = useMemo(() => {
+        if (soapyDiscoveryTasks.length === 0) return null;
+        return [...soapyDiscoveryTasks].sort((a, b) => {
+            const aTs = toTaskTimestampMs(a?.end_time) ?? toTaskTimestampMs(a?.start_time) ?? 0;
+            const bTs = toTaskTimestampMs(b?.end_time) ?? toTaskTimestampMs(b?.start_time) ?? 0;
+            return bTs - aTs;
+        })[0];
+    }, [soapyDiscoveryTasks]);
+    const activeSoapyDiscoveryTask = runningSoapyDiscoveryTask || latestSoapyDiscoveryTask;
+    const lastScanAt = Math.max(0, ...soapyDiscoveryTasks
+        .filter((task) => task.status === 'completed')
+        .map((task) => toTaskTimestampMs(task.end_time) || 0)) || null;
+    const discoveryTaskDurationMs = useMemo(() => {
+        if (!activeSoapyDiscoveryTask) return null;
+        const fromTask = toTaskDurationMs(activeSoapyDiscoveryTask.duration);
+        if (fromTask) return fromTask;
+
+        const startMs = toTaskTimestampMs(activeSoapyDiscoveryTask.start_time);
+        if (!startMs) return null;
+        const endMs = activeSoapyDiscoveryTask.status === 'running'
+            ? taskDurationTick
+            : (toTaskTimestampMs(activeSoapyDiscoveryTask.end_time) || taskDurationTick);
+        return Math.max(0, endMs - startMs);
+    }, [activeSoapyDiscoveryTask, taskDurationTick]);
+    useEffect(() => {
+        if (!runningSoapyDiscoveryTask) return undefined;
+        const timerId = window.setInterval(() => {
+            setTaskDurationTick(Date.now());
+        }, 1000);
+        return () => window.clearInterval(timerId);
+    }, [runningSoapyDiscoveryTask]);
 
     useEffect(() => {
         if (!hasInitialized.current) {
             hasInitialized.current = true;
             dispatch(fetchSoapySDRServers({ socket }));
-            dispatch(fetchLocalSoapySDRDevices({ socket }));
         }
     }, [dispatch, socket]);
 
     useEffect(() => {
         if (openAddDialog) {
             setSelectedRtlDevice('');
+            setSelectedUhdDevice('');
+            setSelectedAirspyDevice('');
         } else {
+            setManualSoapyServer(false);
+            setAutoProbeRequest(null);
             rtlProbeRequested.current = false;
+            uhdProbeRequested.current = false;
+            airspyProbeRequested.current = false;
+            setStickyAntennaPorts({ rx: [], tx: [] });
         }
     }, [openAddDialog]);
+
+    useEffect(() => {
+        if (!openAddDialog) return;
+        // Reset row visibility cache when the selected device context changes.
+        setStickyAntennaPorts({ rx: [], tx: [] });
+    }, [
+        openAddDialog,
+        formValues.id,
+        formValues.type,
+        formValues.host,
+        formValues.port,
+        formValues.driver,
+        formValues.serial,
+        selectedRtlDevice,
+        selectedUhdDevice,
+        selectedAirspyDevice,
+        selectedSdrDevice
+    ]);
 
     useEffect(() => {
         const isRtlUsb = rtlUsbTypes.has(formValues.type);
@@ -221,6 +502,95 @@ export default function SDRsPage() {
             dispatch(fetchLocalRtlSdrDevices({ socket }));
         }
     }, [dispatch, formValues.type, loadingLocalRtlSDRs, openAddDialog, socket]);
+
+    useEffect(() => {
+        const isUhd = formValues.type === 'uhd';
+        if (openAddDialog && isUhd && !loadingLocalUhdSDRs && !uhdProbeRequested.current) {
+            uhdProbeRequested.current = true;
+            dispatch(fetchLocalUhdDevices({ socket }));
+        }
+    }, [dispatch, formValues.type, loadingLocalUhdSDRs, openAddDialog, socket]);
+
+    useEffect(() => {
+        const isNativeAirspy = formValues.type === 'airspy' || formValues.type === 'airspyhf';
+        if (
+            openAddDialog &&
+            isNativeAirspy &&
+            !loadingLocalAirspySDRs &&
+            !airspyProbeRequested.current
+        ) {
+            airspyProbeRequested.current = true;
+            dispatch(fetchLocalAirspyDevices({ socket }));
+        }
+    }, [dispatch, formValues.type, loadingLocalAirspySDRs, openAddDialog, socket]);
+
+    const handleStartSoapyDiscovery = async () => {
+        if (!socket || discovering || cancellingDiscovery || isSoapyServerDiscoveryRunning || isRemoteSoapyQueryLoading) return;
+        const generation = ++discoveryRequestGeneration.current;
+        setDiscoveryTaskId(null);
+        setDiscoveryCancelFailed(false);
+        setDiscovering(true);
+        try {
+            const result = await dispatch(startSoapySDRDiscovery({ socket })).unwrap();
+            if (generation === discoveryRequestGeneration.current) {
+                setDiscoveryTaskId(result.task_id || null);
+            }
+        } catch (error) {
+            if (generation === discoveryRequestGeneration.current) {
+                setCancellingDiscovery(false);
+                console.error('Failed to start SoapySDR discovery:', error);
+                toast.error(t('sdr.discovery_failed', 'Failed to start SoapySDR discovery'));
+            }
+        } finally {
+            if (generation === discoveryRequestGeneration.current) setDiscovering(false);
+        }
+    };
+
+    useEffect(() => {
+        // A click before startup finishes records intent. Either the task event
+        // or the start acknowledgement supplies the ID needed to stop the worker.
+        if (!cancellingDiscovery || discoveryStopInFlight.current) return;
+        if (!cancellableDiscoveryTaskId) {
+            // The scan may finish naturally before a queued cancellation gets its ID.
+            if (!discovering) setCancellingDiscovery(false);
+            return;
+        }
+        discoveryStopInFlight.current = true;
+        const taskId = cancellableDiscoveryTaskId;
+        dispatch(stopBackgroundTask({socket, task_id: taskId})).unwrap()
+            .then(() => {
+                // A late start reply must not revive the cancelled scan's overlay.
+                discoveryRequestGeneration.current += 1;
+                setDiscovering(false);
+                setDiscoveryTaskId(null);
+                // Stop confirmation is authoritative even if its event is delayed.
+                // Preserve terminal event metadata if it has already arrived.
+                dispatch((taskDispatch, getState) => {
+                    const task = getState().backgroundTasks?.tasks?.[taskId];
+                    if (!task || task.status === 'running') {
+                        taskDispatch(taskStopped({task_id: taskId, name: 'SoapySDR Discovery'}));
+                    }
+                });
+            })
+            .catch(() => setDiscoveryCancelFailed(true))
+            .finally(() => {
+                discoveryStopInFlight.current = false;
+                setCancellingDiscovery(false);
+            });
+    }, [cancellingDiscovery, cancellableDiscoveryTaskId, discovering, dispatch, socket]);
+
+    const handleQuerySoapyServer = () => {
+        if (!socket || isDialogFormInputsDisabled) return;
+        const host = String(formValues.host || '').trim();
+        const port = Number(formValues.port);
+        if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return;
+        setManualSoapyServer(true);
+        setAutoProbeRequest(null);
+        dispatch(setSelectedSdrDevice(''));
+        dispatch(setFormValues({...formValues, host, port, driver: '', serial: ''}));
+        // Results populate the endpoint cache; a late reply never changes another form's values.
+        dispatch(querySoapySDRServer({socket, host, port}));
+    };
 
     const getTypeLabel = (type) => {
         if (rtlUsbTypes.has(type)) return t('sdr.rtlsdr_usb', 'RTL-SDR USB');
@@ -233,9 +603,43 @@ export default function SDRsPage() {
                 return t('sdr.soapysdr_usb');
             case 'uhd':
                 return t('sdr.uhd');
+            case 'airspy':
+                return t('sdr.airspy', 'Airspy');
+            case 'airspyhf':
+                return t('sdr.airspy_hf', 'Airspy HF+');
             default:
                 return type || '-';
         }
+    };
+
+    const handleAddRemoteSdr = (server, radio, index) => {
+        const values = {
+            ...sdrTypeFields.soapysdrremote.defaults,
+            id: null,
+            type: 'soapysdrremote',
+            host: server.ip,
+            port: server.port,
+            name: radio.label || 'SoapySDR Device',
+            driver: radio['remote:driver'] || radio.driver || '',
+            serial: radio.serial || '',
+            antenna_labels: {},
+        };
+        dispatch(resetFormValues());
+        dispatch(setFormValues(values));
+        dispatch(setSelectedSdrDevice(index));
+        setManualSoapyServer(false);
+        // This is an explicit device choice, just like choosing it inside the dialog.
+        setAutoProbeRequest({connection: getSdrProbeKey(values)});
+        dispatch(setOpenAddDialog(true));
+    };
+
+    const handleEnterManualServer = () => {
+        dispatch(resetFormValues());
+        dispatch(setFormValues({type: 'soapysdrremote', ...sdrTypeFields.soapysdrremote.defaults}));
+        dispatch(setSelectedSdrDevice(''));
+        setAutoProbeRequest(null);
+        setManualSoapyServer(true);
+        dispatch(setOpenAddDialog(true));
     };
 
     const columns = [
@@ -255,10 +659,28 @@ export default function SDRsPage() {
             }
         },
         {
-            field: 'host', headerName: t('sdr.host'), flex: 1, minWidth: 150
+            field: 'host',
+            headerName: t('sdr.host'),
+            flex: 1,
+            minWidth: 150,
+            renderCell: (params) => {
+                if (!params.row) {
+                    return "-";
+                }
+                return params.row.host || '-';
+            }
         },
         {
-            field: 'port', headerName: t('sdr.port'), flex: 1, minWidth: 100
+            field: 'port',
+            headerName: t('sdr.port'),
+            flex: 1,
+            minWidth: 100,
+            renderCell: (params) => {
+                if (!params.row) {
+                    return "-";
+                }
+                return params.row.port || '-';
+            }
         },
         {
             field: 'frequency_min',
@@ -276,15 +698,235 @@ export default function SDRsPage() {
             field: 'driver', headerName: t('sdr.driver'), flex: 1, minWidth: 100
         },
         {
-            field: 'serial', headerName: t('sdr.serial'), flex: 1, minWidth: 150
+            field: 'serial',
+            headerName: t('sdr.serial'),
+            flex: 1,
+            minWidth: 150,
+            renderCell: (params) => {
+                if (!params.row) {
+                    return "-";
+                }
+                return params.row.serial || '-';
+            }
+        },
+        {
+            field: 'row_actions',
+            headerName: '',
+            width: 96,
+            sortable: false,
+            filterable: false,
+            disableColumnMenu: true,
+            align: 'center',
+            headerAlign: 'center',
+            renderCell: (params) => (
+                <Stack direction="row" alignItems="center" sx={{height: '100%'}}>
+                    <IconButton
+                        size="small"
+                        aria-label={t('sdr.edit')}
+                        onClick={(event) => {
+                            event.stopPropagation();
+                            dispatch(setFormValues({
+                                ...params.row,
+                                stream_protocol: params.row.stream_protocol || 'udp',
+                                antenna_labels: normalizeAntennaLabels(params.row.antenna_labels),
+                            }));
+                            dispatch(setOpenAddDialog(true));
+                        }}
+                    >
+                        <EditOutlinedIcon fontSize="small" />
+                    </IconButton>
+
+                    {['soapysdrremote', 'soapysdrlocal'].includes(params.row.type) && (
+                        <Tooltip title={t('sdr.probe_named', {name: params.row.name})}>
+                            <span>
+                                <IconButton size="small" aria-label={t('sdr.probe_named', {name: params.row.name})}
+                                            disabled={loading || discovering || isSoapyServerDiscoveryRunning || isRemoteSoapyQueryLoading}
+                                            onClick={(event) => {
+                                                event.stopPropagation();
+                                                setProbeTarget(params.row);
+                                            }}>
+                                    <RefreshIcon fontSize="small"/>
+                                </IconButton>
+                            </span>
+                        </Tooltip>
+                    )}
+                </Stack>
+            ),
         },
     ];
+
+    const getSelectedSoapyServerInfo = () => {
+        return availableSoapyServers[formServerKey] || null;
+    };
+
+    const getSelectedRemoteSdr = () => {
+        const selectedServerInfo = getSelectedSoapyServerInfo();
+        if (!selectedServerInfo || selectedSdrDevice === '') return null;
+
+        const selectedIndex = Number(selectedSdrDevice);
+        if (Number.isNaN(selectedIndex)) return null;
+
+        return selectedServerInfo?.sdrs?.[selectedIndex] || null;
+    };
+
+    const getCurrentProbeAntennaInfo = () => {
+        if (rtlUsbTypes.has(formValues.type)) {
+            if (selectedRtlDevice === '') return { rx: [], tx: [] };
+            return normalizeAntennaInfo(localRtlDevices?.[Number(selectedRtlDevice)]?.antennas);
+        }
+
+        if (formValues.type === 'soapysdrlocal') {
+            if (selectedSdrDevice === '') return { rx: [], tx: [] };
+            return normalizeAntennaInfo(localSoapyDevices?.[Number(selectedSdrDevice)]?.antennas);
+        }
+
+        if (formValues.type === 'soapysdrremote') {
+            return normalizeAntennaInfo(getSelectedRemoteSdr()?.antennas);
+        }
+
+        if (formValues.type === 'uhd') {
+            if (selectedUhdDevice === '') return { rx: [], tx: [] };
+            return normalizeAntennaInfo(localUhdDevices?.[Number(selectedUhdDevice)]?.antennas);
+        }
+
+        if (formValues.type === 'airspy' || formValues.type === 'airspyhf') {
+            if (selectedAirspyDevice === '') return { rx: [], tx: [] };
+            return normalizeAntennaInfo(localAirspyDevices?.[Number(selectedAirspyDevice)]?.antennas);
+        }
+
+        return { rx: [], tx: [] };
+    };
+
+    const getVisibleAntennaInfo = () => {
+        const probeInfo = getCurrentProbeAntennaInfo();
+        const merged = {
+            rx: [...stickyAntennaPorts.rx],
+            tx: [...stickyAntennaPorts.tx],
+        };
+
+        // In edit mode (or when probes are not active), keep previously saved antenna
+        // keys visible so labels remain editable.
+        const persistedLabels = normalizeAntennaLabels(formValues.antenna_labels);
+        ['rx', 'tx'].forEach((direction) => {
+            const keys = Object.keys(persistedLabels?.[direction] || {});
+            keys.forEach((key) => {
+                const portName = String(key || '').trim();
+                if (!portName || merged[direction].includes(portName)) return;
+                merged[direction].push(portName);
+            });
+        });
+
+        merged.rx = mergeAntennaPortLists(merged.rx, probeInfo.rx);
+        merged.tx = mergeAntennaPortLists(merged.tx, probeInfo.tx);
+
+        return merged;
+    };
+
+    useEffect(() => {
+        if (!openAddDialog) return;
+
+        const probeInfo = getCurrentProbeAntennaInfo();
+        const persistedLabels = normalizeAntennaLabels(formValues.antenna_labels);
+        const nextRx = mergeAntennaPortLists(
+            stickyAntennaPorts.rx,
+            probeInfo.rx,
+            Object.keys(persistedLabels?.rx || {})
+        );
+        const nextTx = mergeAntennaPortLists(
+            stickyAntennaPorts.tx,
+            probeInfo.tx,
+            Object.keys(persistedLabels?.tx || {})
+        );
+
+        if (
+            nextRx.length === stickyAntennaPorts.rx.length &&
+            nextTx.length === stickyAntennaPorts.tx.length &&
+            nextRx.every((port, idx) => port === stickyAntennaPorts.rx[idx]) &&
+            nextTx.every((port, idx) => port === stickyAntennaPorts.tx[idx])
+        ) {
+            return;
+        }
+
+        setStickyAntennaPorts({ rx: nextRx, tx: nextTx });
+    }, [
+        openAddDialog,
+        formValues.antenna_labels,
+        formValues.type,
+        formValues.host,
+        localRtlDevices,
+        localUhdDevices,
+        localAirspyDevices,
+        localSoapyDevices,
+        selectedRtlDevice,
+        selectedUhdDevice,
+        selectedAirspyDevice,
+        selectedSdrDevice,
+        soapyServers,
+        stickyAntennaPorts.rx,
+        stickyAntennaPorts.tx,
+    ]);
+
+    const handleAntennaLabelChange = (direction, internalPortName, rawLabel) => {
+        const portName = String(internalPortName || '').trim();
+        if (!portName) return;
+
+        const normalizedLabels = normalizeAntennaLabels(formValues.antenna_labels);
+        const nextLabels = { ...normalizedLabels };
+        const directionLabels = { ...(nextLabels[direction] || {}) };
+        // Keep user spacing while editing.
+        const label = String(rawLabel || '').slice(0, MAX_ANTENNA_LABEL_LENGTH);
+        directionLabels[portName] = label;
+
+        if (Object.keys(directionLabels).length === 0) {
+            delete nextLabels[direction];
+        } else {
+            nextLabels[direction] = directionLabels;
+        }
+
+        dispatch(setFormValues({
+            ...formValues,
+            antenna_labels: nextLabels,
+        }));
+    };
+
+    const getPersistedAntennaLabels = () => {
+        const normalizedLabels = normalizeAntennaLabels(formValues.antenna_labels);
+        const visiblePorts = getVisibleAntennaInfo();
+        const persisted = { ...normalizedLabels };
+
+        ['rx', 'tx'].forEach((direction) => {
+            const nextDirectionLabels = { ...(persisted[direction] || {}) };
+            const ports = Array.isArray(visiblePorts?.[direction]) ? visiblePorts[direction] : [];
+
+            ports.forEach((portNameRaw) => {
+                const portName = String(portNameRaw || '').trim();
+                if (!portName) return;
+                if (!(portName in nextDirectionLabels)) {
+                    nextDirectionLabels[portName] = '';
+                } else {
+                    nextDirectionLabels[portName] = String(nextDirectionLabels[portName] ?? '').slice(
+                        0,
+                        MAX_ANTENNA_LABEL_LENGTH
+                    );
+                }
+            });
+
+            if (Object.keys(nextDirectionLabels).length > 0) {
+                persisted[direction] = nextDirectionLabels;
+            } else {
+                delete persisted[direction];
+            }
+        });
+
+        return persisted;
+    };
 
     const handleChange = (e) => {
         const {name, value} = e.target;
 
         // If changing the SDR type, apply default values for that type
         if (name === 'type') {
+            setManualSoapyServer(false);
             const newType = value;
             const typeConfig = sdrTypeFields[newType];
 
@@ -298,12 +940,28 @@ export default function SDRsPage() {
                 dispatch(setFormValues({
                     ...typeConfig.defaults,
                     ...nullifiedExcluded,
-                    type: newType
+                    type: newType,
+                    antenna_labels: {},
                 }));
             } else {
                 // Just update the type if no defaults are defined
-                dispatch(setFormValues({...formValues, type: newType}));
+                dispatch(setFormValues({...formValues, type: newType, antenna_labels: {}}));
             }
+
+            // Selecting the connection type is the user's request to discover devices.
+            if (newType === 'soapysdrlocal') {
+                dispatch(fetchLocalSoapySDRDevices({ socket }));
+            } else if (newType === 'soapysdrremote') {
+                void handleStartSoapyDiscovery();
+            }
+            if (newType === 'airspy' || newType === 'airspyhf') {
+                dispatch(fetchLocalAirspyDevices({ socket }));
+            }
+        } else if (formValues.type === 'soapysdrremote' && ['host', 'port'].includes(name)) {
+            // A new endpoint must not retain the previous radio's probe arguments.
+            setAutoProbeRequest(null);
+            dispatch(setSelectedSdrDevice(''));
+            dispatch(setFormValues({...formValues, [name]: value, driver: '', serial: ''}));
         } else {
             // Normal field update
             dispatch(setFormValues({...formValues, [name]: value}));
@@ -312,7 +970,13 @@ export default function SDRsPage() {
     };
 
     const handleSubmit = () => {
-        dispatch(submitOrEditSDR({socket, formValues}))
+        const payload = {
+            ...formValues,
+            stream_protocol: formValues.type === 'soapysdrremote' ? (formValues.stream_protocol || 'udp') : 'udp',
+            antenna_labels: getPersistedAntennaLabels(),
+        };
+
+        dispatch(submitOrEditSDR({socket, formValues: payload}))
             .unwrap()
             .then(() => {
                 toast.success(t('sdr.saved_success'));
@@ -361,7 +1025,10 @@ export default function SDRsPage() {
         const selectedType = formValues.type || '';
         const config = selectedType ? sdrTypeFields[selectedType] : null;
 
-        if (!selectedType || !config) return errors;
+        if (!selectedType || !config) {
+            errors.type = t('shared.required');
+            return errors;
+        }
 
         const nameValue = getFieldValue('name');
         if (!String(nameValue || '').trim()) errors.name = t('shared.required');
@@ -375,7 +1042,7 @@ export default function SDRsPage() {
             const portValue = getFieldValue('port');
             if (portValue === '' || portValue === null || portValue === undefined) {
                 errors.port = t('shared.required');
-            } else if (Number(portValue) <= 0 || Number(portValue) > 65535) {
+            } else if (!Number.isInteger(Number(portValue)) || Number(portValue) <= 0 || Number(portValue) > 65535) {
                 errors.port = t('shared.port_range');
             }
         }
@@ -404,62 +1071,80 @@ export default function SDRsPage() {
         const mergedRtlValue = getMergedRtlValue(selectedType);
         const typeSelectValue = mergedRtlValue;
         const rtlGroup = getRtlGroup(selectedType);
-        const showRtlVersion = Boolean(rtlGroup) || isMergedRtlValue(typeSelectValue);
+        const showRtlVersion = !isEditing && (Boolean(rtlGroup) || isMergedRtlValue(typeSelectValue));
         const rtlVersion = selectedType.endsWith('v3') ? 'v3' : 'v4';
+        const antennaPorts = getVisibleAntennaInfo();
+        const antennaLabels = normalizeAntennaLabels(formValues.antenna_labels);
+        const soapyProbeControls = ['soapysdrremote', 'soapysdrlocal'].includes(selectedType) ? (
+            <SoapyProbeControls
+                key={formProbeKey}
+                socket={socket}
+                values={formValues}
+                discovering={discovering || isSoapyServerDiscoveryRunning || isRemoteSoapyQueryLoading}
+                onDiscover={isEditing ? handleStartSoapyDiscovery : undefined}
+                onProbingChange={setProbing}
+                autoProbeRequest={!isEditing && selectedType === 'soapysdrremote'
+                    && autoProbeRequest?.connection === formProbeKey ? autoProbeRequest : null}
+                onAutoProbeStarted={() => setAutoProbeRequest(null)}
+                onParameters={(parameters) => setStickyAntennaPorts(
+                    normalizeAntennaInfo(parameters.antennas)
+                )}
+            />
+        ) : null;
 
         // Define common fields that all SDR types have
-        const fields = [
-            <FormControl key="type-select" fullWidth size="small">
-                <InputLabel id="sdr-type-label">{t('sdr.sdr_type')}</InputLabel>
-                <Select
-                    name="type"
-                    labelId="sdr-type-label"
-                    label={t('sdr.sdr_type')}
-                    size="small"
-                    value={typeSelectValue || ''}
-                    onChange={(e) => {
-                        const nextValue = e.target.value;
-                        if (isMergedRtlValue(nextValue)) {
-                            const mappedType = nextValue === 'rtlsdrusb' ? 'rtlsdrusbv4' : 'rtlsdrtcpv4';
-                            handleChange({target: {name: "type", value: mappedType}});
-                        } else {
-                            handleChange({target: {name: "type", value: nextValue}});
-                        }
-                        dispatch(setSelectedSdrDevice('')); // Reset selected SDR when type changes
-                    }}
-                >
-                    <MenuItem key="rtlsdrusb" value="rtlsdrusb">{t('sdr.rtlsdr_usb', 'RTL-SDR USB')}</MenuItem>
-                    <MenuItem key="rtlsdrtcp" value="rtlsdrtcp">{t('sdr.rtlsdr_tcp', 'RTL-SDR TCP')}</MenuItem>
-                    <MenuItem value="soapysdrremote">{t('sdr.soapysdr_remote')}</MenuItem>
-                    <MenuItem value="soapysdrlocal">{t('sdr.soapysdr_usb')}</MenuItem>
-                    <MenuItem value="uhd">{t('sdr.uhd')}</MenuItem>
-                </Select>
-            </FormControl>
-        ];
+        const fields = [];
 
-        if (showRtlVersion) {
+        if (!isEditing) {
             fields.push(
-                <FormControl key="rtl-version-toggle" fullWidth size="small">
-                    <Typography variant="caption" sx={{ mb: 0.5, color: 'text.secondary' }}>
-                        {t('sdr.rtlsdr_version', 'RTL-SDR Version')}
-                    </Typography>
-                    <ToggleButtonGroup
-                        exclusive
+                <FormControl key="type-select" fullWidth size="small" disabled={isDialogFormInputsDisabled}
+                             error={Boolean(validationErrors.type)}>
+                    <InputLabel id="sdr-type-label">{t('sdr.sdr_type')}</InputLabel>
+                    <Select
+                        name="type"
+                        labelId="sdr-type-label"
+                        label={t('sdr.sdr_type')}
                         size="small"
-                        value={rtlVersion}
-                        onChange={(_, value) => {
-                            if (!value) return;
-                            const group = rtlGroup || (typeSelectValue === 'rtlsdrtcp' ? 'tcp' : 'usb');
-                            const mappedType = group === 'tcp'
-                                ? (value === 'v3' ? 'rtlsdrtcpv3' : 'rtlsdrtcpv4')
-                                : (value === 'v3' ? 'rtlsdrusbv3' : 'rtlsdrusbv4');
-                            handleChange({target: {name: "type", value: mappedType}});
+                        value={typeSelectValue || ''}
+                        onChange={(e) => {
+                            const nextValue = e.target.value;
+                            if (isMergedRtlValue(nextValue)) {
+                                const mappedType = nextValue === 'rtlsdrusb' ? 'rtlsdrusbv4' : 'rtlsdrtcpv4';
+                                handleChange({target: {name: "type", value: mappedType}});
+                            } else {
+                                handleChange({target: {name: "type", value: nextValue}});
+                            }
+                            dispatch(setSelectedSdrDevice('')); // Reset selected SDR when type changes
+                            setSelectedRtlDevice('');
+                            setSelectedUhdDevice('');
+                            setSelectedAirspyDevice('');
                         }}
                     >
-                        <ToggleButton value="v3">v3</ToggleButton>
-                        <ToggleButton value="v4">v4</ToggleButton>
-                    </ToggleButtonGroup>
+                        <MenuItem value="" disabled>{t('sdr.select_sdr_type', 'Select SDR type')}</MenuItem>
+                        <MenuItem key="rtlsdrusb" value="rtlsdrusb">{t('sdr.rtlsdr_usb', 'RTL-SDR USB')}</MenuItem>
+                        <MenuItem key="rtlsdrtcp" value="rtlsdrtcp">{t('sdr.rtlsdr_tcp', 'RTL-SDR TCP')}</MenuItem>
+                        <MenuItem value="soapysdrremote">{t('sdr.soapysdr_remote')}</MenuItem>
+                        <MenuItem value="soapysdrlocal">{t('sdr.soapysdr_usb')}</MenuItem>
+                        <MenuItem value="uhd">{t('sdr.uhd')}</MenuItem>
+                        <MenuItem value="airspy">{t('sdr.airspy', 'Airspy')}</MenuItem>
+                        <MenuItem value="airspyhf">{t('sdr.airspy_hf', 'Airspy HF+')}</MenuItem>
+                    </Select>
                 </FormControl>
+            );
+        }
+
+        if (isEditing && soapyProbeControls) {
+            fields.push(soapyProbeControls);
+        } else if (selectedType === 'soapysdrremote') {
+            fields.push(
+                <Box key="discover-soapy-servers">
+                    <CapsButton size="small" variant="outlined" onClick={handleStartSoapyDiscovery}
+                            disabled={!socket || discovering || isSoapyServerDiscoveryRunning || probing || isRemoteSoapyQueryLoading}
+                            startIcon={<RefreshIcon/>}>
+                        {discovering || isSoapyServerDiscoveryRunning
+                            ? t('sdr.discovering_servers') : t('sdr.discover_servers')}
+                    </CapsButton>
+                </Box>
             );
         }
 
@@ -467,7 +1152,7 @@ export default function SDRsPage() {
         if (selectedType && sdrTypeFields[selectedType]) {
             const config = sdrTypeFields[selectedType];
 
-            if (rtlUsbTypes.has(selectedType)) {
+            if (rtlUsbTypes.has(selectedType) && !isEditing) {
                 if (loadingLocalRtlSDRs) {
                     fields.push(
                         <Alert
@@ -504,69 +1189,73 @@ export default function SDRsPage() {
                             </Typography>
                         </Alert>
                     );
-                } else if (localRtlDevices && localRtlDevices.length > 0) {
-                    fields.push(
-                        <FormControl key="rtl-device-select" fullWidth size="small">
-                            <InputLabel id="rtl-device-label">{t('sdr.select_rtl_device', 'RTL-SDR Device')}</InputLabel>
-                            <Select
-                                labelId="rtl-device-label"
-                                label={t('sdr.select_rtl_device', 'RTL-SDR Device')}
-                                size="small"
-                                value={selectedRtlDevice}
-                                onChange={(e) => {
-                                    const selectedIndex = e.target.value;
-                                    setSelectedRtlDevice(selectedIndex);
-
-                                    if (selectedIndex !== '') {
-                                        const selectedDevice = localRtlDevices[selectedIndex];
-                                        if (selectedDevice) {
-                                            const newValues = {
-                                                ...formValues,
-                                                name: selectedDevice.label || 'RTL-SDR',
-                                                serial: selectedDevice.serial || ''
-                                            };
-                                            dispatch(setFormValues(newValues));
-                                        }
-                                    }
-                                }}
-                            >
-                                <MenuItem value="" disabled>{t('sdr.select_sdr')}</MenuItem>
-                                {localRtlDevices.map((device, index) => (
-                                    <MenuItem key={index} value={index}>
-                                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                                            <MemoryIcon sx={{ fontSize: 16, color: 'text.secondary' }} />
-                                            <Box component="span">
-                                                {device.label || `RTL-SDR ${index}`}
-                                                {device.serial ? ` :: ${device.serial}` : ''}
-                                            </Box>
-                                        </Box>
-                                    </MenuItem>
-                                ))}
-                            </Select>
-                        </FormControl>
-                    );
-                    fields.push(
-                        <Button
-                            key="rtl-refresh-button"
-                            variant="outlined"
-                            size="small"
-                            onClick={() => dispatch(fetchLocalRtlSdrDevices({ socket }))}
-                            sx={{ alignSelf: 'flex-start' }}
-                        >
-                            {t('sdr.refresh_rtl_devices', 'Refresh RTL-SDR devices')}
-                        </Button>
-                    );
                 } else {
                     fields.push(
-                        <Alert key="no-rtl-devices" severity="info" sx={{ mt: 1 }}>
-                            {t('sdr.no_rtl_devices', 'No local RTL-SDR devices detected. Please connect a device and refresh.')}
-                        </Alert>
+                        <Box key="rtl-controls-row" sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                            <FormControl fullWidth size="small">
+                                <InputLabel id="rtl-device-label">{t('sdr.select_rtl_device', 'RTL-SDR Device')}</InputLabel>
+                                <Select
+                                    labelId="rtl-device-label"
+                                    label={t('sdr.select_rtl_device', 'RTL-SDR Device')}
+                                    size="small"
+                                    value={selectedRtlDevice}
+                                    disabled={!localRtlDevices || localRtlDevices.length === 0}
+                                    onChange={(e) => {
+                                        const selectedIndex = e.target.value;
+                                        setSelectedRtlDevice(selectedIndex);
+
+                                        if (selectedIndex !== '') {
+                                            const selectedDevice = localRtlDevices[selectedIndex];
+                                            if (selectedDevice) {
+                                                const newValues = {
+                                                    ...formValues,
+                                                    name: selectedDevice.label || 'RTL-SDR',
+                                                    serial: selectedDevice.serial || ''
+                                                };
+                                                dispatch(setFormValues(newValues));
+                                            }
+                                        }
+                                    }}
+                                >
+                                    <MenuItem value="" disabled>{t('sdr.select_sdr')}</MenuItem>
+                                    {(localRtlDevices || []).map((device, index) => (
+                                        <MenuItem key={index} value={index}>
+                                            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                                                <MemoryIcon sx={{ fontSize: 16, color: 'text.secondary' }} />
+                                                <Box component="span">
+                                                    {device.label || `RTL-SDR ${index}`}
+                                                    {device.serial ? ` :: ${device.serial}` : ''}
+                                                </Box>
+                                            </Box>
+                                        </MenuItem>
+                                    ))}
+                                </Select>
+                            </FormControl>
+                            <Tooltip title={t('sdr.refresh_rtl_devices', 'Refresh RTL-SDR devices')}>
+                                <IconButton
+                                    size="small"
+                                    color="primary"
+                                    aria-label={t('sdr.refresh_rtl_devices', 'Refresh RTL-SDR devices')}
+                                    onClick={() => dispatch(fetchLocalRtlSdrDevices({ socket }))}
+                                >
+                                    <RefreshIcon fontSize="small" />
+                                </IconButton>
+                            </Tooltip>
+                        </Box>
                     );
+
+                    if (!localRtlDevices || localRtlDevices.length === 0) {
+                        fields.push(
+                            <Alert key="no-rtl-devices" severity="info" sx={{ mt: 1 }}>
+                                {t('sdr.no_rtl_devices', 'No local RTL-SDR devices detected. Please connect a device and refresh.')}
+                            </Alert>
+                        );
+                    }
                 }
             }
 
             // Add a dropdown to select local Soapy USB devices
-            if (selectedType === 'soapysdrlocal') {
+            if (selectedType === 'soapysdrlocal' && !isEditing) {
                 if (loadingLocalSDRs) {
                     fields.push(
                         <Alert
@@ -603,15 +1292,20 @@ export default function SDRsPage() {
                             </Typography>
                         </Alert>
                     );
-                } else if (localSoapyDevices && localSoapyDevices.length > 0) {
-                    fields.push(
-                        <FormControl key="local-sdr-device-select" fullWidth size="small">
-                            <InputLabel id="local-sdr-device-label">{t('sdr.local_sdr_device')}</InputLabel>
+                }
+                fields.push(
+                    <Box
+                        key="local-sdr-controls-row"
+                        sx={{ display: 'flex', alignItems: 'center', gap: 1 }}
+                    >
+                        <FormControl fullWidth size="small" disabled={isDialogFormInputsDisabled || !localSoapyDevices?.length}>
+                            <InputLabel id="local-sdr-device-label" shrink>{t('sdr.local_sdr_device')}</InputLabel>
                             <Select
                                 labelId="local-sdr-device-label"
                                 label={t('sdr.local_sdr_device')}
                                 size="small"
-                                value={selectedSdrDevice}
+                                displayEmpty
+                                value={localSoapyDevices?.[selectedSdrDevice] ? selectedSdrDevice : ''}
                                 onChange={(e) => {
                                     const selectedSdrIndex = e.target.value;
                                     dispatch(setSelectedSdrDevice(selectedSdrIndex));
@@ -632,9 +1326,12 @@ export default function SDRsPage() {
                                         }
                                     }
                                 }}
-            >
-                                <MenuItem value="" disabled>{t('sdr.select_sdr')}</MenuItem>
-                                {localSoapyDevices.map((sdr, index) => (
+                            >
+                                <MenuItem value="" disabled>
+                                    {loadingLocalSDRs ? t('sdr.probing_local')
+                                        : localSoapyDevices?.length ? t('sdr.select_sdr') : t('sdr.no_devices_found')}
+                                </MenuItem>
+                                {(localSoapyDevices || []).map((sdr, index) => (
                                     <MenuItem key={index} value={index}>
                                         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
                                             <MemoryIcon sx={{ fontSize: 16, color: 'text.secondary' }} />
@@ -647,132 +1344,348 @@ export default function SDRsPage() {
                                 ))}
                             </Select>
                         </FormControl>
-                    );
-                    fields.push(
-                        <Button
-                            key="soapy-refresh-button"
-                            variant="outlined"
-                            size="small"
-                            onClick={() => dispatch(fetchLocalSoapySDRDevices({ socket }))}
-                            sx={{ alignSelf: 'flex-start' }}
-                        >
-                            {t('sdr.refresh_soapy_devices', 'Refresh SoapySDR devices')}
-                        </Button>
-                    );
-                } else {
+                        <Tooltip title={t('sdr.refresh_soapy_devices', 'Refresh SoapySDR devices')}>
+                            <IconButton
+                                size="small"
+                                color="primary"
+                                aria-label={t('sdr.refresh_soapy_devices', 'Refresh SoapySDR devices')}
+                                disabled={isDialogFormInputsDisabled}
+                                onClick={() => dispatch(fetchLocalSoapySDRDevices({ socket }))}
+                            >
+                                <RefreshIcon fontSize="small" />
+                            </IconButton>
+                        </Tooltip>
+                    </Box>
+                );
+
+                fields.push(soapyProbeControls);
+
+                if (!loadingLocalSDRs && !localSoapyDevices?.length) {
                     fields.push(
                         <Alert key="no-local-devices" severity="info" sx={{ mt: 1 }}>
                             {t('sdr.no_soapy_devices')}
                         </Alert>
                     );
+                }
+            }
+
+            if (selectedType === 'uhd' && !isEditing) {
+                if (loadingLocalUhdSDRs) {
                     fields.push(
-                        <Button
-                            key="soapy-refresh-button"
-                            variant="outlined"
-                            size="small"
-                            onClick={() => dispatch(fetchLocalSoapySDRDevices({ socket }))}
-                            sx={{ alignSelf: 'flex-start' }}
+                        <Alert
+                            key="loading-uhd-devices"
+                            severity="info"
+                            sx={{
+                                mt: 1,
+                                display: 'flex',
+                                alignItems: 'center',
+                                '& .MuiAlert-message': {
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: 1
+                                }
+                            }}
                         >
-                            {t('sdr.refresh_soapy_devices', 'Refresh SoapySDR devices')}
-                        </Button>
+                            <Box
+                                sx={{
+                                    display: 'inline-block',
+                                    width: '16px',
+                                    height: '16px',
+                                    border: '2px solid #e3f2fd',
+                                    borderTop: '2px solid #1976d2',
+                                    borderRadius: '50%',
+                                    animation: 'spin 1s linear infinite',
+                                    '@keyframes spin': {
+                                        '0%': { transform: 'rotate(0deg)' },
+                                        '100%': { transform: 'rotate(360deg)' }
+                                    }
+                                }}
+                            />
+                            <Typography variant="body2" component="span">
+                                {t('sdr.probing_uhd', 'Probing for local UHD/USRP devices...')}
+                            </Typography>
+                        </Alert>
                     );
+                } else {
+                    fields.push(
+                        <Box
+                            key="local-uhd-controls-row"
+                            sx={{ display: 'flex', alignItems: 'center', gap: 1 }}
+                        >
+                            <FormControl fullWidth size="small">
+                                <InputLabel id="local-uhd-device-label">
+                                    {t('sdr.select_uhd_device', 'UHD/USRP Device')}
+                                </InputLabel>
+                                <Select
+                                    labelId="local-uhd-device-label"
+                                    label={t('sdr.select_uhd_device', 'UHD/USRP Device')}
+                                    size="small"
+                                    value={selectedUhdDevice}
+                                    disabled={!localUhdDevices || localUhdDevices.length === 0}
+                                    onChange={(e) => {
+                                        const selectedUhdIndex = e.target.value;
+                                        setSelectedUhdDevice(selectedUhdIndex);
+
+                                        if (selectedUhdIndex !== '') {
+                                            const selectedDevice = localUhdDevices[selectedUhdIndex];
+
+                                            if (selectedDevice) {
+                                                const rxRange = selectedDevice?.frequency_ranges?.rx || {};
+                                                const parsedMin = Number(rxRange?.min);
+                                                const parsedMax = Number(rxRange?.max);
+
+                                                // Keep device-probed metadata in sync with add-dialog form defaults.
+                                                const newValues = {
+                                                    ...formValues,
+                                                    name: selectedDevice.label || 'UHD Device',
+                                                    serial: selectedDevice.serial || '',
+                                                    frequency_min: Number.isFinite(parsedMin) ? parsedMin : formValues.frequency_min,
+                                                    frequency_max: Number.isFinite(parsedMax) ? parsedMax : formValues.frequency_max,
+                                                };
+
+                                                dispatch(setFormValues(newValues));
+                                            }
+                                        }
+                                    }}
+                                >
+                                    <MenuItem value="" disabled>{t('sdr.select_sdr')}</MenuItem>
+                                    {(localUhdDevices || []).map((device, index) => (
+                                        <MenuItem key={index} value={index}>
+                                            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                                                <MemoryIcon sx={{ fontSize: 16, color: 'text.secondary' }} />
+                                                <Box component="span">
+                                                    {device.label || `UHD Device ${index}`}
+                                                    {device.serial ? ` :: ${device.serial}` : ''}
+                                                </Box>
+                                            </Box>
+                                        </MenuItem>
+                                    ))}
+                                </Select>
+                            </FormControl>
+                            <Tooltip title={t('sdr.refresh_uhd_devices', 'Refresh UHD/USRP devices')}>
+                                <IconButton
+                                    size="small"
+                                    color="primary"
+                                    aria-label={t('sdr.refresh_uhd_devices', 'Refresh UHD/USRP devices')}
+                                    onClick={() => dispatch(fetchLocalUhdDevices({ socket }))}
+                                >
+                                    <RefreshIcon fontSize="small" />
+                                </IconButton>
+                            </Tooltip>
+                        </Box>
+                    );
+
+                    if (!localUhdDevices || localUhdDevices.length === 0) {
+                        fields.push(
+                            <Alert key="no-uhd-devices" severity="info" sx={{ mt: 1 }}>
+                                {t('sdr.no_uhd_devices', 'No local UHD/USRP devices detected. Please connect a device and refresh.')}
+                            </Alert>
+                        );
+                    }
+                }
+            }
+
+            if ((selectedType === 'airspy' || selectedType === 'airspyhf') && !isEditing) {
+                const driverFilter = selectedType === 'airspyhf' ? 'airspyhf' : 'airspy';
+                const filteredAirspyDevices = (localAirspyDevices || []).filter((device) =>
+                    String(device?.driver || '').toLowerCase() === driverFilter
+                );
+
+                if (loadingLocalAirspySDRs) {
+                    fields.push(
+                        <Alert
+                            key="loading-airspy-devices"
+                            severity="info"
+                            sx={{
+                                mt: 1,
+                                display: 'flex',
+                                alignItems: 'center',
+                                '& .MuiAlert-message': {
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: 1
+                                }
+                            }}
+                        >
+                            <Box
+                                sx={{
+                                    display: 'inline-block',
+                                    width: '16px',
+                                    height: '16px',
+                                    border: '2px solid #e3f2fd',
+                                    borderTop: '2px solid #1976d2',
+                                    borderRadius: '50%',
+                                    animation: 'spin 1s linear infinite',
+                                    '@keyframes spin': {
+                                        '0%': { transform: 'rotate(0deg)' },
+                                        '100%': { transform: 'rotate(360deg)' }
+                                    }
+                                }}
+                            />
+                            <Typography variant="body2" component="span">
+                                {t('sdr.probing_airspy', 'Probing for local Airspy devices...')}
+                            </Typography>
+                        </Alert>
+                    );
+                } else {
+                    fields.push(
+                        <Box
+                            key="local-airspy-controls-row"
+                            sx={{ display: 'flex', alignItems: 'center', gap: 1 }}
+                        >
+                            <FormControl fullWidth size="small">
+                                <InputLabel id="local-airspy-device-label">
+                                    {t('sdr.select_airspy_device', 'Airspy Device')}
+                                </InputLabel>
+                                <Select
+                                    labelId="local-airspy-device-label"
+                                    label={t('sdr.select_airspy_device', 'Airspy Device')}
+                                    size="small"
+                                    value={selectedAirspyDevice}
+                                    disabled={filteredAirspyDevices.length === 0}
+                                    onChange={(e) => {
+                                        const selectedAirspyIndex = e.target.value;
+                                        setSelectedAirspyDevice(selectedAirspyIndex);
+
+                                        if (selectedAirspyIndex !== '') {
+                                            const selectedDevice = filteredAirspyDevices[selectedAirspyIndex];
+                                            if (selectedDevice) {
+                                                const rxRange = selectedDevice?.frequency_ranges?.rx || {};
+                                                const parsedMin = Number(rxRange?.min);
+                                                const parsedMax = Number(rxRange?.max);
+                                                const newValues = {
+                                                    ...formValues,
+                                                    name: selectedDevice.label || (selectedType === 'airspyhf' ? 'Airspy HF+' : 'Airspy'),
+                                                    serial: selectedDevice.serial || '',
+                                                    driver: selectedDevice.driver || driverFilter,
+                                                    frequency_min: Number.isFinite(parsedMin) ? parsedMin : formValues.frequency_min,
+                                                    frequency_max: Number.isFinite(parsedMax) ? parsedMax : formValues.frequency_max,
+                                                };
+                                                dispatch(setFormValues(newValues));
+                                            }
+                                        }
+                                    }}
+                                >
+                                    <MenuItem value="" disabled>{t('sdr.select_sdr')}</MenuItem>
+                                    {filteredAirspyDevices.map((device, index) => (
+                                        <MenuItem key={index} value={index}>
+                                            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                                                <MemoryIcon sx={{ fontSize: 16, color: 'text.secondary' }} />
+                                                <Box component="span">
+                                                    {device.label || device.driver || `Airspy ${index}`}
+                                                    {device.serial ? ` :: ${device.serial}` : ''}
+                                                </Box>
+                                            </Box>
+                                        </MenuItem>
+                                    ))}
+                                </Select>
+                            </FormControl>
+                            <Tooltip title={t('sdr.refresh_airspy_devices', 'Refresh Airspy devices')}>
+                                <IconButton
+                                    size="small"
+                                    color="primary"
+                                    aria-label={t('sdr.refresh_airspy_devices', 'Refresh Airspy devices')}
+                                    onClick={() => dispatch(fetchLocalAirspyDevices({ socket }))}
+                                >
+                                    <RefreshIcon fontSize="small" />
+                                </IconButton>
+                            </Tooltip>
+                        </Box>
+                    );
+
+                    if (filteredAirspyDevices.length === 0) {
+                        fields.push(
+                            <Alert key="no-airspy-devices" severity="info" sx={{ mt: 1 }}>
+                                {t(
+                                    'sdr.no_airspy_devices',
+                                    'No local Airspy devices detected. Please connect a device and refresh.'
+                                )}
+                            </Alert>
+                        );
+                    }
                 }
             }
 
             // Host field - only show for types that don't exclude it
             if (!config.excludeFields.includes('host')) {
-                if (selectedType === 'soapysdrremote' && soapyServers && Object.keys(soapyServers).length > 0) {
-                    // For SoapySDRRemote, create a dropdown of available servers
+                if (selectedType === 'soapysdrremote' && isEditing) {
+                    const selectedServerInfo = getSelectedSoapyServerInfo();
+                    const hostIp = String(formValues.host || '');
+                    const portValue = formValues.port ?? '';
+                    const endpointLabel = hostIp && portValue !== '' ? `${hostIp}:${portValue}` : hostIp;
+                    const serverDisplayName = toDisplayServerName(selectedServerInfo?.name || '');
+                    const hostDisplayValue = serverDisplayName
+                        ? `${serverDisplayName}/${endpointLabel}`
+                        : endpointLabel;
+
                     fields.push(
-                        <FormControl key="host-select" fullWidth size="small">
-                            <InputLabel id="host-label">{t('sdr.soapysdr_server')}</InputLabel>
+                        <TextField
+                            key="host-readonly"
+                            name="host"
+                            label={t('sdr.soapysdr_server')}
+                            fullWidth
+                            size="small"
+                            value={hostDisplayValue}
+                            disabled
+                        />
+                    );
+                } else if (selectedType === 'soapysdrremote') {
+                    fields.push(
+                        <FormControl key="host-select" fullWidth size="small" disabled={isDialogFormInputsDisabled}>
+                            <InputLabel id="host-label" shrink>{t('sdr.soapysdr_server')}</InputLabel>
                             <Select
-                                name="host"
                                 labelId="host-label"
                                 label={t('sdr.soapysdr_server')}
                                 size="small"
-                                value={formValues.host || ''}
+                                displayEmpty
+                                value={useManualSoapyServer ? 'manual' : formValues.host ? formServerKey : ''}
                                 onChange={(e) => {
-                                    const serverIp = e.target.value;
-                                    const selectedServerEntry = Object.entries(soapyServers).find(([_, server]) => server.ip === serverIp);
-                                    const serverInfo = selectedServerEntry ? selectedServerEntry[1] : {};
-                                    
-                                    // Reset selected SDR when server changes
+                                    const isManual = e.target.value === 'manual';
+                                    const server = availableSoapyServers[e.target.value];
+                                    setManualSoapyServer(isManual);
+                                    setAutoProbeRequest(null);
                                     dispatch(setSelectedSdrDevice(''));
-
-                                    // Use a single dispatch call with all values that need to be updated
                                     dispatch(setFormValues({
                                         ...formValues,
-                                        host: serverInfo.ip || '',
-                                        port: serverInfo.port || 1234
+                                        host: isManual ? '' : server.ip,
+                                        port: isManual ? 55132 : server.port,
+                                        driver: '',
+                                        serial: '',
                                     }));
                                 }}
-            >
-                                {Object.entries(soapyServers).map(([key, server]) => (
-                                    <MenuItem key={key} value={server.ip}>
+                            >
+                                <MenuItem value="" disabled>
+                                    {Object.keys(availableSoapyServers).length
+                                        ? t('sdr.select_server') : t('sdr.no_servers_discovered')}
+                                </MenuItem>
+                                {Object.entries(availableSoapyServers).map(([key, server]) => (
+                                    <MenuItem key={key} value={key}>
                                         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
                                             <DnsIcon sx={{ fontSize: 16, color: 'text.secondary' }} />
                                             <Box component="span">
-                                                {key}: {server.ip}:{server.port} ({server.sdrs.length} SDRs)
+                                                {`${toDisplayServerName(server.name || server.ip)}/${server.ip}:${server.port} (${Array.isArray(server.sdrs) ? server.sdrs.length : 0} SDRs)`}
                                             </Box>
                                         </Box>
                                     </MenuItem>
                                 ))}
+                                <MenuItem value="manual">{t('sdr.enter_server_manually')}</MenuItem>
                             </Select>
                         </FormControl>
                     );
-
-                    // If a server is selected, add a dropdown to select SDR devices from that server
-                    if (formValues.host) {
-                        const selectedServerEntry = Object.entries(soapyServers).find(([_, server]) => server.ip === formValues.host);
-                        const selectedServerInfo = selectedServerEntry ? selectedServerEntry[1] : null;
-                        
-                        if (selectedServerInfo && selectedServerInfo.sdrs && selectedServerInfo.sdrs.length > 0) {
-                            fields.push(
-                                <FormControl key="sdr-device-select" fullWidth size="small">
-                                    <InputLabel id="sdr-device-label">{t('sdr.sdr_device')}</InputLabel>
-                                    <Select
-                                        labelId="sdr-device-label"
-                                        label={t('sdr.sdr_device')}
-                                        size="small"
-                                        value={selectedSdrDevice}
-                                        onChange={(e) => {
-                                            const selectedSdrIndex = e.target.value;
-                                            dispatch(setSelectedSdrDevice(selectedSdrIndex));
-                                            
-                                            if (selectedSdrIndex !== '') {
-                                                const selectedSdr = selectedServerInfo.sdrs[selectedSdrIndex];
-                                                
-                                                if (selectedSdr) {
-                                                    // Prepare new form values with SDR device information
-                                                    const newValues = {
-                                                        ...formValues,
-                                                        name: selectedSdr.label || 'SoapySDR Device',
-                                                        driver: selectedSdr['remote:driver'] || selectedSdr.driver || '',
-                                                        serial: selectedSdr.serial || ''
-                                                    };
-                                                    
-                                                    dispatch(setFormValues(newValues));
-                                                }
-                                            }
-                                        }}
-                    >
-                                        <MenuItem value="" disabled>{t('sdr.select_sdr')}</MenuItem>
-                                        {selectedServerInfo.sdrs.map((sdr, index) => (
-                                            <MenuItem key={index} value={index}>
-                                                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                                                    <MemoryIcon sx={{ fontSize: 16, color: 'text.secondary' }} />
-                                                    <Box component="span">
-                                                        {sdr.label || sdr.driver || `SDR Device ${index}`}
-                                                        {sdr.serial ? ` :: ${sdr.serial}` : ''}
-                                                    </Box>
-                                                </Box>
-                                            </MenuItem>
-                                        ))}
-                                    </Select>
-                                </FormControl>
-                            );
-                        }
+                    if (useManualSoapyServer) {
+                        fields.push(
+                            <TextField
+                                key="manual-soapy-host"
+                                name="host"
+                                label={t('sdr.server_host')}
+                                fullWidth
+                                size="small"
+                                onChange={handleChange}
+                                value={getFieldValue('host')}
+                                error={Boolean(validationErrors.host)}
+                                required
+                            />
+                        );
                     }
                 } else {
                     fields.push(
@@ -791,8 +1704,43 @@ export default function SDRsPage() {
                 }
             }
 
-            // Port field - only show for types that don't exclude it
-            if (!config.excludeFields.includes('port')) {
+            if (selectedType === 'soapysdrremote') {
+                fields.push(
+                    <Box key="soapy-connection-row">
+                        <Box sx={{display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 1.5}}>
+                            <TextField
+                                name="port"
+                                label={t('sdr.port')}
+                                fullWidth
+                                size="small"
+                                type="number"
+                                onChange={handleChange}
+                                value={getFieldValue('port')}
+                                error={Boolean(validationErrors.port)}
+                                disabled={isEditing || !useManualSoapyServer}
+                                required
+                            />
+                            <FormControl fullWidth size="small" disabled={isDialogFormInputsDisabled}>
+                                <InputLabel id="sdr-stream-protocol-label">{t('sdr.stream_protocol')}</InputLabel>
+                                <Select
+                                    name="stream_protocol"
+                                    labelId="sdr-stream-protocol-label"
+                                    label={t('sdr.stream_protocol')}
+                                    value={getFieldValue('stream_protocol') || 'udp'}
+                                    onChange={handleChange}
+                                    aria-describedby="sdr-stream-protocol-help"
+                                >
+                                    <MenuItem value="udp">UDP</MenuItem>
+                                    <MenuItem value="tcp">TCP</MenuItem>
+                                </Select>
+                            </FormControl>
+                        </Box>
+                        <FormHelperText id="sdr-stream-protocol-help">
+                            {t('sdr.stream_protocol_help')}
+                        </FormHelperText>
+                    </Box>
+                );
+            } else if (!config.excludeFields.includes('port')) {
                 fields.push(
                     <TextField
                         key="port"
@@ -809,6 +1757,80 @@ export default function SDRsPage() {
                 );
             }
 
+            if (selectedType === 'soapysdrremote' && !isEditing) {
+                const serverInfo = getSelectedSoapyServerInfo();
+                const queryHasFailed = useManualSoapyServer && currentServerQuery?.status === 'failed';
+                const remoteDevices = !isRemoteSoapyQueryLoading && !queryHasFailed && Array.isArray(serverInfo?.sdrs)
+                    ? serverInfo.sdrs : [];
+                const emptyLabel = isRemoteSoapyQueryLoading
+                    ? t('sdr.querying_server')
+                    : isRemoteSoapyDiscoveryLoading ? t('sdr.discovering_servers')
+                        : queryHasFailed ? t('sdr.query_server_failed')
+                            : !formValues.host && Object.keys(availableSoapyServers).length
+                                ? t('sdr.select_server_first') : t('sdr.no_remote_sdr_devices');
+
+                if (useManualSoapyServer) {
+                    fields.push(
+                        <Box key="query-soapy-server">
+                            <CapsButton size="small" variant="outlined" onClick={handleQuerySoapyServer}
+                                    disabled={!socket || isDialogFormInputsDisabled || !String(formValues.host || '').trim()
+                                        || !Number.isInteger(Number(formValues.port))
+                                        || Number(formValues.port) < 1 || Number(formValues.port) > 65535}
+                                    startIcon={isRemoteSoapyQueryLoading ? <CircularProgress size={16}/> : <RefreshIcon/>}>
+                                {isRemoteSoapyQueryLoading ? t('sdr.querying_server') : t('sdr.query_server')}
+                            </CapsButton>
+                            {queryHasFailed && <Alert severity="error" sx={{mt: 1}}>{currentServerQuery.error}</Alert>}
+                        </Box>
+                    );
+                }
+
+                // Keep the selector in place through discovery and empty server results.
+                fields.push(
+                    <FormControl key="sdr-device-select" fullWidth size="small"
+                                 disabled={isDialogFormInputsDisabled || remoteDevices.length === 0}>
+                        <InputLabel id="sdr-device-label" shrink>{t('sdr.sdr_device')}</InputLabel>
+                        <Select
+                            labelId="sdr-device-label"
+                            label={t('sdr.sdr_device')}
+                            size="small"
+                            displayEmpty
+                            value={remoteDevices[selectedSdrDevice] ? selectedSdrDevice : ''}
+                            onChange={(e) => {
+                                const selectedSdrIndex = e.target.value;
+                                dispatch(setSelectedSdrDevice(selectedSdrIndex));
+                                const selectedSdr = remoteDevices[selectedSdrIndex];
+                                if (!selectedSdr) return;
+                                const newValues = {
+                                    ...formValues,
+                                    name: selectedSdr.label || 'SoapySDR Device',
+                                    driver: selectedSdr['remote:driver'] || selectedSdr.driver || '',
+                                    serial: selectedSdr.serial || '',
+                                };
+                                dispatch(setFormValues(newValues));
+                                // Probe only after the chosen connection has reached the dialog.
+                                setAutoProbeRequest({connection: getSdrProbeKey(newValues)});
+                            }}
+                        >
+                            <MenuItem value="" disabled>
+                                {remoteDevices.length > 0 ? t('sdr.select_sdr') : emptyLabel}
+                            </MenuItem>
+                            {remoteDevices.map((sdr, index) => (
+                                <MenuItem key={index} value={index}>
+                                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                                        <MemoryIcon sx={{ fontSize: 16, color: 'text.secondary' }} />
+                                        <Box component="span">
+                                            {sdr.label || sdr.driver || `SDR Device ${index}`}
+                                            {sdr.serial ? ` :: ${sdr.serial}` : ''}
+                                        </Box>
+                                    </Box>
+                                </MenuItem>
+                            ))}
+                        </Select>
+                    </FormControl>,
+                    soapyProbeControls
+                );
+            }
+
             // Add the common fields that all types have
             fields.push(
                 <TextField
@@ -821,31 +1843,79 @@ export default function SDRsPage() {
                     value={getFieldValue('name')}
                     error={Boolean(validationErrors.name)}
                     required
-                />,
-                <TextField
-                    key="frequency_min"
-                    name="frequency_min"
-                    label={t('sdr.min_frequency_mhz')}
-                    fullWidth
-                    size="small"
-                    type="number"
-                    onChange={handleChange}
-                    value={getFieldValue('frequency_min')}
-                    error={Boolean(validationErrors.frequency_min)}
-                    InputProps={{ endAdornment: <InputAdornment position="end">MHz</InputAdornment> }}
-                />,
-                <TextField
-                    key="frequency_max"
-                    name="frequency_max"
-                    label={t('sdr.max_frequency_mhz')}
-                    fullWidth
-                    size="small"
-                    type="number"
-                    onChange={handleChange}
-                    value={getFieldValue('frequency_max')}
-                    error={Boolean(validationErrors.frequency_max)}
-                    InputProps={{ endAdornment: <InputAdornment position="end">MHz</InputAdornment> }}
-                />,
+                />
+            );
+
+            if (showRtlVersion) {
+                fields.push(
+                    <Box
+                        key="rtl-version-toggle"
+                        sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1.25 }}
+                    >
+                        <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600 }}>
+                            {t('sdr.rtlsdr_version', 'RTL-SDR Version')}
+                        </Typography>
+                        <ToggleButtonGroup
+                            exclusive
+                            size="small"
+                            value={rtlVersion}
+                            onChange={(_, value) => {
+                                if (!value) return;
+                                const group = rtlGroup || (typeSelectValue === 'rtlsdrtcp' ? 'tcp' : 'usb');
+                                const mappedType = group === 'tcp'
+                                    ? (value === 'v3' ? 'rtlsdrtcpv3' : 'rtlsdrtcpv4')
+                                    : (value === 'v3' ? 'rtlsdrusbv3' : 'rtlsdrusbv4');
+                                handleChange({target: {name: "type", value: mappedType}});
+                            }}
+                            sx={{
+                                '& .MuiToggleButton-root': {
+                                    minWidth: 64,
+                                    px: 2,
+                                    textTransform: 'none',
+                                    fontWeight: 600,
+                                    borderColor: 'divider',
+                                },
+                            }}
+                        >
+                            <ToggleButton value="v3">v3</ToggleButton>
+                            <ToggleButton value="v4">v4</ToggleButton>
+                        </ToggleButtonGroup>
+                    </Box>
+                );
+            }
+
+            fields.push(
+                <Box
+                    key="frequency-row"
+                    sx={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+                        gap: 1.5,
+                    }}
+                >
+                    <TextField
+                        name="frequency_min"
+                        label={t('sdr.min_frequency_mhz')}
+                        fullWidth
+                        size="small"
+                        type="number"
+                        onChange={handleChange}
+                        value={getFieldValue('frequency_min')}
+                        error={Boolean(validationErrors.frequency_min)}
+                        InputProps={{ endAdornment: <InputAdornment position="end">MHz</InputAdornment> }}
+                    />
+                    <TextField
+                        name="frequency_max"
+                        label={t('sdr.max_frequency_mhz')}
+                        fullWidth
+                        size="small"
+                        type="number"
+                        onChange={handleChange}
+                        value={getFieldValue('frequency_max')}
+                        error={Boolean(validationErrors.frequency_max)}
+                        InputProps={{ endAdornment: <InputAdornment position="end">MHz</InputAdornment> }}
+                    />
+                </Box>
             );
 
             // Driver field - only show for types that don't exclude it
@@ -880,42 +1950,156 @@ export default function SDRsPage() {
                 );
             }
 
+            const hasProbeAntennaPorts = antennaPorts.rx.length > 0 || antennaPorts.tx.length > 0;
+            const hasSelectedProbedDevice =
+                (rtlUsbTypes.has(selectedType) && selectedRtlDevice !== '') ||
+                (selectedType === 'uhd' && selectedUhdDevice !== '') ||
+                ((selectedType === 'airspy' || selectedType === 'airspyhf') && selectedAirspyDevice !== '') ||
+                ((selectedType === 'soapysdrlocal' || selectedType === 'soapysdrremote') &&
+                    selectedSdrDevice !== '');
+            // Include queued automatic probes so the warning cannot flash before probing starts.
+            const isAntennaProbePending = probing || autoProbeRequest?.connection === formProbeKey;
+            if (hasSelectedProbedDevice && !hasProbeAntennaPorts && !isAntennaProbePending) {
+                fields.push(
+                    <Alert key="no-antenna-ports" severity="warning" sx={{ mt: 1 }}>
+                        {t(
+                            'sdr.no_antenna_ports_found',
+                            'No antenna ports were returned by the selected device.'
+                        )}
+                    </Alert>
+                );
+            }
+
+            if (hasProbeAntennaPorts) {
+                const directions = [
+                    { key: 'rx', label: t('sdr.rx_antenna_ports', 'RX Antenna Ports') },
+                    { key: 'tx', label: t('sdr.tx_antenna_ports', 'TX Antenna Ports') },
+                ];
+
+                fields.push(
+                    <Box
+                        key="antenna-labels-section"
+                        sx={{
+                            border: (theme) => `1px solid ${theme.palette.divider}`,
+                            borderRadius: 1.25,
+                            p: 2,
+                            backgroundColor: (theme) =>
+                                theme.palette.mode === 'dark' ? 'rgba(255,255,255,0.02)' : 'rgba(0,0,0,0.015)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 1.75,
+                        }}
+                    >
+                        <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>
+                            {t('sdr.antenna_labels_title', 'Antenna Port Labels')}
+                        </Typography>
+                        <Typography variant="body2" color="text.secondary" sx={{ mt: -0.5 }}>
+                            {t(
+                                'sdr.antenna_labels_subtitle',
+                                'Internal port names are probed from hardware. Labels are your own reminders.'
+                            )}
+                        </Typography>
+                        {directions.map((direction) => {
+                            const ports = antennaPorts[direction.key] || [];
+                            if (ports.length === 0) return null;
+
+                            return (
+                                <Box
+                                    key={`antenna-labels-${direction.key}`}
+                                    sx={{
+                                        display: 'flex',
+                                        flexDirection: 'column',
+                                        gap: 1,
+                                        border: (theme) => `1px solid ${theme.palette.divider}`,
+                                        borderRadius: 1,
+                                        p: 1.25,
+                                        backgroundColor: 'background.paper',
+                                    }}
+                                >
+                                    <Typography
+                                        variant="caption"
+                                        sx={{ color: 'text.secondary', fontWeight: 700, letterSpacing: '0.02em' }}
+                                    >
+                                        {direction.label}
+                                    </Typography>
+                                    {ports.map((portName) => (
+                                        <Box
+                                            key={`${direction.key}-${portName}`}
+                                            sx={{
+                                                display: 'grid',
+                                                gridTemplateColumns: 'minmax(150px, 220px) 1fr',
+                                                gap: 1.5,
+                                                alignItems: 'center',
+                                            }}
+                                        >
+                                            <Box
+                                                sx={{
+                                                    fontFamily: 'monospace',
+                                                    fontSize: '0.8125rem',
+                                                    color: 'text.secondary',
+                                                    border: (theme) => `1px solid ${theme.palette.divider}`,
+                                                    borderRadius: 0.75,
+                                                    px: 1,
+                                                    py: 0.75,
+                                                    backgroundColor: (theme) =>
+                                                        theme.palette.mode === 'dark'
+                                                            ? 'rgba(255,255,255,0.03)'
+                                                            : 'rgba(0,0,0,0.02)',
+                                                    overflow: 'hidden',
+                                                    textOverflow: 'ellipsis',
+                                                    whiteSpace: 'nowrap',
+                                                }}
+                                                title={portName}
+                                            >
+                                                {portName}
+                                            </Box>
+                                            <TextField
+                                                size="small"
+                                                label={t('sdr.antenna_label', 'Label')}
+                                                placeholder={portName}
+                                                value={antennaLabels?.[direction.key]?.[portName] ?? ''}
+                                                onChange={(e) =>
+                                                    handleAntennaLabelChange(
+                                                        direction.key,
+                                                        portName,
+                                                        e.target.value
+                                                    )
+                                                }
+                                                inputProps={{ maxLength: MAX_ANTENNA_LABEL_LENGTH }}
+                                            />
+                                        </Box>
+                                    ))}
+                                </Box>
+                            );
+                        })}
+                    </Box>
+                );
+            }
+
 
         }
 
         return fields;
     };
     return (
-        <Paper elevation={3} sx={{padding: 2, marginTop: 0, borderRadius: 0}}>
-            <Alert severity="info" sx={{mb: 2}}>
-                <AlertTitle>{t('sdr.title')}</AlertTitle>
-                {t('sdr.subtitle')}
-            </Alert>
-            {soapyServers && Object.keys(soapyServers).length > 0 ? (
-                <Alert severity="success" sx={{mb: 2}}>
-                    <AlertTitle>{t('sdr.discovered_servers')}</AlertTitle>
-                    {Object.entries(soapyServers).map(([key, server], index) => (
-                        <Box key={key} sx={{pl: 2, mt: 1}}>
-                            <Typography component="div" variant="body2" color="text.secondary"
-                                        sx={{fontFamily: 'monospace'}}>
-                                {t('sdr.server_entry', { key, ip: server['ip'], port: server['port'], count: server['sdrs'].length })}
-                            </Typography>
-                        </Box>
-                    ))}
-                </Alert>
-            ) : null}
-            <Box component="form" sx={{mt: 2}}>
+        <Paper
+            elevation={3}
+            sx={{
+                px: 2,
+                pb: 2,
+                pt: 2,
+                marginTop: 0,
+                borderRadius: 0,
+                display: 'flex',
+                flexDirection: 'column',
+            }}
+        >
+            <Box component="form" sx={{ mt: 0 }}>
                 <Box sx={{width: '100%'}}>
                     <DataGrid
                         loading={loading}
                         rows={sdrs
-                            .filter(row => row.type !== 'sigmfplayback')
-                            .map(row => ({
-                                ...row,
-                                host: row.host || '-',
-                                port: row.port || '-',
-                                serial: row.serial || '-'
-                            }))}
+                            .filter(row => !['sigmfplayback', 'synthetic'].includes(row.type))}
                         columns={columns}
                         checkboxSelection
                         disableRowSelectionExcludeModel
@@ -939,7 +2123,6 @@ export default function SDRsPage() {
                         }}
                         sx={{
                             border: 0,
-                            marginTop: 2,
                             [`& .${gridClasses.cell}:focus, & .${gridClasses.cell}:focus-within`]: {
                                 outline: 'none',
                             },
@@ -952,7 +2135,9 @@ export default function SDRsPage() {
                                     theme.palette.primary.main,
                                     theme.palette.mode === 'dark' ? 0.18 : 0.10
                                 ),
-                                borderBottom: (theme) => `2px solid ${alpha(theme.palette.primary.main, 0.45)}`,
+                                // Keep the separator inside MUI's measured header height to avoid wheel-catching overflow.
+                                borderBottom: 0,
+                                boxShadow: (theme) => `inset 0 -2px 0 ${alpha(theme.palette.primary.main, 0.45)}`,
                             },
                             '& .MuiDataGrid-columnHeader': {
                                 backgroundColor: 'transparent',
@@ -974,7 +2159,7 @@ export default function SDRsPage() {
                         onClearSelection={() => setSelected([])}
                         primaryActions={
                             <>
-                                <Button
+                                <CapsButton
                                     variant="contained"
                                     onClick={() => {
                                         dispatch(resetFormValues());
@@ -984,21 +2169,25 @@ export default function SDRsPage() {
                                     disabled={loading}
                                 >
                                     {t('sdr.add')}
-                                </Button>
-                                <Button
+                                </CapsButton>
+                                <CapsButton
                                     variant="contained"
                                     disabled={selected.length !== 1 || loading}
                                     onClick={() => {
                                         const selectedRow = sdrs.find(row => row.id === selected[0]);
                                         if (selectedRow) {
-                                            dispatch(setFormValues(selectedRow));
+                                            dispatch(setFormValues({
+                                                ...selectedRow,
+                                                stream_protocol: selectedRow.stream_protocol || 'udp',
+                                                antenna_labels: normalizeAntennaLabels(selectedRow.antenna_labels),
+                                            }));
                                             dispatch(setOpenAddDialog(true));
                                         }
                                     }}
                                 >
                                     {t('sdr.edit')}
-                                </Button>
-                                <Button
+                                </CapsButton>
+                                <CapsButton
                                     variant="contained"
                                     disabled={selected.length < 1 || loading}
                                     color="error"
@@ -1008,33 +2197,22 @@ export default function SDRsPage() {
                                     }}
                                 >
                                     {t('sdr.delete')}
-                                </Button>
+                                </CapsButton>
                             </>
                         }
-                        secondaryActions={
-                            <Button
-                                variant="contained"
-                                color="primary"
-                                disabled={discovering || loading}
-                                onClick={async () => {
-                                    if (!socket) return;
-                                    setDiscovering(true);
-                                    try {
-                                        await dispatch(startSoapySDRDiscovery({ socket })).unwrap();
-                                        toast.success(t('sdr.discovery_started', 'SoapySDR discovery started'));
-                                    } catch (error) {
-                                        console.error('Failed to start SoapySDR discovery:', error);
-                                        toast.error(t('sdr.discovery_failed', 'Failed to start SoapySDR discovery'));
-                                    } finally {
-                                        setDiscovering(false);
-                                    }
-                                }}
-                            >
-                                {discovering
-                                    ? t('sdr.discovering_servers', 'Discovering...')
-                                    : t('sdr.discover_servers', 'Discover SoapySDR Servers')}
-                            </Button>
-                        }
+                    />
+                    <SoapyServersPanel
+                        servers={availableSoapyServers}
+                        manualServers={manualSoapyServers}
+                        sdrs={sdrs}
+                        discovering={discovering || isSoapyServerDiscoveryRunning}
+                        disabled={!socket || loading || isRemoteSoapyQueryLoading}
+                        task={activeSoapyDiscoveryTask}
+                        elapsed={formatTaskDuration(discoveryTaskDurationMs)}
+                        lastScanAt={lastScanAt}
+                        onDiscover={handleStartSoapyDiscovery}
+                        onManual={handleEnterManualServer}
+                        onAddDevice={handleAddRemoteSdr}
                     />
                     <Stack direction="row" spacing={2} style={{marginTop: 15}}>
                         <Dialog
@@ -1042,7 +2220,9 @@ export default function SDRsPage() {
                             open={openAddDialog}
                             onClose={() => dispatch(setOpenAddDialog(false))}
                             PaperProps={{
+                                'aria-busy': isDialogSoapyDiscoveryLoading,
                                 sx: {
+                                    position: 'relative',
                                     bgcolor: 'background.paper',
                                     border: (theme) => `1px solid ${theme.palette.divider}`,
                                     borderRadius: 2,
@@ -1060,10 +2240,10 @@ export default function SDRsPage() {
                             >
                                 {isEditing ? t('sdr.edit_dialog_title') : t('sdr.add_dialog_title')}
                             </DialogTitle>
-                            <DialogContent sx={{ bgcolor: 'background.paper', px: 3, py: 3 }}>
+                            <DialogContent sx={{ px: 3, py: 3 }}>
                                 <Box
                                     component="fieldset"
-                                    disabled={isDialogLoading}
+                                    disabled={isDialogFormInputsDisabled}
                                     sx={{
                                         border: 0,
                                         padding: 0,
@@ -1085,7 +2265,7 @@ export default function SDRsPage() {
                                     gap: 2,
                                 }}
                             >
-                                <Button
+                                <CapsButton
                                     onClick={() => dispatch(setOpenAddDialog(false))}
                                     variant="outlined"
                                     sx={{
@@ -1097,15 +2277,76 @@ export default function SDRsPage() {
                                     }}
                                 >
                                     {t('sdr.cancel')}
-                                </Button>
-                                <Button
+                                </CapsButton>
+                                <CapsButton
                                     color="success"
                                     variant="contained"
                                     onClick={handleSubmit}
-                                    disabled={hasValidationErrors || loading}
+                                    disabled={hasValidationErrors || isDialogFormInputsDisabled}
                                 >
                                     {t('sdr.submit')}
-                                </Button>
+                                </CapsButton>
+                            </DialogActions>
+                            {isDialogSoapyDiscoveryLoading && (
+                                <Box
+                                    sx={{
+                                        position: 'absolute',
+                                        inset: 0,
+                                        zIndex: 1,
+                                        bgcolor: (theme) => alpha(theme.palette.background.paper, 0.8),
+                                        borderRadius: 'inherit',
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        justifyContent: 'center',
+                                        // Inputs are already disabled; keep Cancel available beneath the overlay.
+                                        pointerEvents: 'none',
+                                    }}
+                                >
+                                    <Stack spacing={2} alignItems="center" role="status">
+                                        <CircularProgress aria-label={dialogDiscoveryLabel}/>
+                                        <Typography variant="body2">{dialogDiscoveryLabel}</Typography>
+                                        {isRemoteSoapyDiscoveryLoading && (
+                                            <>
+                                                {discoveryCancelFailed && (
+                                                    <Alert severity="error">{t('sdr.cancel_discovery_failed')}</Alert>
+                                                )}
+                                                <CapsButton
+                                                    variant="outlined"
+                                                    size="small"
+                                                    disabled={cancellingDiscovery}
+                                                    onClick={() => {
+                                                        setDiscoveryCancelFailed(false);
+                                                        setCancellingDiscovery(true);
+                                                    }}
+                                                    sx={{pointerEvents: 'auto'}}
+                                                >
+                                                    {cancellingDiscovery ? t('sdr.cancelling_discovery') : t('sdr.cancel_discovery')}
+                                                </CapsButton>
+                                            </>
+                                        )}
+                                    </Stack>
+                                </Box>
+                            )}
+                        </Dialog>
+                        <Dialog open={Boolean(probeTarget)} onClose={() => setProbeTarget(null)} fullWidth maxWidth="sm">
+                            <DialogTitle>{t('sdr.probe_named', {name: probeTarget?.name || ''})}</DialogTitle>
+                            <DialogContent>
+                                {probeTarget && (
+                                    <Stack spacing={2} sx={{pt: 1}}>
+                                        <Typography variant="body2" color="text.secondary" sx={{overflowWrap: 'anywhere'}}>
+                                            {probeTarget.type === 'soapysdrremote'
+                                                ? `${probeTarget.host}:${probeTarget.port} · ${probeTarget.driver}`
+                                                : getTypeLabel(probeTarget.type)}
+                                            {probeTarget.serial ? ` · ${probeTarget.serial}` : ''}
+                                        </Typography>
+                                        <SoapyProbeControls key={getSdrProbeKey(probeTarget)} socket={socket}
+                                            values={probeTarget} autoProbeRequest={probeTarget} showHelp={false}
+                                            discovering={discovering || isSoapyServerDiscoveryRunning}/>
+                                    </Stack>
+                                )}
+                            </DialogContent>
+                            <DialogActions>
+                                <CapsButton onClick={() => setProbeTarget(null)}>{t('sdr.close')}</CapsButton>
                             </DialogActions>
                         </Dialog>
                         <Dialog
@@ -1245,31 +2486,31 @@ export default function SDRsPage() {
                                     gap: 1.5,
                                 }}
                             >
-                                <Button
+                                <CapsButton
                                     onClick={() => dispatch(setOpenDeleteConfirm(false))}
                                     variant="outlined"
                                     color="inherit"
                                     sx={{
                                         minWidth: 100,
-                                        textTransform: 'none',
+
                                         fontWeight: 500,
                                     }}
                                 >
                                     {t('sdr.cancel')}
-                                </Button>
-                                <Button
+                                </CapsButton>
+                                <CapsButton
                                     variant="contained"
                                     onClick={handleDelete}
                                     color="error"
                                     disabled={!canConfirmDelete || loading}
                                     sx={{
                                         minWidth: 100,
-                                        textTransform: 'none',
+
                                         fontWeight: 600,
                                     }}
                                 >
                                     {t('sdr.delete')}
-                                </Button>
+                                </CapsButton>
                             </DialogActions>
                         </Dialog>
                     </Stack>

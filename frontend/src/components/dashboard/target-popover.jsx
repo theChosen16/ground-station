@@ -20,6 +20,7 @@
 
 import * as React from "react";
 import {
+    Badge,
     Box,
     Button,
     IconButton,
@@ -33,6 +34,7 @@ import { shallowEqual, useDispatch, useSelector } from "react-redux";
 import { useNavigate } from "react-router-dom";
 import Tooltip from "@mui/material/Tooltip";
 import { useTranslation } from 'react-i18next';
+import GpsFixedIcon from '@mui/icons-material/GpsFixed';
 import SatelliteAltIcon from '@mui/icons-material/SatelliteAlt';
 import InfoIcon from '@mui/icons-material/Info';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
@@ -40,12 +42,19 @@ import VisibilityIcon from '@mui/icons-material/Visibility';
 import VisibilityOffIcon from '@mui/icons-material/VisibilityOff';
 import TrendingUpIcon from '@mui/icons-material/TrendingUp';
 import TrendingDownIcon from '@mui/icons-material/TrendingDown';
+import EditIcon from '@mui/icons-material/Edit';
+import RadioButtonCheckedIcon from '@mui/icons-material/RadioButtonChecked';
+import ContentCopyOutlinedIcon from '@mui/icons-material/ContentCopyOutlined';
+import { toast } from '../../utils/toast-with-timestamp.jsx';
 import { formatLegibleDateTime } from "../common/common.jsx";
 import { useUserTimeSettings } from '../../hooks/useUserTimeSettings.jsx';
 import { formatDate as formatDateHelper } from '../../utils/date-time.js';
-import TargetBadge from "../common/target-badge.jsx";
-import { fetchFleetPassSummaries } from "../target/target-slice.jsx";
+import TargetNumberIcon from "../common/target-number-icon.jsx";
+import { fetchFleetPassSummaries, setTrackerId } from "../target/target-slice.jsx";
 import { useSocket } from "../common/socket.jsx";
+import { normalizeTargetType } from "../target/celestial-target-utils.js";
+import SatelliteEditDialog from "../satellites/satellite-edit-dialog.jsx";
+import TransmittersDialog from "../satellites/transmitters-dialog.jsx";
 
 const EMPTY_OPEN_TARGET_DATA = Object.freeze({
     satelliteData: {
@@ -81,6 +90,19 @@ const toTimestampMs = (value) => {
 
 const SHOW_ICON_ELEVATION_OVERLAY = false;
 
+const normalizeTargetTypeLabel = (targetType) => {
+    if (targetType === 'mission') return 'Mission';
+    if (targetType === 'body') return 'Body';
+    return 'Satellite';
+};
+
+const resolveRowTargetType = ({ trackingState = {}, details = {} }) => normalizeTargetType({
+    target_type: trackingState?.target_type ?? details?.target_type,
+    command: trackingState?.command ?? details?.command,
+    body_id: trackingState?.body_id ?? details?.body_id,
+    norad_id: trackingState?.norad_id ?? details?.norad_id,
+});
+
 const SatelliteInfoPopover = () => {
     const dispatch = useDispatch();
     const theme = useTheme();
@@ -88,6 +110,7 @@ const SatelliteInfoPopover = () => {
     const [anchorEl, setAnchorEl] = useState(null);
     const navigate = useNavigate();
     const { t } = useTranslation('dashboard');
+    const { t: tSat } = useTranslation('satellites');
     const { timezone, locale } = useUserTimeSettings();
     const { socket } = useSocket();
     const fleetSummaryFetchInFlightRef = useRef(false);
@@ -96,6 +119,9 @@ const SatelliteInfoPopover = () => {
     const currentFleetSummaryRequestTrackersRef = useRef([]);
     const currentFleetSummarySignatureRef = useRef('');
     const [nowMs, setNowMs] = useState(() => Date.now());
+    const [activeEditor, setActiveEditor] = useState(null);
+    const [editorSatelliteData, setEditorSatelliteData] = useState(null);
+    const editorRequestIdRef = useRef(0);
 
     const open = Boolean(anchorEl);
     const trackerId = useSelector((state) => state.targetSatTrack?.trackerId || "");
@@ -103,6 +129,7 @@ const SatelliteInfoPopover = () => {
     const trackerViews = useSelector((state) => state.targetSatTrack?.trackerViews || {});
     const nextPassesHours = useSelector((state) => state.targetSatTrack?.nextPassesHours || 24.0);
     const fleetPassSummaryByTrackerId = useSelector((state) => state.targetSatTrack?.fleetPassSummaryByTrackerId || {});
+    const hasOnlineTargetSlots = trackerInstances.length > 0;
 
     // Keep closed-state subscriptions intentionally lightweight.
     const selectedTrackerView = (trackerId && trackerViews?.[trackerId]) || null;
@@ -121,18 +148,21 @@ const SatelliteInfoPopover = () => {
             minElevation: rotatorData?.minel ?? 0,
         };
     }, shallowEqual);
-    const hasAnyVisibleTarget = useMemo(() => {
+    const visibleTargetCount = useMemo(() => {
         const instances = Array.isArray(trackerInstances) ? trackerInstances : [];
-        const visibleInFleet = instances.some((instance) => {
+        const visibleInFleet = instances.reduce((count, instance) => {
             const instanceTrackerId = String(instance?.tracker_id || '').trim();
-            if (!instanceTrackerId) return false;
+            if (!instanceTrackerId) return count;
             const view = trackerViews?.[instanceTrackerId] || {};
             const elevation = view?.satelliteData?.position?.el;
-            return Number.isFinite(Number(elevation)) && Number(elevation) > 0;
-        });
-        if (visibleInFleet) return true;
-        return Number.isFinite(Number(targetSummary.elevation)) && Number(targetSummary.elevation) > 0;
+            return Number.isFinite(Number(elevation)) && Number(elevation) > 0
+                ? count + 1
+                : count;
+        }, 0);
+        if (visibleInFleet > 0) return visibleInFleet;
+        return Number.isFinite(Number(targetSummary.elevation)) && Number(targetSummary.elevation) > 0 ? 1 : 0;
     }, [trackerInstances, trackerViews, targetSummary.elevation]);
+    const hasAnyVisibleTarget = visibleTargetCount > 0;
 
     const openTargetData = useSelector((state) => {
         if (!open) {
@@ -184,12 +214,28 @@ const SatelliteInfoPopover = () => {
             const instanceTrackerId = instance?.tracker_id || '';
             const targetNumber = Number(instance?.target_number || (index + 1));
             const view = trackerViews?.[instanceTrackerId] || {};
+            const instanceTracking = instance?.tracking_state || {};
             const details = view?.satelliteData?.details || {};
             const position = view?.satelliteData?.position || {};
-            const tracking = view?.trackingState || {};
+            const tracking = view?.trackingState || instanceTracking || {};
             const rotator = view?.rotatorData || {};
+            const targetType = resolveRowTargetType({ trackingState: tracking, details });
             const noradId = details?.norad_id ?? tracking?.norad_id ?? null;
-            const satName = details?.name || 'No satellite';
+            const missionCommand = String(tracking?.command || details?.command || '').trim();
+            const bodyId = String(tracking?.body_id || details?.body_id || '').trim().toLowerCase();
+            const targetIdentifier = targetType === 'satellite'
+                ? (noradId != null ? String(noradId) : '')
+                : (targetType === 'mission' ? missionCommand : bodyId);
+            // Celestial transmitters belong to the backend target key, which may be on either view.
+            const targetKey = String(
+                tracking?.target_key || details?.target_key || instanceTracking?.target_key || ''
+            ).trim();
+            const satName = String(
+                details?.name
+                || tracking?.target_name
+                || targetIdentifier
+                || (targetType === 'satellite' ? 'No satellite' : 'No target')
+            ).trim();
             const satNorad = noradId ?? 'none';
             const elevation = position?.el;
             const latitude = position?.lat;
@@ -199,13 +245,26 @@ const SatelliteInfoPopover = () => {
             const azimuth = position?.az;
             const isActive = instanceTrackerId === trackerId;
             const minElevation = rotator?.minel ?? 0;
-            const isTracking = noradId != null && tracking?.norad_id === noradId;
+            const trackedNoradId = tracking?.norad_id ?? null;
+            const trackedMissionCommand = String(tracking?.command || '').trim();
+            const trackedBodyId = String(tracking?.body_id || '').trim().toLowerCase();
+            // Keep "Actively Tracking" semantics consistent across target types:
+            // compare each row target with the tracker state's current target identity.
+            const isTracking = targetType === 'satellite'
+                ? (noradId != null && trackedNoradId != null && String(trackedNoradId) === String(noradId))
+                : (targetType === 'mission'
+                    ? Boolean(missionCommand) && missionCommand === trackedMissionCommand
+                    : Boolean(bodyId) && bodyId === trackedBodyId);
             const isTrackingActive = Boolean(view?.rigData?.tracking || view?.rotatorData?.tracking);
             return {
                 trackerId: instanceTrackerId,
                 targetNumber,
                 satName,
                 satNorad,
+                targetType,
+                targetTypeLabel: normalizeTargetTypeLabel(targetType),
+                targetIdentifier,
+                targetLabel: targetIdentifier ? `${satName} (${targetIdentifier})` : satName,
                 elevation,
                 latitude,
                 longitude,
@@ -216,26 +275,45 @@ const SatelliteInfoPopover = () => {
                 minElevation,
                 isTracking,
                 isTrackingActive,
+                dialogData: {
+                    ...details,
+                    norad_id: noradId,
+                    target_key: targetKey,
+                    name: satName,
+                    transmitters: view?.satelliteData?.transmitters || [],
+                },
             };
         });
     }, [trackerInstances, trackerViews, trackerId]);
 
     const fleetSummaryRequestTrackers = useMemo(() => {
         return trackerInstances
-            .map((instance, index) => {
+            .map((instance) => {
                 const instanceTrackerId = instance?.tracker_id || '';
                 if (!instanceTrackerId) return null;
                 const view = trackerViews?.[instanceTrackerId] || {};
-                const tracking = view?.trackingState || {};
+                const instanceTracking = instance?.tracking_state || {};
+                const tracking = view?.trackingState || instanceTracking || {};
+                const details = view?.satelliteData?.details || {};
                 const rotator = view?.rotatorData || {};
+                const targetType = resolveRowTargetType({ trackingState: tracking, details });
                 const rawNoradId = tracking?.norad_id;
                 const parsedNoradId = Number(rawNoradId);
-                const noradId = Number.isFinite(parsedNoradId) && parsedNoradId > 0
+                const noradId = targetType === 'satellite' && Number.isFinite(parsedNoradId) && parsedNoradId > 0
                     ? parsedNoradId
                     : null;
+                const missionCommand = targetType === 'mission'
+                    ? String(tracking?.command || details?.command || '').trim()
+                    : '';
+                const bodyId = targetType === 'body'
+                    ? String(tracking?.body_id || details?.body_id || '').trim().toLowerCase()
+                    : '';
                 return {
                     tracker_id: instanceTrackerId,
+                    target_type: targetType,
                     norad_id: noradId,
+                    command: missionCommand || null,
+                    body_id: bodyId || null,
                     min_elevation: Number.isFinite(Number(rotator?.minel)) ? Number(rotator.minel) : 0,
                 };
             })
@@ -383,9 +461,52 @@ const SatelliteInfoPopover = () => {
         setAnchorEl(null);
     };
 
+    const handleCloseEditor = () => {
+        editorRequestIdRef.current += 1;
+        setActiveEditor(null);
+        setEditorSatelliteData(null);
+    };
+
+    const handleOpenEditor = (row, editor) => {
+        setEditorSatelliteData(row.dialogData);
+        setActiveEditor(editor);
+        setAnchorEl(null);
+
+        // The live tracker view can omit catalog fields needed by the satellite editor.
+        if (editor !== 'satellite' || !socket?.emit) return;
+        const requestId = ++editorRequestIdRef.current;
+        // Fetch this row directly so editing another tracker does not replace the active tracker's data.
+        socket.emit('api.call', { cmd: 'get-satellite', data: Number(row.satNorad) }, (response) => {
+            if (editorRequestIdRef.current !== requestId || !response?.success) return;
+            setEditorSatelliteData({
+                ...row.dialogData,
+                ...(response.data?.details || {}),
+                transmitters: response.data?.transmitters || row.dialogData.transmitters,
+            });
+        });
+    };
+
+    const handleCopyTarget = async (row) => {
+        try {
+            await navigator.clipboard.writeText(row.targetLabel);
+            toast.success(t('target_popover.copied_target', { defaultValue: 'Target name and ID copied' }));
+        } catch (error) {
+            console.error('Failed to copy target name and ID:', error);
+            toast.error(t('target_popover.copy_target_failed', { defaultValue: 'Could not copy target name and ID' }));
+        }
+    };
+
+    const handleOpenTargetPageForTracker = useCallback((nextTrackerId) => {
+        const resolvedTrackerId = String(nextTrackerId || '').trim();
+        if (!resolvedTrackerId) return;
+        dispatch(setTrackerId(resolvedTrackerId));
+        setAnchorEl(null);
+        navigate('/tracking');
+    }, [dispatch, navigate]);
+
     const handleNavigateToSatelliteInfo = () => {
         if (satelliteData.details.norad_id) {
-            navigate(`/satellite/${satelliteData.details.norad_id}`);
+            navigate(`/satellites/${satelliteData.details.norad_id}`);
             handleClose(); // Close the popover after navigation
         }
     };
@@ -410,8 +531,10 @@ const SatelliteInfoPopover = () => {
 
     const isTrackingActive = trackingState.norad_id === satelliteData.details.norad_id;
 
-    // Fleet rule for top-bar icon: green if any target is visible, otherwise red.
+    // Match the other top-bar target controls: with no online target slots,
+    // satellite status is unavailable rather than an error state.
     const getSatelliteIconColor = () => {
+        if (!hasOnlineTargetSlots) return 'text.disabled';
         return hasAnyVisibleTarget ? 'success.main' : 'error.main';
     };
 
@@ -423,7 +546,7 @@ const SatelliteInfoPopover = () => {
                 color: 'text.secondary',
                 backgroundColor: 'action.hover',
                 icon: <InfoIcon />,
-                description: 'No satellite selected'
+                description: t('target_popover.no_satellite_selected', { defaultValue: 'No satellite selected' })
             };
         }
 
@@ -438,7 +561,7 @@ const SatelliteInfoPopover = () => {
                     ? `${theme.palette.error.main}25` // 15% opacity on dark
                     : 'error.light',
                 icon: <VisibilityOffIcon />,
-                description: 'Satellite is not visible from current location'
+                description: t('target_popover.satellite_is_not_visible_from_current_location', { defaultValue: 'Satellite is not visible from current location' })
             };
         } else if (elevation < minElevation) {
             return {
@@ -458,7 +581,7 @@ const SatelliteInfoPopover = () => {
                     ? `${theme.palette.success.main}25` // 15% opacity on dark
                     : 'success.light',
                 icon: <SatelliteAltIcon />,
-                description: 'Currently tracking this satellite'
+                description: t('target_popover.currently_tracking_this_satellite', { defaultValue: 'Currently tracking this satellite' })
             };
         } else {
             return {
@@ -468,7 +591,7 @@ const SatelliteInfoPopover = () => {
                     ? `${theme.palette.info.main}25` // 15% opacity on dark
                     : 'info.light',
                 icon: <VisibilityIcon />,
-                description: 'Satellite is well positioned above horizon'
+                description: t('target_popover.satellite_is_well_positioned_above_horizon', { defaultValue: 'Satellite is well positioned above horizon' })
             };
         }
     };
@@ -484,6 +607,55 @@ const SatelliteInfoPopover = () => {
     };
 
     const getFleetStatus = (row) => {
+        if (row.targetType !== 'satellite') {
+            const isActivelyTracking = row.isTracking || row.isTrackingActive;
+            const elevation = Number(row.elevation);
+            if (!Number.isFinite(elevation)) {
+                if (isActivelyTracking) {
+                    return {
+                        status: 'Actively Tracking',
+                        color: 'success.main',
+                        backgroundColor: theme.palette.mode === 'dark'
+                            ? `${theme.palette.success.main}25`
+                            : 'success.light',
+                    };
+                }
+                return {
+                    status: 'Targeted',
+                    color: 'text.secondary',
+                    backgroundColor: 'action.hover',
+                };
+            }
+
+            if (elevation < 0) {
+                return {
+                    status: 'Below Horizon',
+                    color: 'error.main',
+                    backgroundColor: theme.palette.mode === 'dark'
+                        ? `${theme.palette.error.main}25`
+                        : 'error.light',
+                };
+            }
+
+            if (isActivelyTracking) {
+                return {
+                    status: 'Actively Tracking',
+                    color: 'success.main',
+                    backgroundColor: theme.palette.mode === 'dark'
+                        ? `${theme.palette.success.main}25`
+                        : 'success.light',
+                };
+            }
+
+            return {
+                status: 'Visible',
+                color: 'info.main',
+                backgroundColor: theme.palette.mode === 'dark'
+                    ? `${theme.palette.info.main}25`
+                    : 'info.light',
+            };
+        }
+
         if (row.satNorad === 'none') {
             return {
                 status: 'No Satellite',
@@ -581,6 +753,7 @@ const SatelliteInfoPopover = () => {
 
     // Countdown Component - extracted outside to use memoized nextPass
     const NextPassCountdown = React.memo(({ pass }) => {
+        const { t } = useTranslation('dashboard');
         // We intentionally read from outer scope to react to store updates over time
         // without relying only on props that don't change as time advances.
         const selectedNoradId = satelliteData.details?.norad_id;
@@ -670,7 +843,7 @@ const SatelliteInfoPopover = () => {
         if (!selectedNoradId) {
             return (
                 <Typography variant="body2" color="text.secondary" sx={{ fontStyle: 'italic' }}>
-                    No satellite selected
+                    {t('target_popover.no_satellite_selected', { defaultValue: 'No satellite selected' })}
                 </Typography>
             );
         }
@@ -678,7 +851,7 @@ const SatelliteInfoPopover = () => {
         if (!currentPass) {
             return (
                 <Typography variant="body2" color="text.secondary" sx={{ fontStyle: 'italic' }}>
-                    No upcoming passes
+                    {t('target_popover.no_upcoming_passes', { defaultValue: 'No upcoming passes' })}
                 </Typography>
             );
         }
@@ -692,7 +865,7 @@ const SatelliteInfoPopover = () => {
                 gap: 1
             }}>
                 <Typography variant="body2" color="text.secondary">
-                    Next pass in
+                    {t('target_popover.next_pass_in', { defaultValue: 'Next pass in' })}
                 </Typography>
                 <Typography
                     variant="h4"
@@ -708,7 +881,7 @@ const SatelliteInfoPopover = () => {
                     {formatLegibleDateTime(currentPass.event_start, timezone, locale)}
                 </Typography>
                 <Typography variant="caption" color="text.secondary">
-                    Peak elevation: {currentPass.peak_altitude?.toFixed(1)}°
+                    {t('target_popover.peak_elevation', { defaultValue: 'Peak elevation:' })} {currentPass.peak_altitude?.toFixed(1)}°
                 </Typography>
             </Box>
         );
@@ -716,7 +889,7 @@ const SatelliteInfoPopover = () => {
 
     return (
         <>
-            <Box sx={{ position: 'relative', display: 'inline-block' }}>
+            <Box sx={{ position: 'relative', display: 'flex', alignItems: 'stretch' }}>
                 <Tooltip title={getTooltipText()}>
                     <IconButton
                         ref={buttonRef}
@@ -724,16 +897,34 @@ const SatelliteInfoPopover = () => {
                         size="small"
                         sx={{
                             width: 40,
+                            height: '100%',
                             color: getSatelliteIconColor(),
                             '&:hover': {
                                 backgroundColor: 'overlay.light'
-                            },
-                            '& svg': {
-                                height: '75%',
                             }
                         }}
                     >
-                        <SatelliteAltIcon />
+                        <Badge
+                            badgeContent={visibleTargetCount}
+                            invisible={!hasOnlineTargetSlots || visibleTargetCount === 0}
+                            max={99}
+                            anchorOrigin={{ vertical: 'top', horizontal: 'right' }}
+                            sx={{
+                                '& .MuiBadge-badge': {
+                                    minWidth: 14,
+                                    height: 14,
+                                    px: 0.4,
+                                    bgcolor: 'background.paper',
+                                    color: 'text.secondary',
+                                    border: '1px solid',
+                                    borderColor: 'divider',
+                                    fontSize: '0.55rem',
+                                    fontWeight: 700,
+                                },
+                            }}
+                        >
+                            <GpsFixedIcon />
+                        </Badge>
                     </IconButton>
                 </Tooltip>
 
@@ -776,11 +967,6 @@ const SatelliteInfoPopover = () => {
             </Box>
 
             <Popover
-                sx={{
-                    '& .MuiPaper-root': {
-                        borderRadius: 0,
-                    }
-                }}
                 open={open}
                 anchorEl={anchorEl}
                 onClose={handleClose}
@@ -792,12 +978,20 @@ const SatelliteInfoPopover = () => {
                     vertical: 'top',
                     horizontal: 'right',
                 }}
+                slotProps={{
+                    paper: {
+                        sx: {
+                            mt: 0.5,
+                            border: '1px solid',
+                            borderColor: 'divider',
+                            borderRadius: 1.25,
+                            overflow: 'hidden',
+                        },
+                    },
+                }}
             >
                 {open && (
                 <Box sx={{
-                    borderRadius: 0,
-                    border: '1px solid',
-                    borderColor: 'border.main',
                     p: 1,
                     minWidth: 320,
                     maxWidth: 350,
@@ -811,21 +1005,53 @@ const SatelliteInfoPopover = () => {
                                 const hasElevation = Number.isFinite(Number(row.elevation));
                                 const summary = fleetPassSummaryByTrackerId?.[row.trackerId];
                                 const aosLos = formatFleetPassCountdown(summary);
+                                const isRowTracking = row.isTracking || row.isTrackingActive;
+                                const canEditSatellite = row.targetType === 'satellite'
+                                    && Number.isFinite(Number(row.satNorad))
+                                    && Number(row.satNorad) > 0;
+                                const canEditTransmitters = row.targetType === 'satellite'
+                                    ? canEditSatellite
+                                    : Boolean(row.dialogData.target_key);
 
                                 return (
                                     <Box
                                         key={row.trackerId}
+                                        sx={{ position: 'relative' }}
+                                    >
+                                    <Box
+                                        component="button"
+                                        type="button"
+                                        onClick={() => handleOpenTargetPageForTracker(row.trackerId)}
                                         sx={{
                                             p: 1,
                                             borderRadius: 1,
-                                            border: `1px solid ${rowStatus.color}`,
+                                            border: 'none',
                                             backgroundColor: rowStatus.backgroundColor,
+                                            width: '100%',
+                                            textAlign: 'left',
+                                            cursor: 'pointer',
+                                            font: 'inherit',
+                                            appearance: 'none',
+                                            margin: 0,
+                                            outline: 'none',
+                                            WebkitTapHighlightColor: 'transparent',
+                                            '&:hover, &:focus, &:focus-visible, &:active': {
+                                                border: 'none',
+                                                backgroundColor: rowStatus.backgroundColor,
+                                                outline: 'none',
+                                                boxShadow: 'none',
+                                            },
                                         }}
                                     >
-                                        <Stack direction="row" spacing={0.6} alignItems="center" sx={{ mb: 0.6 }}>
-                                            <TargetBadge
+                                        <Stack direction="row" spacing={0.6} alignItems="center" sx={{ mb: 0.6, pr: canEditSatellite ? 10 : 7 }}>
+                                            <TargetNumberIcon
                                                 targetNumber={row.targetNumber}
-                                                tracking={row.isTrackingActive}
+                                                prefix="T"
+                                                size={15}
+                                                // Keep tracking state visible while using the shared target-slot badge style.
+                                                variant={isRowTracking ? 'filled' : 'muted'}
+                                                // Match Earth View tooltip badge visual density (tooltip has ~0.9 opacity).
+                                                sx={{ flexShrink: 0, opacity: isRowTracking ? 0.9 : undefined }}
                                             />
                                             <Typography
                                                 variant="body2"
@@ -837,12 +1063,7 @@ const SatelliteInfoPopover = () => {
                                                     textOverflow: 'ellipsis',
                                                 }}
                                             >
-                                                {(row.satNorad !== null
-                                                    && row.satNorad !== undefined
-                                                    && String(row.satNorad).trim() !== ''
-                                                    && String(row.satNorad).toLowerCase() !== 'none')
-                                                    ? `${row.satName} (${row.satNorad})`
-                                                    : row.satName}
+                                                {row.targetLabel}
                                             </Typography>
                                         </Stack>
 
@@ -852,42 +1073,85 @@ const SatelliteInfoPopover = () => {
                                                     variant="caption"
                                                     sx={{ color: rowStatus.color, fontWeight: 'bold' }}
                                                 >
-                                                    {rowStatus.status}
-                                                </Typography>
-                                                <Typography
-                                                    variant="caption"
-                                                    sx={{
-                                                        color: 'text.secondary',
-                                                        display: 'block',
-                                                        mt: 0.2,
-                                                        fontFamily: 'Monaco, Consolas, "Courier New", monospace',
-                                                    }}
-                                                >
-                                                    {`Lat ${Number.isFinite(Number(row.latitude)) ? Number(row.latitude).toFixed(2) : 'N/A'}°, `}
-                                                    {`Lon ${Number.isFinite(Number(row.longitude)) ? Number(row.longitude).toFixed(2) : 'N/A'}°`}
-                                                    {'  •  '}
-                                                    {`Alt ${Number.isFinite(Number(row.altitude)) ? Number(row.altitude).toFixed(1) : 'N/A'} km`}
-                                                    {'  •  '}
-                                                    {`Speed ${Number.isFinite(Number(row.velocity)) ? Number(row.velocity).toFixed(2) : 'N/A'} km/s`}
-                                                    {'  •  '}
-                                                    {`Az ${Number.isFinite(Number(row.azimuth)) ? Number(row.azimuth).toFixed(1) : 'N/A'}°`}
-                                                </Typography>
-                                                <Typography
-                                                    variant="caption"
-                                                    sx={{
-                                                        color: 'text.secondary',
-                                                        display: 'block',
-                                                        mt: 0.2,
-                                                        fontFamily: 'Monaco, Consolas, "Courier New", monospace',
-                                                    }}
-                                                >
-                                                    {aosLos}
-                                                </Typography>
+                                                        {rowStatus.status}
+                                                    </Typography>
+                                                {row.targetType === 'satellite' ? (
+                                                    <>
+                                                        <Typography
+                                                            variant="caption"
+                                                            sx={{
+                                                                color: 'text.secondary',
+                                                                display: 'block',
+                                                                mt: 0.2,
+                                                                fontFamily: 'Monaco, Consolas, "Courier New", monospace',
+                                                            }}
+                                                        >
+                                                            {`Lat ${Number.isFinite(Number(row.latitude)) ? Number(row.latitude).toFixed(2) : 'N/A'}°, `}
+                                                            {`Lon ${Number.isFinite(Number(row.longitude)) ? Number(row.longitude).toFixed(2) : 'N/A'}°`}
+                                                            {'  •  '}
+                                                            {`Alt ${Number.isFinite(Number(row.altitude)) ? Number(row.altitude).toFixed(1) : 'N/A'} km`}
+                                                            {'  •  '}
+                                                            {`Speed ${Number.isFinite(Number(row.velocity)) ? Number(row.velocity).toFixed(2) : 'N/A'} km/s`}
+                                                            {'  •  '}
+                                                            {`Az ${Number.isFinite(Number(row.azimuth)) ? Number(row.azimuth).toFixed(1) : 'N/A'}°`}
+                                                        </Typography>
+                                                        <Typography
+                                                            variant="caption"
+                                                            sx={{
+                                                                color: 'text.secondary',
+                                                                display: 'block',
+                                                                mt: 0.2,
+                                                                fontFamily: 'Monaco, Consolas, "Courier New", monospace',
+                                                            }}
+                                                        >
+                                                            {aosLos}
+                                                        </Typography>
+                                                    </>
+                                                ) : (
+                                                    <>
+                                                        <Typography
+                                                            variant="caption"
+                                                            sx={{
+                                                                color: 'text.secondary',
+                                                                display: 'block',
+                                                                mt: 0.2,
+                                                                fontFamily: 'Monaco, Consolas, "Courier New", monospace',
+                                                            }}
+                                                        >
+                                                            {`Type ${row.targetTypeLabel}`}
+                                                            {row.targetIdentifier ? `  •  ID ${row.targetIdentifier}` : ''}
+                                                        </Typography>
+                                                        <Typography
+                                                            variant="caption"
+                                                            sx={{
+                                                                color: 'text.secondary',
+                                                                display: 'block',
+                                                                mt: 0.2,
+                                                                fontFamily: 'Monaco, Consolas, "Courier New", monospace',
+                                                            }}
+                                                        >
+                                                            {`Az ${Number.isFinite(Number(row.azimuth)) ? Number(row.azimuth).toFixed(1) : 'N/A'}°`}
+                                                            {'  •  '}
+                                                            {`El ${Number.isFinite(Number(row.elevation)) ? Number(row.elevation).toFixed(1) : 'N/A'}°`}
+                                                        </Typography>
+                                                        <Typography
+                                                            variant="caption"
+                                                            sx={{
+                                                                color: 'text.secondary',
+                                                                display: 'block',
+                                                                mt: 0.2,
+                                                                fontFamily: 'Monaco, Consolas, "Courier New", monospace',
+                                                            }}
+                                                        >
+                                                            {aosLos}
+                                                        </Typography>
+                                                    </>
+                                                )}
                                             </Box>
                                             {hasElevation && (
                                                 <Box sx={{ textAlign: 'right' }}>
                                                     <Typography variant="body2" sx={{ color: 'text.secondary', fontSize: '0.75rem' }}>
-                                                        Elevation
+                                                        {t('target_popover.elevation', { defaultValue: 'Elevation' })}
                                                     </Typography>
                                                     <Typography variant="h6" sx={{
                                                         color: getElevationColor(Number(row.elevation)),
@@ -899,6 +1163,47 @@ const SatelliteInfoPopover = () => {
                                                 </Box>
                                             )}
                                         </Box>
+                                    </Box>
+                                    <Box sx={{ position: 'absolute', top: 5, right: 5, display: 'flex', gap: 0.25 }}>
+                                        {canEditSatellite && (
+                                            <Tooltip title={t('target_popover.edit_satellite', { defaultValue: 'Edit satellite' })}>
+                                                <IconButton
+                                                    size="small"
+                                                    aria-label={t('target_popover.edit_satellite', { defaultValue: 'Edit satellite' })}
+                                                    onClick={() => handleOpenEditor(row, 'satellite')}
+                                                    sx={{ width: 24, height: 24, color: 'text.secondary' }}
+                                                >
+                                                    <EditIcon sx={{ fontSize: 16 }} />
+                                                </IconButton>
+                                            </Tooltip>
+                                        )}
+                                        <Tooltip title={t('target_popover.edit_transmitters', { defaultValue: 'Edit transmitters' })}>
+                                            <span>
+                                                <IconButton
+                                                    size="small"
+                                                    aria-label={t('target_popover.edit_transmitters', { defaultValue: 'Edit transmitters' })}
+                                                    onClick={() => handleOpenEditor(row, 'transmitters')}
+                                                    disabled={!canEditTransmitters}
+                                                    sx={{ width: 24, height: 24, color: 'text.secondary' }}
+                                                >
+                                                    <RadioButtonCheckedIcon sx={{ fontSize: 16 }} />
+                                                </IconButton>
+                                            </span>
+                                        </Tooltip>
+                                        <Tooltip title={t('target_popover.copy_target', { defaultValue: 'Copy target name and ID' })}>
+                                            <span>
+                                                <IconButton
+                                                    size="small"
+                                                    aria-label={t('target_popover.copy_target', { defaultValue: 'Copy target name and ID' })}
+                                                    onClick={() => handleCopyTarget(row)}
+                                                    disabled={!row.targetIdentifier}
+                                                    sx={{ width: 24, height: 24, color: 'text.secondary' }}
+                                                >
+                                                    <ContentCopyOutlinedIcon sx={{ fontSize: 16 }} />
+                                                </IconButton>
+                                            </span>
+                                        </Tooltip>
+                                    </Box>
                                     </Box>
                                 );
                             })}
@@ -924,16 +1229,31 @@ const SatelliteInfoPopover = () => {
                         >
                             <SatelliteAltIcon sx={{ color: 'text.secondary' }} />
                             <Typography variant="body2" sx={{ fontWeight: 700 }}>
-                                No targets configured
+                                {t('target_popover.no_targets_configured', { defaultValue: 'No targets configured' })}
                             </Typography>
                             <Typography variant="caption" color="text.secondary">
-                                Create a target from the Track page to view live satellite status.
+                                {t('target_popover.create_a_target_from_the_track_page_to_view_live_satelli', { defaultValue: 'Create a target from the Track page to view live satellite status.' })}
                             </Typography>
                         </Box>
                     )}
                 </Box>
                 )}
             </Popover>
+            <SatelliteEditDialog
+                open={activeEditor === 'satellite'}
+                onClose={handleCloseEditor}
+                satelliteData={editorSatelliteData}
+            />
+            <TransmittersDialog
+                open={activeEditor === 'transmitters'}
+                onClose={handleCloseEditor}
+                title={tSat('satellite_database.edit_transmitters_title', {
+                    name: editorSatelliteData?.name || editorSatelliteData?.norad_id || '',
+                })}
+                satelliteData={editorSatelliteData}
+                variant="paper"
+                widthOffsetPx={20}
+            />
         </>
     );
 };

@@ -19,6 +19,14 @@ vi.mock('../../common/socket.jsx', () => ({
     useSocket: () => ({ socket: socketValue }),
 }));
 
+// Runtime-config tests isolate the independently persisted activity choice.
+vi.mock('../../../hooks/useUsageSettings.js', () => ({
+    useUsageSettings: () => ({
+        status: { enabled: false }, enabled: false, loading: false, error: '', dirty: false,
+        onChange: vi.fn(), reset: vi.fn(), reload: vi.fn(), save: vi.fn().mockResolvedValue(true),
+    }),
+}));
+
 vi.mock('../../../utils/toast-with-timestamp.jsx', () => ({
     toast: {
         success: (...args) => toastSuccessMock(...args),
@@ -26,9 +34,12 @@ vi.mock('../../../utils/toast-with-timestamp.jsx', () => ({
     },
 }));
 
+// Injected by tests to verify translated values win and missing ones fall back to defaultValue.
+let translations = {};
+
 vi.mock('react-i18next', () => ({
     useTranslation: () => ({
-        t: (key, options) => options?.defaultValue ?? key,
+        t: (key, options) => translations[key] ?? options?.defaultValue ?? key,
     }),
 }));
 
@@ -39,6 +50,7 @@ function buildPayload({
     port = 5000,
     hostSource = 'file',
     hostLocked = false,
+    portLocked = false,
     portApplyMode = 'restart_required',
 } = {}) {
     return {
@@ -75,32 +87,33 @@ function buildPayload({
         },
         source: {
             host: hostSource,
-            port: 'file',
+            port: portLocked ? 'cli' : 'file',
         },
         locked: {
             host: hostLocked,
-            port: false,
+            port: portLocked,
         },
         defined_in_file: {
             host: true,
             port: true,
         },
-        overridden_by_cli: hostLocked ? ['host'] : [],
+        overridden_by_cli: [hostLocked && 'host', portLocked && 'port'].filter(Boolean),
     };
 }
 
 describe('app-settings-form', () => {
     beforeEach(() => {
         socketValue = null;
+        translations = {};
         navigateMock.mockReset();
         toastSuccessMock.mockReset();
         toastErrorMock.mockReset();
     });
 
     it('loads and saves settings, then shows restart-required state', async () => {
-        const initialPayload = buildPayload({ hostLocked: true, hostSource: 'cli' });
+        const initialPayload = buildPayload();
         const updatedPayload = {
-            ...buildPayload({ host: '127.0.0.1', hostLocked: true, hostSource: 'cli' }),
+            ...buildPayload({ host: '127.0.0.1' }),
             changed_keys: ['host'],
             changed_hot_keys: [],
             changed_restart_keys: ['host'],
@@ -108,12 +121,12 @@ describe('app-settings-form', () => {
         };
 
         socketValue = {
-            emit: vi.fn((event, command, data, callback) => {
-                if (event === 'data_request' && command === 'get-app-config') {
+            emit: vi.fn((event, payload, callback) => {
+                if (event === 'api.call' && payload?.cmd === 'get-app-config') {
                     callback({ success: true, data: initialPayload });
                     return;
                 }
-                if (event === 'data_submission' && command === 'update-app-config') {
+                if (event === 'api.call' && payload?.cmd === 'update-app-config') {
                     callback({ success: true, data: updatedPayload });
                 }
             }),
@@ -125,7 +138,6 @@ describe('app-settings-form', () => {
         expect(screen.getByRole('heading', { name: 'Application Settings' })).toBeInTheDocument();
         expect(screen.getByRole('button', { name: 'Reload' })).toBeInTheDocument();
         expect(screen.getByText('2 settings')).toBeInTheDocument();
-        expect(screen.getByText('CLI override active')).toBeInTheDocument();
 
         fireEvent.change(screen.getByLabelText('Host'), {
             target: { value: '127.0.0.1' },
@@ -136,26 +148,50 @@ describe('app-settings-form', () => {
         await screen.findByRole('button', { name: 'Open Maintenance' });
 
         const submissionCall = socketValue.emit.mock.calls.find(
-            (call) => call[0] === 'data_submission' && call[1] === 'update-app-config'
+            (call) => call[0] === 'api.call' && call[1]?.cmd === 'update-app-config'
         );
         expect(submissionCall).toBeTruthy();
-        expect(submissionCall[2]).toEqual({ values: { host: '127.0.0.1' } });
+        expect(submissionCall[1]).toEqual({
+            cmd: 'update-app-config',
+            data: { values: { host: '127.0.0.1' } },
+        });
         expect(toastSuccessMock).toHaveBeenCalled();
 
         fireEvent.click(screen.getByRole('button', { name: 'Open Maintenance' }));
-        expect(navigateMock).toHaveBeenCalledWith('/settings/maintenance?mtab=system-control');
+        expect(navigateMock).toHaveBeenCalledWith('/admin/system/maintenance/system');
+    });
+
+    it('keeps CLI-controlled backend ports read-only', async () => {
+        socketValue = {
+            emit: vi.fn((event, payload, callback) => {
+                if (event === 'api.call' && payload?.cmd === 'get-app-config') {
+                    callback({ success: true, data: buildPayload({ port: 7001, portLocked: true }) });
+                }
+            }),
+        };
+
+        render(<AppSettingsForm />);
+
+        expect(await screen.findByLabelText('Port')).toBeDisabled();
+        expect(screen.getByLabelText('Host')).not.toBeDisabled();
+        expect(screen.getByText('Set by startup command (read-only)')).toBeInTheDocument();
+        expect(socketValue.emit).not.toHaveBeenCalledWith(
+            'api.call',
+            expect.objectContaining({ cmd: 'update-app-config' }),
+            expect.any(Function)
+        );
     });
 
     it('renders backend validation errors when save fails', async () => {
         const initialPayload = buildPayload();
 
         socketValue = {
-            emit: vi.fn((event, command, data, callback) => {
-                if (event === 'data_request' && command === 'get-app-config') {
+            emit: vi.fn((event, payload, callback) => {
+                if (event === 'api.call' && payload?.cmd === 'get-app-config') {
                     callback({ success: true, data: initialPayload });
                     return;
                 }
-                if (event === 'data_submission' && command === 'update-app-config') {
+                if (event === 'api.call' && payload?.cmd === 'update-app-config') {
                     callback({
                         success: false,
                         error: 'One or more settings are invalid',
@@ -188,8 +224,8 @@ describe('app-settings-form', () => {
         const initialPayload = buildPayload({ portApplyMode: 'hot' });
 
         socketValue = {
-            emit: vi.fn((event, command, data, callback) => {
-                if (event === 'data_request' && command === 'get-app-config') {
+            emit: vi.fn((event, payload, callback) => {
+                if (event === 'api.call' && payload?.cmd === 'get-app-config') {
                     callback({ success: true, data: initialPayload });
                 }
             }),
@@ -200,5 +236,23 @@ describe('app-settings-form', () => {
         await screen.findByLabelText('Host');
         expect(screen.getByRole('heading', { name: 'Network' })).toBeInTheDocument();
         expect(screen.getAllByText('Saved').length).toBeGreaterThan(0);
+    });
+    it('translates backend-provided field descriptions and falls back to the backend text', async () => {
+        // The backend schema only provides an English description, with no i18n field.
+        translations = { 'app_settings.field_host': 'Translated host description.' };
+        socketValue = {
+            emit: vi.fn((event, payload, callback) => {
+                if (event === 'api.call' && payload?.cmd === 'get-app-config') {
+                    callback({ success: true, data: buildPayload() });
+                }
+            }),
+        };
+
+        render(<AppSettingsForm />);
+
+        // Present in the locale bundle -> renders the translation.
+        expect(await screen.findByText('Translated host description.')).toBeInTheDocument();
+        // Missing from the locale bundle -> falls back to the backend text, not a raw key.
+        expect(screen.getByText('TCP port used by the backend web server.')).toBeInTheDocument();
     });
 });

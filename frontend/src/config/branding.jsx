@@ -17,15 +17,21 @@
  *
  */
 
-import {GroundStationLogoGreenBlue} from "../components/common/dataurl-icons.jsx";
+import {GroundStationLogoMeridian} from "../components/common/logo-dataurl.js";
 
-export const BRANDING = {
-    logo: (
-        <img
-            src={GroundStationLogoGreenBlue}
-            alt="Ground Station"
-            style={{height: 128}}
-        />
-    ),
-    title: 'Ground Station',
-};
+/**
+ * Project/product name. This is a brand string rather than UI copy, so it is never
+ * translated: every surface renders `APP_NAME` directly, and the locale keys that hold
+ * translated variants (`*.ground_station`) stay in the locale files for the sentences that
+ * legitimately talk about a ground station.
+ */
+export const APP_NAME = 'Ground Station';
+
+// Toolpad's Branding.title must stay a plain string (it is rendered inside a Typography and
+// interpolated by SignInPage). Nothing here depends on the language any more, because the brand
+// name is the same in all of them - an earlier version translated the title and the logo alt, so
+// the sign-in page painted e.g. "Σταθμός Εδάφους".
+export const getBranding = () => ({
+    logo: <img src={GroundStationLogoMeridian} alt={APP_NAME} style={{ height: 128 }} />,
+    title: APP_NAME,
+});

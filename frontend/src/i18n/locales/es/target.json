@@ -1,7 +1,12 @@
 {
   "map_settings": {
     "title": "Configuración del mapa",
-    "close": "Cerrar"
+    "close": "Cerrar",
+    "apply": "Aplicar",
+    "reset_defaults": "Restablecer valores predeterminados",
+    "save_failed": "Error al guardar",
+    "saved": "Guardado",
+    "saving": "Guardando…"
   },
   "map_controls": {
     "map_settings": "Configuración del mapa",
@@ -10,6 +15,7 @@
     "go_fullscreen": "Pantalla completa"
   },
   "next_passes": {
+    "status": "Estado",
     "title": "Próximas pasadas de {{name}} en las próximas {{hours}} horas",
     "start": "Inicio",
     "end": "Fin",
@@ -19,9 +25,64 @@
     "distance_los": "Distancia en LOS",
     "distance_peak": "Distancia en el pico",
     "max_el": "El máx",
+    "automatic_observation_tooltip": "Este paso se observará automáticamente",
     "geo_stat": "GEO Est",
     "geo_sync": "GEO Sinc",
-    "no_satellite_selected": "Por favor, seleccione un satélite para ver los pasos"
+    "no_satellite_selected": "Por favor, seleccione un satélite para ver los pasos",
+    "direction": "Dirección",
+    "direction_values": {
+      "cw": "CW",
+      "ccw": "CCW",
+      "mixed": "Mezcla"
+    },
+    "pass_types": "Tipos de pase",
+    "pass_tag_labels": {
+      "north_crossing": "Cruce N",
+      "south_crossing": "Cruce S",
+      "direction_cw": "CW",
+      "direction_ccw": "CCW",
+      "direction_mixed": "Mezcla",
+      "direction_e_to_w": "E>W",
+      "direction_w_to_e": "W>E",
+      "elevation_low": "Baja EL",
+      "elevation_medium": "EL media",
+      "elevation_high": "Alto EL",
+      "elevation_overhead": "Cenital"
+    },
+    "pass_tag_tooltips": {
+      "north_crossing": "El pase cruza al norte (0° azimut).",
+      "south_crossing": "El pase cruza al sur (180° azimut).",
+      "direction_cw": "El satélite se mueve en el cielo.",
+      "direction_ccw": "El satélite se mueve hacia el cielo.",
+      "direction_mixed": "El satélite cambia la dirección durante el paso.",
+      "direction_e_to_w": "El satélite viaja de este a oeste.",
+      "direction_w_to_e": "El satélite viaja de oeste a este.",
+      "elevation_low": "La elevación máxima es inferior a 30°.",
+      "elevation_medium": "La elevación máxima es de 30° a 60°.",
+      "elevation_high": "La elevación máxima es de 60° a 80°.",
+      "elevation_overhead": "La elevación máxima es de 80° o superior."
+    },
+    "transmitter_links": "Enlaces",
+    "transmitter_link_tooltips": {
+      "same_band": "{{count}} transmisor(s) con {{band}} enlace ascendente y enlace descendente",
+      "split_band": "{{count}} transmisor(s) con {{uplinkBand}} uplink y {{downlinkBand}} downlink",
+      "uplink_only": "{{count}} transmisor(s) con {{uplinkBand}} enlace ascendente solamente",
+      "downlink_only": "{{count}} transmisor(s) con enlace descendente {{downlinkBand}} solo",
+      "unknown": "{{count}} transmisor(s) sin banda de enlace ascendente o de enlace descendente",
+      "details": "Detalles: {{descriptions}}"
+    },
+    "no_data": "No hay datos",
+    "all_passes": "Todos los pases",
+    "all_passes_alt_1": "Todos los pases (Alt+1)",
+    "highest_elevation_first": "La elevación más alta primero",
+    "highest_elevation_first_alt_4": "La elevación más alta primero (Alt+4)",
+    "live_or_next_30_minutes_alt_3": "En vivo o próximos 30 minutos (Alt+3)",
+    "live_passes": "pases en vivo",
+    "live_passes_alt_2": "Pases en vivo (Alt+2)",
+    "next_30_minutes": "Próximos 30 minutos",
+    "add_a_target_to_load_upcoming_passes_and_visibility_wind": "Añade un objetivo para cargar los próximos pasos y las ventanas de visibilidad.",
+    "no_targets_configured": "No hay objetivos configurados",
+    "refresh_passes_force_recalculate": "Actualizar pasos (forzar recálculo)"
   },
   "rig_control": {
     "title": "Control de radio",
@@ -36,7 +97,15 @@
     "connect": "CONECTAR",
     "disconnect": "DESCONECTAR",
     "track_radio": "SEGUIR RADIO",
-    "stop": "DETENER"
+    "stop": "DETENER",
+    "none": "Ninguno",
+    "downlink": "Enlace descendente:",
+    "none_option": "[ninguno]",
+    "pause_tracking": "Pausar seguimiento",
+    "swap_vfo_1_and_vfo_2": "Intercambiar VFO 1 y VFO 2",
+    "uplink": "Enlace ascendente:",
+    "vfo_1": "VFO 1",
+    "vfo_2": "VFO 2"
   },
   "rotator_control": {
     "title": "Control del rotador",
@@ -51,10 +120,21 @@
     "disconnect": "DESCONECTAR",
     "park": "ESTACIONAR",
     "track": "SEGUIR",
-    "stop": "DETENER"
+    "stop": "DETENER",
+    "manual_control": "CONTROL MANUAL",
+    "manual_help": "Introduzca una posición o use los diales y pulse Mover. El seguimiento automático debe estar detenido.",
+    "manual_azimuth": "Azimut ({{min}}°–{{max}}°)",
+    "manual_elevation": "Elevación ({{min}}°–{{max}}°)",
+    "move": "MOVER",
+    "close": "CERRAR",
+    "none": "Ninguno",
+    "target_offset": "Desplazamiento del objetivo",
+    "tracking_lead": "Adelanto de seguimiento satelital",
+    "tracking_lead_short": "Adelanto"
   },
   "satellite_search": {
-    "search_label": "Buscar satélites (por nombre o ID NORAD)"
+    "search_label": "Buscar satélites (por nombre o ID NORAD)",
+    "monitored": "Monitorizado"
   },
   "satellite_dropdown": {
     "label": "Satélite"
@@ -78,7 +158,8 @@
       "added_to_db": "AGREGADO A LA BD",
       "countries": "PAÍSES",
       "alternative_name": "NOMBRE ALTERNATIVO",
-      "satellite_id": "ID DEL SATÉLITE"
+      "satellite_id": "ID DEL SATÉLITE",
+      "operator": "Operador"
     },
     "values": {
       "yes": "SÍ",
@@ -103,7 +184,10 @@
     "select_sdr": "selecciona un SDR",
     "no_frequency_control": "[sin control de frecuencia]",
     "select_transmitter": "selecciona un transmisor",
-    "no_transmitters": "No hay transmisores disponibles para este satélite"
+    "no_transmitters": "No hay transmisores disponibles para este satélite",
+    "vfo_label": "VFO",
+    "no_vfo_control": "[sin control VFO]",
+    "select_vfo": "seleccionar un VFO"
   },
   "rotator_control_labels": {
     "rotator_label": "Rotador",
@@ -119,17 +203,36 @@
   "satellite_map": {
     "title": "Seguimiento del objetivo"
   },
+  "target_retarget_dialog": {
+    "title": "Reasignar ranura o crear un nuevo objetivo",
+    "cancel": "Cancelar",
+    "confirm_create": "Crear un nuevo objetivo",
+    "confirm_retarget": "Ranura seleccionada",
+    "no_rig": "Sin control de plataformas",
+    "no_rotator": "No hay control de rotación",
+    "no_slots": "No hay ranuras de destino activas disponibles para retarget.",
+    "no_target": "No se ha seleccionado ningún objetivo",
+    "option_new_title": "Crear nuevo objetivo ranura",
+    "or": "o",
+    "submit_failed": "No se pudo aplicar la selección de objetivo.",
+    "submitting": "Aplicando...",
+    "subtitle": "Elija retarget la ranura activa o crear una nueva",
+    "this_target": "este objetivo"
+  },
   "pass_timeline": {
-    "title": "Línea de tiempo de pasadas para {{name}} - Próximas {{hours}} horas"
+    "title": "Línea de tiempo de pasadas para {{name}} - Próximas {{hours}} horas",
+    "refresh_passes_force_recalculate": "Actualizar pasos (forzar recálculo)"
   },
   "timeline": {
+    "passes_for_next_hours": "Pasadas de las próximas {{hours}} horas",
+    "passes_for_next_hours_named": "{{name}} - pasadas de las próximas {{hours}} horas",
     "zoomIn": "Acercar",
     "zoomOut": "Alejar",
     "resetZoom": "Restablecer zoom",
     "sunrise": "Amanecer",
     "sunset": "Atardecer",
     "now": "AHORA",
-    "noPassesAvailable": "No hay pasadas de satélite disponibles",
+    "noPassesAvailable": "No hay pasadas disponibles",
     "noPassesForSelected": "No hay pasadas para las {{hours}} horas seleccionadas",
     "active": "ACTIVA",
     "start": "Inicio",
@@ -159,6 +262,156 @@
       "frequency_violation": "⚠️ VIOLACIÓN DE FRECUENCIA",
       "no_transmitters": "No hay transmisores disponibles",
       "no_transmitters_desc": "Este satélite no tiene transmisores registrados."
-    }
+    },
+    "inverted": "Invertido",
+    "unconfirmed": "Sin confirmar",
+    "uplink": "Ascendente"
+  },
+  "view_picker": {
+    "label": "Vista",
+    "map": "Mapa 2D",
+    "globe": "Globo",
+    "sky": "Cielo",
+    "automatic": "Auto por visibilidad",
+    "solar_system": "Sistema solar"
+  },
+  "view_settings": {
+    "customize_title": "Personalizar la vista actual",
+    "interaction_title": "Interacción",
+    "interaction_description": "Controlar la interacción directa del puntero dentro de la vista actual.",
+    "map_preferences": "Preferencias de mapa",
+    "map_preferences_description": "Elija un mapa base y controlar la interacción directa del mapa.",
+    "sky_interaction_description": "Interacción de puntero de control dentro de la vista del cielo."
+  },
+  "passes_table_settings": {
+    "title": "Ajustes de tabla de pases",
+    "description": "Elija qué columnas para mostrar en la tabla de pases",
+    "rows_per_page": "Filas por página",
+    "category_time": "Información sobre el tiempo",
+    "category_basic": "Información básica",
+    "category_distance": "Información de distancia",
+    "category_orbital": "Información orbital",
+    "always_visible": "siempre visible",
+    "close": "Cerca"
+  },
+  "target_search": {
+    "retarget_hint": "Busque satélites, misiones o órganos. Seleccionar un resultado inmediatamente retargets el objetivo activo.",
+    "search_label": "Buscar satélites, misiones o órganos"
+  },
+  "rotator_utils": {
+    "target_above_maximum_azimuth": "Objetivo por encima del máximo azimut",
+    "target_above_maximum_elevation": "Objetivo por encima de la elevación máxima",
+    "target_below_minimum_azimuth": "Objetivo por debajo del azimut mínimo",
+    "target_below_minimum_elevation": "Objetivo por debajo de la elevación mínima",
+    "target_below_the_horizon": "Objetivo bajo el horizonte"
+  },
+  "target_earth_maplibre_view": {
+    "sun": "Sol",
+    "home": "Estación base",
+    "moon": "Luna"
+  },
+  "target_info_island": {
+    "altitude": "Altitud",
+    "azimuth": "Azimut",
+    "close": "Cerca",
+    "data_source": "Fuente de datos",
+    "distance_from_sun": "Distancia desde el sol",
+    "edit_details": "Editar detalles",
+    "edit_transmitters": "Editar transmisores",
+    "elevation": "Elevación",
+    "last_refresh": "Última actualización",
+    "launched": "Lanzado",
+    "projection": "Proyección",
+    "rotator": "Rotador",
+    "samples": "Muestras",
+    "source": "Fuente",
+    "source_mode": "Modo fuente",
+    "stale": "Duro",
+    "target_type": "Tipo de objetivo",
+    "updated": "Actualizado",
+    "velocity": "Velocidad",
+    "visibility": "Visibilidad",
+    "website": "Sitio web",
+    "added_to_db": "Añadido a la BD",
+    "altitude_kilometres": "Altitud, kilómetros",
+    "cache": "Caché",
+    "citation": "Cita",
+    "light_time": "Tiempo de luz",
+    "link": "Enlace ↗",
+    "more": "Más",
+    "real_time_position": "Posición en tiempo real",
+    "rig": "Radio",
+    "rig_state": "Estado de la radio",
+    "rotator_state": "Estado del rotador",
+    "speed": "Velocidad",
+    "speed_kilometres_per_second": "Velocidad, kilómetros por segundo",
+    "target_geometry": "Geometría del objetivo",
+    "target_info": "Info del objetivo",
+    "target_key": "Clave del objetivo",
+    "target_metadata": "Metadatos del objetivo",
+    "tracking_link": "Enlace de seguimiento",
+    "velocity_kilometres_per_second": "Velocidad, kilómetros por segundo",
+    "view_full_details": "Ver detalles completos",
+    "waiting_for_updated_mission_body_telemetry": "Esperando telemetría actualizada de la misión o cuerpo."
+  },
+  "target_selector_bar": {
+    "body": "Cuerpo",
+    "cancel": "Cancelar",
+    "loading_body_catalog": "Cargando catálogo de carrocerías...",
+    "mission": "Misión",
+    "no_rig_control": "Sin control de plataformas",
+    "no_rotator_control": "No hay control de rotación",
+    "none": "Ninguno",
+    "rotator": "Rotador",
+    "satellite": "Satélite",
+    "target_type": "Tipo de objetivo",
+    "add_new_target": "Añadir nuevo objetivo",
+    "add_target_slot": "añadir ranura de objetivo",
+    "add_target_slot_satellite_mission_or_body": "Añadir ranura de objetivo (satélite, misión o cuerpo)",
+    "are_you_sure_you_want_to_abort_the_observation": "¿Seguro que quieres interrumpir la observación",
+    "are_you_sure_you_want_to_stop_the_observation": "¿Seguro que quieres detener la observación",
+    "assign_hardware_now_or_leave_as_none": "Asigna hardware ahora o déjalo sin asignar.",
+    "body_target": "Objetivo de cuerpo",
+    "configure_target_and_hardware_in_two_quick_steps": "Configura el objetivo y el hardware en dos pasos",
+    "create_target": "Crear objetivo",
+    "delete_target": "Eliminar objetivo",
+    "deleting_target": "Eliminando objetivo...",
+    "mission_target": "Objetivo de misión",
+    "processing_observation": "Procesando observación...",
+    "rig": "Radio",
+    "satellite_target": "Objetivo de satélite",
+    "search_body_name_or_id": "Buscar nombre o ID de cuerpo",
+    "search_mission_name_or_command": "Buscar nombre o comando de la misión",
+    "search_satellite_by_name_or_norad_id": "Buscar satélite por nombre o ID NORAD",
+    "select_a_target_type_and_choose_a_satellite_mission_or_b": "Selecciona un tipo de objetivo y elige un satélite, misión o cuerpo.",
+    "step_1_target": "Paso 1 · Objetivo",
+    "step_2_hardware_optional": "Paso 2 · Hardware (opcional)",
+    "this_will_remove_the_target_tracking_state_and_stop_its_": "Esto eliminará el estado de seguimiento del objetivo y detendrá su proceso de seguimiento."
+  },
+  "target_sky_planetarium_view": {
+    "loading_planetarium_vectors": "Cargando vectores de planetario...",
+    "refresh_target_scene": "Actualizar escena del objetivo"
+  },
+  "manual_rotator_dialog": {
+    "azimuth_dial": "Dial de acimut",
+    "current": "Actual",
+    "elevation_dial": "Dial de elevación",
+    "readout_label": "Posición de {{axis}}",
+    "requested": "Solicitado"
+  },
+  "target_map_composite_view": {
+    "refresh_target_scene": "Actualizar escena del objetivo",
+    "select_a_mission_body_target_to_render_the_solar_system_": "Selecciona un objetivo de misión o cuerpo para representar la vista del sistema solar."
+  },
+  "target_view_router": {
+    "add_a_target_to_view_the_planetarium_or_globe": "Añade un objetivo para ver el planetario o el globo.",
+    "no_targets_configured": "No hay objetivos configurados"
+  },
+  "tracker_command_state": {
+    "acknowledgement_missing_checking_command_status": "Falta el acuse; comprobando estado del comando",
+    "not_connected_to_backend": "No conectado al backend"
+  },
+  "tracker_instances_panel": {
+    "trackers": "Seguidores"
   }
 }

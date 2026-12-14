@@ -1,7 +1,6 @@
 import asyncio
 import multiprocessing
 import os
-import signal
 import sys
 import threading
 
@@ -12,11 +11,20 @@ import uvicorn  # noqa: E402
 from common.arguments import arguments  # noqa: E402
 from common.logger import get_logger_config, logger  # noqa: E402
 from handlers.socket import register_socketio_handlers  # noqa: E402
+from handlers.socketauth import close_sessions_that_never_join  # noqa: E402
+from server.forkguard import protect_server_sockets  # noqa: E402
 from server.shmmonitor import start_cleanup_thread  # noqa: E402
-from server.shutdown import cleanup_everything, signal_handler  # noqa: E402
-from server.startup import app, init_db, sio, socket_app  # noqa: E402
+from server.shutdown import cleanup_everything  # noqa: E402
+from server.startup import (  # noqa: E402
+    SOCKET_IO_MAX_PAYLOAD_BYTES,
+    SOCKET_IO_PING_INTERVAL_SECONDS,
+    SOCKET_IO_PING_TIMEOUT_SECONDS,
+    init_db,
+    sio,
+    socket_app,
+)
 from server.version import get_version_base  # noqa: E402
-from video.webrtc import register_webrtc_routes  # noqa: E402
+from tracking.passpool import shutdown_worker_pool  # noqa: E402
 
 try:
     import setproctitle
@@ -64,18 +72,17 @@ def configure_process_names():
 def main() -> None:
     print_banner()
 
-    signal.signal(signal.SIGINT, signal_handler)
-    signal.signal(signal.SIGTERM, signal_handler)
-
     configure_process_names()
 
     # Start shared memory monitor thread (for GNU Radio segment tracking)
     logger.info("Starting shared memory monitor thread...")
     start_cleanup_thread(monitor_interval=30)
 
-    # Register other routes
-    register_webrtc_routes(app)
+    # Register Socket.IO handlers
     register_socketio_handlers(sio)
+    # A refused connect leaves its transport session open; close those, and any
+    # that never ask to connect at all.
+    close_sessions_that_never_join(sio)
 
     logger.info("Configuring database connection...")
     if arguments.temp_db:
@@ -87,12 +94,27 @@ def main() -> None:
 
     logger.info(f"Starting Ground Station server with parameters {arguments}")
     try:
-        uvicorn.run(
+        config = uvicorn.Config(
             socket_app,
             host=arguments.host,
             port=arguments.port,
+            # Fork cleanup must close asyncio's owning socket objects, not raw
+            # descriptors that an optional event loop may expose instead.
+            loop="asyncio",
+            # Apply the same receive limit at the WebSocket transport and Engine.IO layers.
+            ws_max_size=SOCKET_IO_MAX_PAYLOAD_BYTES,
+            # Align transport ping settings with Socket.IO server heartbeat settings
+            # for long-running maintenance operations.
+            ws_ping_interval=SOCKET_IO_PING_INTERVAL_SECONDS,
+            ws_ping_timeout=SOCKET_IO_PING_TIMEOUT_SECONDS,
+            # Long-lived HTTP streams can otherwise keep Uvicorn waiting forever
+            # before it reaches the FastAPI lifespan cleanup.
+            timeout_graceful_shutdown=10,
             log_config=get_logger_config(arguments),
         )
+        server = uvicorn.Server(config)
+        protect_server_sockets(server)
+        server.run()
     except KeyboardInterrupt:
         logger.info("KeyboardInterrupt in main")
         cleanup_everything()
@@ -102,6 +124,9 @@ def main() -> None:
         logger.exception(e)
         cleanup_everything()
         os._exit(1)
+    finally:
+        # Uvicorn can return without lifespan cleanup after startup cancellation.
+        shutdown_worker_pool()
 
 
 if __name__ == "__main__":

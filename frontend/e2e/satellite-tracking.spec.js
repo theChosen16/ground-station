@@ -4,16 +4,22 @@
 
 import { test, expect } from '@playwright/test';
 
+const getVisibleMapSurface = (page) => page
+  .locator(
+    '.leaflet-container, .maplibregl-map, .maplibregl-canvas, canvas[aria-label="Planetarium sky map"], [role="region"][aria-label="Map"]',
+  )
+  .first();
+
 test.describe('Satellite Tracking', () => {
   test.beforeEach(async ({ page }) => {
     // Navigate to the tracking console
-    await page.goto('/track');
+    await page.goto('/tracking');
     await page.waitForLoadState('networkidle');
   });
 
   test('should display satellite map', async ({ page }) => {
-    // Wait for map container to be visible
-    const mapContainer = page.locator('.leaflet-container');
+    // Tracking view can render Leaflet, MapLibre, or Planetarium depending on persisted preferences.
+    const mapContainer = getVisibleMapSurface(page);
     await expect(mapContainer).toBeVisible({ timeout: 10000 });
   });
 
@@ -49,15 +55,14 @@ test.describe('Satellite Tracking', () => {
   });
 });
 
-test.describe('Satellite Overview', () => {
+test.describe('Satellite Earth View', () => {
   test.beforeEach(async ({ page }) => {
     await page.goto('/');
     await page.waitForLoadState('networkidle');
   });
 
   test('should display birds eye view map', async ({ page }) => {
-    // Check for map in overview
-    const mapContainer = page.locator('.leaflet-container');
+    const mapContainer = getVisibleMapSurface(page);
     await expect(mapContainer).toBeVisible({ timeout: 10000 });
   });
 });

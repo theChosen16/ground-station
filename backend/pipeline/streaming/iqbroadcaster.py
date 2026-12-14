@@ -23,6 +23,8 @@ import time
 from dataclasses import asdict
 from typing import Any, Dict, Optional, Union
 
+from common.streamqueue import StreamQueue
+from monitoring.timing import TimingCollector, timestamp_ns
 from vfos.state import VFOManager
 
 
@@ -63,10 +65,14 @@ class IQBroadcaster(threading.Thread):
             "messages_broadcast": 0,
             "messages_dropped": 0,
             "queue_timeouts": 0,
+            "stream_discontinuities": 0,
             "last_activity": None,
             "errors": 0,
         }
         self.stats_lock = threading.Lock()
+        self.timing = TimingCollector()
+        # Where the source's next chunk should start, from its stream_start_sample.
+        self._next_stream_sample: Optional[int] = None
 
     def subscribe(
         self,
@@ -92,11 +98,13 @@ class IQBroadcaster(threading.Thread):
             Queue that will receive copies of IQ samples (threading or multiprocessing)
         """
         with self.lock:
+            if not self.running:
+                raise RuntimeError("IQ broadcaster is stopping")
             if session_id not in self.subscribers:
                 # Create appropriate queue type based on subscriber needs
                 subscriber_queue: Union[queue.Queue[Any], multiprocessing.Queue[Any]]
                 if for_process:
-                    subscriber_queue = multiprocessing.Queue(maxsize=maxsize)
+                    subscriber_queue = StreamQueue(maxsize=maxsize)
                     queue_type = "multiprocessing"
                 else:
                     subscriber_queue = queue.Queue(maxsize=maxsize)
@@ -113,7 +121,9 @@ class IQBroadcaster(threading.Thread):
                     "delivered": 0,
                     "dropped": 0,
                 }
-                self.logger.info(f"Subscribed session {session_id} (queue: {queue_type})")
+                self.logger.info(
+                    f"Subscribed session {session_id} (queue: {queue_type}, maxsize={maxsize})"
+                )
             result: Union[queue.Queue[Any], multiprocessing.Queue[Any]] = self.subscribers[
                 session_id
             ]["queue"]
@@ -128,8 +138,22 @@ class IQBroadcaster(threading.Thread):
         """
         with self.lock:
             if session_id in self.subscribers:
-                del self.subscribers[session_id]
-                self.logger.info(f"Unsubscribed session {session_id}")
+                subscriber_info = self.subscribers[session_id]
+                queue_size = self._safe_queue_size(subscriber_info["queue"])
+                self.logger.info(
+                    f"Unsubscribed session {session_id}: "
+                    f"delivered={subscriber_info.get('delivered', 0)} "
+                    f"dropped={subscriber_info.get('dropped', 0)} "
+                    f"maxsize={subscriber_info.get('maxsize')} "
+                    f"qsize={queue_size if queue_size is not None else 'unknown'}"
+                )
+                self._remove_subscriber(session_id)
+
+    def _remove_subscriber(self, session_id: str) -> None:
+        # Call under self.lock so fanout cannot publish to a discarded queue.
+        subscriber = self.subscribers.pop(session_id)
+        if subscriber.get("is_process_queue"):
+            subscriber["queue"].discard()
 
     def get_subscriber_count(self) -> int:
         """
@@ -202,6 +226,15 @@ class IQBroadcaster(threading.Thread):
         # Non-internal session IDs do not contain ':' in practice.
         return parts[1]
 
+    def _safe_queue_size(self, q) -> Optional[int]:
+        """Best-effort queue size retrieval for diagnostics."""
+        if not hasattr(q, "qsize"):
+            return None
+        try:
+            return int(q.qsize())
+        except Exception:
+            return None
+
     def _enrich_iq_message_with_vfo_states(
         self, iq_message: Dict[str, Any], session_id: str
     ) -> Dict[str, Any]:
@@ -238,6 +271,38 @@ class IQBroadcaster(threading.Thread):
 
         return iq_message
 
+    def _mark_stream_discontinuity(self, iq_message: Dict[str, Any]) -> None:
+        """Expose source gap markers and sample-index jumps to every decoder.
+
+        A source drops a chunk when its own output queue is full. The next chunk's
+        stream_start_sample then jumps, but iq_sequence, numbered here, does not,
+        so decoders that watch only the sequence would join the samples on either
+        side of the hole as if they were continuous.
+        """
+        # A device without timestamps can report a hole without moving its sample
+        # index. Normalize that marker to the flag the decoder implementations use.
+        discontinuity = bool(
+            iq_message.get("stream_discontinuity") or iq_message.get("discontinuity")
+        )
+        start = iq_message.get("stream_start_sample")
+        count = iq_message.get("stream_sample_count")
+        if count is None and iq_message.get("samples") is not None:
+            count = len(iq_message["samples"])
+        if start is None or count is None:
+            # Playback does not number its samples: nothing to compare against.
+            self._next_stream_sample = None
+        else:
+            start, count = int(start), int(count)
+            if self._next_stream_sample is not None and start != self._next_stream_sample:
+                discontinuity = True
+            self._next_stream_sample = start + count
+
+        # The marker and index can both describe this hole; count it only once.
+        if discontinuity:
+            iq_message["discontinuity"] = True
+            with self.stats_lock:
+                self.stats["stream_discontinuities"] += 1
+
     def run(self):
         """
         Main broadcaster loop.
@@ -266,7 +331,23 @@ class IQBroadcaster(threading.Thread):
                         self.stats["queue_timeouts"] += 1
                     continue
 
+                # All subscribers see the same monotonically increasing sequence.
+                # A gap reveals a dropped queue item to stateful stream decoders.
+                iq_message["iq_sequence"] = self.stats["messages_in"]
+                self._mark_stream_discontinuity(iq_message)
+
                 # Broadcast to all subscribers
+                fanout_started = self.timing.start()
+                captured_at_ns = iq_message.get("pipeline_captured_at_ns")
+                if captured_at_ns is not None:
+                    self.timing.record_duration(
+                        "source_queue_age", (time.perf_counter_ns() - captured_at_ns) / 1_000_000.0
+                    )
+                pipeline_started_ns = captured_at_ns or timestamp_ns()
+                if pipeline_started_ns is not None:
+                    # This marks the first in-process handoff. Workers run in
+                    # separate processes, so this is the earliest common clock.
+                    iq_message["pipeline_started_at_ns"] = pipeline_started_ns
                 with self.lock:
                     dead_subscribers = []
                     for subscription_key, subscriber_info in self.subscribers.items():
@@ -288,6 +369,9 @@ class IQBroadcaster(threading.Thread):
                             enriched_message["vfo_states"] = {}
 
                         try:
+                            enqueued_at_ns = timestamp_ns()
+                            if enqueued_at_ns is not None:
+                                enriched_message["iq_enqueued_at_ns"] = enqueued_at_ns
                             # Handle both threading and multiprocessing queues
                             if is_process_queue:
                                 # Multiprocessing queue - use block=False
@@ -318,8 +402,10 @@ class IQBroadcaster(threading.Thread):
 
                     # Clean up dead subscribers
                     for dead_key in dead_subscribers:
-                        del self.subscribers[dead_key]
+                        self._remove_subscriber(dead_key)
                         self.logger.info(f"Removed dead subscriber {dead_key}")
+
+                self.timing.record_since("fanout", fanout_started)
 
             except Exception as e:
                 if self.running:
@@ -334,5 +420,9 @@ class IQBroadcaster(threading.Thread):
         """
         Stop the broadcaster thread.
         """
-        self.running = False
+        with self.lock:
+            self.running = False
+            # Also release subscriptions left by failed consumer cleanup.
+            for session_id in list(self.subscribers):
+                self._remove_subscriber(session_id)
         self.logger.info(f"Stopping IQ broadcaster for SDR {self.sdr_id}")

@@ -18,46 +18,42 @@
  */
 
 
-import React, {useState, useEffect, useCallback, useRef} from 'react';
+import React, {useState, useEffect, useCallback} from 'react';
 import {Responsive, useContainerWidth} from 'react-grid-layout';
 import L from 'leaflet';
 import 'react-grid-layout/css/styles.css';
 import 'react-resizable/css/styles.css';
 import 'leaflet/dist/leaflet.css';
+import 'maplibre-gl/dist/maplibre-gl.css';
 import {Box, Fab, Slider} from "@mui/material";
 import {
     StyledIslandParent,
     StyledIslandParentNoScrollbar,
     StyledIslandParentScrollbar,
 } from "../common/common.jsx";
+import DeferredIslandPlaceholder from '../common/deferredplaceholder.jsx';
 import {toast} from "../../utils/toast-with-timestamp.jsx";
 import {useSocket} from "../common/socket.jsx";
 import {useDispatch, useSelector} from "react-redux";
 import {useTranslation} from 'react-i18next';
 import {
     setSatGroupId,
-    setMapZoomLevel,
     setGridEditable,
     getTrackingStateFromBackend,
     setSatelliteId,
+    setSatelliteContext,
     fetchNextPasses,
 } from './target-slice.jsx'
+import {targetIdentifierSelector} from './state-selectors.jsx';
 import TargetInfoIsland from "./target-info-island.jsx";
 import NextPassesIsland from "./next-passes.jsx";
-import CameraView from "../common/camera-view.jsx";
-import {
-    satellitePositionSelector,
-    satelliteCoverageSelector,
-    satelliteDetailsSelector,
-    satelliteTrackingStateSelector,
-    satellitePathsSelector,
-    satelliteTransmittersSelector
-} from './state-selectors.jsx';
-import TargetMapContainer from './target-map.jsx';
+import TargetViewRouter from './target-view-router.jsx';
 import SatellitePassTimeline from "./timeline-main.jsx";
 import TargetSelectorBar from "./target-selector-bar.jsx";
+import PageTabsLayout from '../common/page-tabs.jsx';
 import RotatorControl from "../dashboard/rotator-control.jsx";
 import RigControl from "../dashboard/rig-control.jsx";
+
 
 
 // global leaflet map object
@@ -71,15 +67,16 @@ export const handleSetGridEditableTarget = function (value) {
 };
 
 export const gridLayoutStoreName = 'target-sat-track-layouts';
-const LAYOUT_SCHEMA_VERSION = 3;
+const LAYOUT_SCHEMA_VERSION = 5;
 const SHARED_RESIZE_HANDLES = ['s', 'sw', 'w', 'se', 'nw', 'ne', 'e'];
 const FIXED_ISLAND_HEIGHTS = {
-    lg: {'rotator-control': 13, 'rig-control': 13},
-    md: {'rotator-control': 13, 'rig-control': 13},
-    sm: {'rotator-control': 13, 'rig-control': 13},
-    xs: {'rotator-control': 13, 'rig-control': 13},
-    xxs: {'rotator-control': 13, 'rig-control': 13},
+    lg: {'rotator-control': 29, 'rig-control': 29},
+    md: {'rotator-control': 29, 'rig-control': 29},
+    sm: {'rotator-control': 29, 'rig-control': 29},
+    xs: {'rotator-control': 29, 'rig-control': 29},
+    xxs: {'rotator-control': 29, 'rig-control': 29},
 };
+const DEFERRED_TRACKING_ISLAND_COUNT = 6;
 
 // -------------------------------------------------
 // Leaflet icon path fix for React
@@ -272,65 +269,49 @@ const MapSlider = function ({handleSliderChange}) {
 }
 
 
-const TargetSatelliteLayout = React.memo(function TargetSatelliteLayout() {
+// The timeline follows the selected target, while the grid layout itself does not.
+// Keep these subscriptions below Responsive so switching targets does not rebuild
+// every grid item and resize handle.
+const TrackingTimelineIsland = React.memo(function TrackingTimelineIsland() {
     const {socket} = useSocket();
     const dispatch = useDispatch();
-    const {t} = useTranslation('target');
-    const {
-        groupId,
-        satelliteId: noradId,
-        showPastOrbitPath,
-        showFutureOrbitPath,
-        showSatelliteCoverage,
-        showSunIcon,
-        showMoonIcon,
-        showTerminatorLine,
-        showTooltip,
-        terminatorLine,
-        daySidePolygon,
-        pastOrbitLineColor,
-        futureOrbitLineColor,
-        satelliteCoverageColor,
-        orbitProjectionDuration,
-        tileLayerID,
-        mapZoomLevel,
-        sunPos,
-        moonPos,
-        gridEditable,
-        sliderTimeOffset,
-        openMapSettingsDialog,
-        showGrid,
-        nextPassesHours,
-    } = useSelector(state => state.targetSatTrack);
-
-    const satellitePosition = useSelector(satellitePositionSelector);
-    const satelliteCoverage = useSelector(satelliteCoverageSelector);
-    const satelliteDetails = useSelector(satelliteDetailsSelector);
-    const satelliteTrackingState = useSelector(satelliteTrackingStateSelector);
-    const satellitePaths = useSelector(satellitePathsSelector);
-    const satelliteTransmitters = useSelector(satelliteTransmittersSelector);
-
-    const {location} = useSelector(state => state.location);
+    const noradId = useSelector((state) => state.targetSatTrack.satelliteId);
+    const nextPassesHours = useSelector((state) => state.targetSatTrack.nextPassesHours);
     const satelliteName = useSelector((state) => state.targetSatTrack.satelliteData?.details?.name || null);
-    const [currentPastSatellitesPaths, setCurrentPastSatellitesPaths] = useState([]);
-    const [currentFutureSatellitesPaths, setCurrentFutureSatellitesPaths] = useState([]);
-    const [currentSatellitesPosition, setCurrentSatellitesPosition] = useState([]);
-    const [currentSatellitesCoverage, setCurrentSatellitesCoverage] = useState([]);
-    const coverageRef = useRef(null);
 
-    const {width, containerRef, mounted} = useContainerWidth({measureBeforeMount: true});
-
-    // Handler for refreshing timeline passes
-    const handleRefreshTimelinePasses = () => {
+    const handleRefreshTimelinePasses = useCallback(() => {
         if (noradId) {
             dispatch(fetchNextPasses({
                 socket,
-                noradId: noradId,
+                noradId,
                 hours: nextPassesHours,
-                forceRecalculate: true
+                forceRecalculate: true,
             }));
         }
-    };
+    }, [dispatch, socket, noradId, nextPassesHours]);
+
+    return (
+        <SatellitePassTimeline
+            timeWindowHours={nextPassesHours}
+            satelliteName={satelliteName}
+            labelType="peak"
+            onRefresh={handleRefreshTimelinePasses}
+            showGeostationarySatellites={true}
+        />
+    );
+});
+
+const TrackingLayout = React.memo(function TrackingLayout() {
+    const {socket} = useSocket();
+    const dispatch = useDispatch();
+    const {t} = useTranslation('target');
+    const gridEditable = useSelector(state => state.targetSatTrack.gridEditable);
+    const trackerId = useSelector(state => state.targetSatTrack.trackerId);
+    const targetIdentifier = useSelector(targetIdentifierSelector);
+    const socketConnected = useSelector(state => state.dashboard?.connected);
+
+    const {width, containerRef, mounted} = useContainerWidth({measureBeforeMount: true});
+    const [deferredIslandCount, setDeferredIslandCount] = useState(0);
 
     // default layout if none in localStorage
     const defaultLayouts = {
@@ -338,58 +319,59 @@ const TargetSatelliteLayout = React.memo(function TargetSatelliteLayout() {
             "i": "map",
             "x": 0,
             "y": 0,
-            "w": 3,
-            "h": 13,
+            "w": 20,
+            "h": 29,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "info",
-            "x": 3,
+            "x": 40,
             "y": 0,
-            "w": 3,
-            "h": 13,
+            "w": 8,
+            "h": 29,
+            "minH": 7,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "passes",
             "x": 0,
-            "y": 20,
-            "w": 12,
-            "h": 6,
-            "minH": 6,
+            "y": 43,
+            "w": 48,
+            "h": 14,
+            "minH": 7,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "timeline",
             "x": 0,
-            "y": 13,
-            "w": 12,
-            "h": 7,
+            "y": 29,
+            "w": 48,
+            "h": 14,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "rotator-control",
-            "x": 6,
+            "x": 20,
             "y": 0,
-            "w": 3,
-            "h": 13,
-            "minH": 13,
-            "maxH": 13,
+            "w": 10,
+            "h": 29,
+            "minH": 29,
+            "maxH": 29,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "rig-control",
-            "x": 9,
+            "x": 30,
             "y": 0,
-            "w": 3,
-            "h": 13,
-            "minH": 13,
-            "maxH": 13,
+            "w": 10,
+            "h": 29,
+            "minH": 29,
+            "maxH": 29,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
@@ -398,58 +380,59 @@ const TargetSatelliteLayout = React.memo(function TargetSatelliteLayout() {
             "i": "map",
             "x": 0,
             "y": 0,
-            "w": 10,
-            "h": 15,
+            "w": 28,
+            "h": 24,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "info",
-            "x": 6,
-            "y": 15,
-            "w": 4,
-            "h": 12,
+            "x": 28,
+            "y": 0,
+            "w": 12,
+            "h": 24,
+            "minH": 7,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "passes",
             "x": 0,
-            "y": 35,
-            "w": 10,
-            "h": 9,
-            "minH": 6,
+            "y": 68,
+            "w": 40,
+            "h": 18,
+            "minH": 7,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "timeline",
             "x": 0,
-            "y": 28,
-            "w": 10,
-            "h": 7,
+            "y": 53,
+            "w": 40,
+            "h": 15,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "rotator-control",
             "x": 0,
-            "y": 15,
-            "w": 3,
-            "h": 13,
-            "minH": 13,
-            "maxH": 13,
+            "y": 24,
+            "w": 20,
+            "h": 29,
+            "minH": 29,
+            "maxH": 29,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "rig-control",
-            "x": 3,
-            "y": 15,
-            "w": 3,
-            "h": 13,
-            "minH": 13,
-            "maxH": 13,
+            "x": 20,
+            "y": 24,
+            "w": 20,
+            "h": 29,
+            "minH": 29,
+            "maxH": 29,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
@@ -458,58 +441,59 @@ const TargetSatelliteLayout = React.memo(function TargetSatelliteLayout() {
             "i": "map",
             "x": 0,
             "y": 0,
-            "w": 6,
-            "h": 15,
+            "w": 12,
+            "h": 27,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "info",
-            "x": 2,
-            "y": 28,
-            "w": 4,
-            "h": 12,
+            "x": 12,
+            "y": 0,
+            "w": 12,
+            "h": 27,
+            "minH": 7,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "passes",
             "x": 0,
-            "y": 60,
-            "w": 6,
-            "h": 9,
-            "minH": 6,
+            "y": 67,
+            "w": 24,
+            "h": 17,
+            "minH": 7,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "timeline",
             "x": 0,
-            "y": 53,
-            "w": 6,
-            "h": 7,
+            "y": 56,
+            "w": 24,
+            "h": 11,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "rotator-control",
             "x": 0,
-            "y": 15,
-            "w": 3,
-            "h": 13,
-            "minH": 13,
-            "maxH": 13,
+            "y": 27,
+            "w": 12,
+            "h": 29,
+            "minH": 29,
+            "maxH": 29,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "rig-control",
-            "x": 3,
-            "y": 40,
-            "w": 3,
-            "h": 13,
-            "minH": 13,
-            "maxH": 13,
+            "x": 12,
+            "y": 27,
+            "w": 12,
+            "h": 29,
+            "minH": 29,
+            "maxH": 29,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
@@ -518,67 +502,120 @@ const TargetSatelliteLayout = React.memo(function TargetSatelliteLayout() {
             "i": "map",
             "x": 0,
             "y": 0,
-            "w": 2,
-            "h": 15,
+            "w": 8,
+            "h": 17,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "info",
             "x": 0,
-            "y": 28,
-            "w": 2,
-            "h": 12,
+            "y": 17,
+            "w": 8,
+            "h": 27,
+            "minH": 7,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "passes",
             "x": 0,
-            "y": 60,
-            "w": 2,
-            "h": 9,
-            "minH": 6,
+            "y": 86,
+            "w": 8,
+            "h": 19,
+            "minH": 7,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "timeline",
             "x": 0,
-            "y": 53,
-            "w": 2,
-            "h": 7,
+            "y": 73,
+            "w": 8,
+            "h": 13,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "rotator-control",
             "x": 0,
-            "y": 15,
-            "w": 2,
-            "h": 13,
-            "minH": 13,
-            "maxH": 13,
+            "y": 44,
+            "w": 4,
+            "h": 29,
+            "minH": 29,
+            "maxH": 29,
+            "moved": false,
+            "static": false,
+            "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
+        }, {
+            "i": "rig-control",
+            "x": 4,
+            "y": 44,
+            "w": 4,
+            "h": 29,
+            "minH": 29,
+            "maxH": 29,
+            "moved": false,
+            "static": false,
+            "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
+        }],
+        "xxs": [{
+            "i": "map",
+            "x": 0,
+            "y": 0,
+            "w": 8,
+            "h": 17,
+            "moved": false,
+            "static": false,
+            "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
+        }, {
+            "i": "info",
+            "x": 0,
+            "y": 17,
+            "w": 8,
+            "h": 29,
+            "minH": 7,
+            "moved": false,
+            "static": false,
+            "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
+        }, {
+            "i": "passes",
+            "x": 0,
+            "y": 58,
+            "w": 8,
+            "h": 24,
+            "minH": 7,
+            "moved": false,
+            "static": false,
+            "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
+        }, {
+            "i": "timeline",
+            "x": 0,
+            "y": 46,
+            "w": 8,
+            "h": 12,
+            "moved": false,
+            "static": false,
+            "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
+        }, {
+            "i": "rotator-control",
+            "x": 0,
+            "y": 82,
+            "w": 8,
+            "h": 29,
+            "minH": 29,
+            "maxH": 29,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "rig-control",
             "x": 0,
-            "y": 40,
-            "w": 2,
-            "h": 13,
-            "minH": 13,
-            "maxH": 13,
-            "moved": false,
-            "static": false,
-            "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
-        }, {
-            "w": 2,
-            "h": 6,
-            "x": 0,
-            "y": 0,
-            "i": "satselector",
+            "y": 111,
+            "w": 8,
+            "h": 29,
+            "minH": 29,
+            "maxH": 29,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
@@ -594,10 +631,6 @@ const TargetSatelliteLayout = React.memo(function TargetSatelliteLayout() {
         return () => {
             window.removeEventListener(setGridEditableTargetEvent, onSetGridEditable);
         };
-    }, [dispatch]);
-
-    const handleSetMapZoomLevel = useCallback((zoomLevel) => {
-        dispatch(setMapZoomLevel(zoomLevel));
     }, [dispatch]);
 
     // we load any stored layouts from localStorage or fallback to default
@@ -622,8 +655,37 @@ const TargetSatelliteLayout = React.memo(function TargetSatelliteLayout() {
     }, [layouts]);
 
     useEffect(() => {
-        // we do this here once onmount,
-        // we set the norad id and group id, once only here
+        if (!mounted) return undefined;
+
+        let cancelled = false;
+        let frameId = null;
+        let nextIslandCount = 1;
+        const mountNextIsland = () => {
+            if (cancelled) return;
+
+            // Keep route navigation responsive: the route commit renders only the
+            // grid shell, then the map mounts on the next frame, followed by the
+            // data grids and hardware control islands one frame at a time.
+            React.startTransition(() => {
+                setDeferredIslandCount(nextIslandCount);
+            });
+            nextIslandCount += 1;
+            if (nextIslandCount <= DEFERRED_TRACKING_ISLAND_COUNT) {
+                frameId = window.requestAnimationFrame(mountNextIsland);
+            }
+        };
+
+        frameId = window.requestAnimationFrame(mountNextIsland);
+        return () => {
+            cancelled = true;
+            if (frameId != null) window.cancelAnimationFrame(frameId);
+        };
+    }, [mounted]);
+
+    useEffect(() => {
+        if (!socket) return;
+
+        // Load the persisted target once the socket context is ready.
         dispatch(getTrackingStateFromBackend({socket}))
             .unwrap()
             .then((response) => {
@@ -638,40 +700,48 @@ const TargetSatelliteLayout = React.memo(function TargetSatelliteLayout() {
             .catch((error) => {
                 toast.error(`${t('errors.failed_get_tracking_state')}: ${error}`);
             });
+    }, [dispatch, socket, t]);
 
-        return () => {
-        };
-    }, []);
+    useEffect(() => {
+        if (!socket || !socketConnected || !targetIdentifier) return undefined;
+        let cancelled = false;
+        // A freshly opened or reconnected Track page may have missed the last
+        // path update, so fetch the server's complete cached context once.
+        socket.emitWithAck('api.call', {
+            cmd: 'get-tracker-context',
+            data: {tracker_id: trackerId},
+        }).then(reply => {
+            if (!cancelled && reply?.success && reply?.data) {
+                dispatch(setSatelliteContext(reply.data));
+            }
+        }).catch(error => {
+            if (!cancelled) console.warn('Failed loading tracker context:', error);
+        });
+        return () => { cancelled = true; };
+    }, [dispatch, socket, socketConnected, trackerId, targetIdentifier]);
 
     // pre-make the components
     let gridContents = [
         <StyledIslandParent key="map">
-            <TargetMapContainer/>
+            {deferredIslandCount >= 1 ? <TargetViewRouter/> : <DeferredIslandPlaceholder/>}
         </StyledIslandParent>,
         <StyledIslandParentScrollbar key="info">
-            <TargetInfoIsland/>
+            {deferredIslandCount >= 2 ? <TargetInfoIsland/> : <DeferredIslandPlaceholder/>}
         </StyledIslandParentScrollbar>,
         <StyledIslandParentNoScrollbar key="passes">
-            <NextPassesIsland/>
+            {deferredIslandCount >= 6 ? <NextPassesIsland/> : <DeferredIslandPlaceholder/>}
         </StyledIslandParentNoScrollbar>,
         <StyledIslandParentNoScrollbar key="timeline">
-            <SatellitePassTimeline
-                timeWindowHours={nextPassesHours}
-                satelliteName={satelliteName}
-                labelType="peak"
-                onRefresh={handleRefreshTimelinePasses}
-                showGeostationarySatellites={true}
-            />
+            {deferredIslandCount >= 5 ? (
+                <TrackingTimelineIsland />
+            ) : <DeferredIslandPlaceholder/>}
         </StyledIslandParentNoScrollbar>,
         <StyledIslandParentScrollbar key="rotator-control">
-            <RotatorControl/>
+            {deferredIslandCount >= 3 ? <RotatorControl/> : <DeferredIslandPlaceholder/>}
         </StyledIslandParentScrollbar>,
         <StyledIslandParentScrollbar key="rig-control">
-            <RigControl/>
+            {deferredIslandCount >= 4 ? <RigControl/> : <DeferredIslandPlaceholder/>}
         </StyledIslandParentScrollbar>,
-        // <StyledIslandParentScrollbar key="video">
-        //     <CameraView/>
-        // </StyledIslandParentScrollbar>,
     ];
 
     const ResponsiveGridLayoutParent = mounted ? (
@@ -681,8 +751,8 @@ const TargetSatelliteLayout = React.memo(function TargetSatelliteLayout() {
             layouts={layouts}
             onLayoutChange={handleLayoutsChange}
             breakpoints={{lg: 1200, md: 996, sm: 768, xs: 480, xxs: 0}}
-            cols={{lg: 12, md: 10, sm: 6, xs: 2, xxs: 2}}
-            rowHeight={30}
+            cols={{lg: 48, md: 40, sm: 24, xs: 8, xxs: 8}}
+            rowHeight={8}
             dragConfig={{enabled: gridEditable, handle: '.react-grid-draggable'}}
             resizeConfig={{enabled: gridEditable}}
         >
@@ -691,13 +761,12 @@ const TargetSatelliteLayout = React.memo(function TargetSatelliteLayout() {
     ) : null;
 
     return (
-        <>
-            <TargetSelectorBar/>
+        <PageTabsLayout tabs={<TargetSelectorBar/>} sx={{ bgcolor: 'transparent' }}>
             <div ref={containerRef}>
                 {ResponsiveGridLayoutParent}
             </div>
-        </>
+        </PageTabsLayout>
     );
 });
 
-export default TargetSatelliteLayout;
+export default TrackingLayout;

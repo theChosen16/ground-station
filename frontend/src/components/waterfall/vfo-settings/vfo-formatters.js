@@ -12,6 +12,7 @@
 export const getFramingShort = (framing) => {
     const framingMap = {
         'ax25': 'AX25',
+        'aprs': 'APRS',
         'raw': 'RAW',
         'ccsds': 'CCSDS',
         'custom': 'CUST',
@@ -55,6 +56,25 @@ export const formatDecoderParamsSummary = (vfo) => {
         return `SF${sf} BW${bwKhz}kHz CR4/${cr + 4}`;
     }
 
+    if (decoder === 'adsb') return '1090ES · 2.4 MS/s';
+    if (decoder === 'radiosonde') {
+        const family = { auto: 'Auto', rs41: 'RS41', dfm: 'DFM', m10m20: 'M10/M20' }[params.radiosonde_type ?? 'auto'];
+        return `${family} ${(params.radiosonde_sample_rate ?? 48000) / 1000}kS/s`;
+    }
+
+    if (decoder === 'gnss') {
+        const sampleRate = params.gnss_sample_rate ?? 4000000;
+        const channels = params.gnss_total_channels ?? 24;
+        const enabled = [];
+        if (params.gnss_enable_gps ?? true) enabled.push('GPS');
+        if (params.gnss_enable_galileo ?? true) enabled.push('GAL');
+        if (params.gnss_enable_glonass ?? true) enabled.push('GLO');
+        if (params.gnss_enable_beidou ?? true) enabled.push('BDS');
+        if (params.gnss_enable_qzss ?? true) enabled.push('QZS');
+        const constellations = enabled.length > 0 ? enabled.join('/') : 'GPS';
+        return `${constellations} ${(sampleRate / 1000000).toFixed(1)}MS/s CH${channels}`;
+    }
+
     if (decoder === 'fsk') {
         const baudrate = params.fsk_baudrate ?? 9600;
         const deviation = params.fsk_deviation ?? 5000;
@@ -86,13 +106,12 @@ export const formatDecoderParamsSummary = (vfo) => {
         return `${formatBaudrate(baudrate)} ${getFramingShort(framing)}${differential ? ' DIFF' : ''}`;
     }
 
-    if (decoder === 'afsk') {
-        const baudrate = params.afsk_baudrate ?? 1200;
-        const af_carrier = params.afsk_af_carrier ?? 1700;
-        const deviation = params.afsk_deviation ?? 500;
-        const framing = params.afsk_framing ?? 'ax25';
+    if (decoder === 'aprs') {
+        const baudrate = params.aprs_baudrate ?? 1200;
+        const af_carrier = params.aprs_af_carrier ?? 1700;
+        const deviation = params.aprs_deviation ?? 500;
         const carrierKhz = af_carrier >= 1000 ? `${(af_carrier / 1000).toFixed(1)}k` : `${af_carrier}`;
-        return `${formatBaudrate(baudrate)} ${carrierKhz}Hz ±${deviation} ${getFramingShort(framing)}`;
+        return `${formatBaudrate(baudrate)} ${carrierKhz}Hz ±${deviation} APRS`;
     }
 
     // Default for decoders without parameters

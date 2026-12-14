@@ -17,29 +17,11 @@
  *
  */
 
+import {useDialogNavigation, useDialogSelection} from '../common/dialog-navigation.jsx';
 import React, { useState, useEffect } from 'react';
-import {
-    Dialog,
-    DialogTitle,
-    DialogContent,
-    DialogActions,
-    Button,
-    Box,
-    Typography,
-    Tabs,
-    Tab,
-    Grid,
-    Card,
-    CardMedia,
-    CardContent,
-    Chip,
-    Paper,
-    Table,
-    TableBody,
-    TableCell,
-    TableContainer,
-    TableRow,
-} from '@mui/material';
+import {Dialog,DialogTitle,DialogContent,DialogActions,Box,Typography,Tabs,Tab,Grid,Card,CardMedia,CardContent,Chip,IconButton,Paper,Table,TableBody,TableCell,TableContainer,TableRow,} from '@mui/material';
+import {compactDialogTitleSx, mobileFullScreenPaperSx} from '../common/dialog-layout.js';
+import CloseIcon from '@mui/icons-material/Close';
 import DownloadIcon from '@mui/icons-material/Download';
 import SatelliteAltIcon from '@mui/icons-material/SatelliteAlt';
 import ImageIcon from '@mui/icons-material/Image';
@@ -47,6 +29,8 @@ import FolderIcon from '@mui/icons-material/Folder';
 import ZoomableImage from '../common/zoomable-image.jsx';
 import { useUserTimeSettings } from '../../hooks/useUserTimeSettings.jsx';
 import { formatDateTime } from '../../utils/date-time.js';
+import { useTranslation } from 'react-i18next';
+import CapsButton from '../common/capsbutton.jsx';
 
 function TabPanel({ children, value, index }) {
     return (
@@ -94,15 +78,17 @@ function getImageTitle(filename) {
 }
 
 export default function MeteorM2xLrptFolderDialog({ open, onClose, folder }) {
+    const { t } = useTranslation('filebrowser');
     const { timezone, locale } = useUserTimeSettings();
     const [activeTab, setActiveTab] = useState(0);
-    const [selectedImage, setSelectedImage] = useState(null);
+    const navigation = useDialogNavigation();
+    const [selectedImage, setSelectedImage] = useDialogSelection('image', folder?.images);
 
     // Reset activeTab when folder changes or dialog opens
     useEffect(() => {
         if (open) {
             setActiveTab(0);
-            setSelectedImage(null);
+            if (!navigation) setSelectedImage(null);
         }
     }, [open, folder?.foldername]);
 
@@ -123,17 +109,17 @@ export default function MeteorM2xLrptFolderDialog({ open, onClose, folder }) {
     ) || [];
 
     const categories = [
-        { label: 'RGB Composites', images: rgbComposites },
-        { label: 'Map Projections', images: mapProjections },
+        { label: t('meteor_m2x_lrpt_folder_dialog.rgb_composites', { defaultValue: 'RGB Composites' }), images: rgbComposites },
+        { label: t('meteor_m2x_lrpt_folder_dialog.map_projections', { defaultValue: 'Map Projections' }), images: mapProjections },
         { label: 'Corrected', images: corrected },
-        { label: 'IR Images', images: irImages },
-        { label: 'Raw Channels', images: rawChannels },
-        { label: 'All Images', images: folder.images || [] },
+        { label: t('meteor_m2x_lrpt_folder_dialog.ir_images', { defaultValue: 'IR Images' }), images: irImages },
+        { label: t('meteor_m2x_lrpt_folder_dialog.raw_channels', { defaultValue: 'Raw Channels' }), images: rawChannels },
+        { label: t('meteor_m2x_lrpt_folder_dialog.all_images', { defaultValue: 'All Images' }), images: folder.images || [] },
         { label: 'Metadata', images: null, isMetadata: true },
     ].filter(cat => cat.isMetadata || (cat.images && cat.images.length > 0));
 
     const handleDownloadFolder = () => {
-        const downloadUrl = `/api/decoded/${encodeURIComponent(folder.foldername)}/download`;
+        const downloadUrl = folder.download_url || `/api/decoded/${encodeURIComponent(folder.foldername)}/download`;
         window.open(downloadUrl, '_blank');
     };
 
@@ -151,48 +137,52 @@ export default function MeteorM2xLrptFolderDialog({ open, onClose, folder }) {
                         borderRadius: 2,
                         height: '90vh',
                         maxHeight: '90vh',
+                        ...mobileFullScreenPaperSx,
                     }
                 }}
             >
                 <DialogTitle
                     sx={{
+                        ...compactDialogTitleSx,
                         bgcolor: (theme) => (theme.palette.mode === 'dark' ? 'grey.900' : 'grey.100'),
                         borderBottom: (theme) => `1px solid ${theme.palette.divider}`,
-                        py: 2.5,
-                        px: 3,
                     }}
                 >
-                    <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <Box>
-                            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                                <SatelliteAltIcon color="primary" />
-                                <Typography variant="h6">
-                                    {folder.satellite_name || 'METEOR Satellite'}
-                                </Typography>
-                            </Box>
-                            <Typography variant="caption" color="text.secondary" sx={{ fontFamily: 'monospace' }}>
-                                {folder.foldername}
+                    <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, minWidth: 0 }}>
+                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flex: '1 1 auto', minWidth: 0 }}>
+                            <SatelliteAltIcon color="primary" />
+                            <Typography variant="h6" noWrap sx={{ minWidth: 0 }}>
+                                <Box component="span">{folder.satellite_name || 'METEOR Satellite'}</Box>
+                                {' · '}
+                                <Box component="span" sx={{ fontSize: '0.78em', fontWeight: 400, color: 'text.secondary' }}>
+                                    {folder.foldername}
+                                </Box>
                             </Typography>
                         </Box>
-                        <Box sx={{ display: 'flex', gap: 1, alignItems: 'center' }}>
-                            <Chip
-                                label={`${folder.image_count} images`}
-                                icon={<ImageIcon />}
-                                color="success"
-                                size="small"
-                            />
-                            {folder.pipeline && (
+                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, flexShrink: 0, minWidth: 0 }}>
+                            <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, flexWrap: 'nowrap', overflow: 'hidden', maxWidth: { xs: '35vw', sm: 'none' } }}>
                                 <Chip
-                                    label={folder.pipeline.toUpperCase()}
-                                    color="info"
+                                    label={`${folder.image_count} images`}
+                                    icon={<ImageIcon />}
+                                    color="success"
                                     size="small"
                                 />
-                            )}
-                            <Chip
-                                label={formatBytes(folder.size)}
-                                size="small"
-                                variant="outlined"
-                            />
+                                {folder.pipeline && (
+                                    <Chip
+                                        label={folder.pipeline.toUpperCase()}
+                                        color="info"
+                                        size="small"
+                                    />
+                                )}
+                                <Chip
+                                    label={formatBytes(folder.size)}
+                                    size="small"
+                                    variant="outlined"
+                                />
+                            </Box>
+                            <IconButton onClick={onClose} size="small" aria-label={t('common:close', { defaultValue: 'Close' })}>
+                                <CloseIcon fontSize="small" />
+                            </IconButton>
                         </Box>
                     </Box>
                 </DialogTitle>
@@ -225,7 +215,7 @@ export default function MeteorM2xLrptFolderDialog({ open, onClose, folder }) {
                         <Box sx={{ textAlign: 'center', py: 8 }}>
                             <FolderIcon sx={{ fontSize: 80, color: 'text.disabled', mb: 2 }} />
                             <Typography variant="h6" color="text.secondary">
-                                No images found in this folder
+                                {t('meteor_m2x_lrpt_folder_dialog.no_images_found_in_this_folder', { defaultValue: 'No images found in this folder' })}
                             </Typography>
                         </Box>
                     ) : (
@@ -236,17 +226,17 @@ export default function MeteorM2xLrptFolderDialog({ open, onClose, folder }) {
                                         {/* Dataset Information */}
                                         <Typography variant="h6" sx={{ mb: 2, display: 'flex', alignItems: 'center', gap: 1 }}>
                                             <SatelliteAltIcon color="primary" />
-                                            Dataset Information
+                                            {t('meteor_m2x_lrpt_folder_dialog.dataset_information', { defaultValue: 'Dataset Information' })}
                                         </Typography>
                                         <TableContainer component={Paper} sx={{ mb: 3 }}>
                                             <Table size="small">
                                                 <TableBody>
                                                     <TableRow>
-                                                        <TableCell sx={{ fontWeight: 600 }}>Satellite</TableCell>
+                                                        <TableCell sx={{ fontWeight: 600 }}>{t('meteor_m2x_lrpt_folder_dialog.satellite', { defaultValue: 'Satellite' })}</TableCell>
                                                         <TableCell>{folder.metadata?.satellite || folder.satellite_name || 'Unknown'}</TableCell>
                                                     </TableRow>
                                                     <TableRow>
-                                                        <TableCell sx={{ fontWeight: 600 }}>Timestamp</TableCell>
+                                                        <TableCell sx={{ fontWeight: 600 }}>{t('meteor_m2x_lrpt_folder_dialog.timestamp', { defaultValue: 'Timestamp' })}</TableCell>
                                                         <TableCell>
                                                             {folder.metadata?.timestamp
                                                                 ? formatDateTime(folder.metadata.timestamp * 1000, { timezone, locale })
@@ -254,27 +244,27 @@ export default function MeteorM2xLrptFolderDialog({ open, onClose, folder }) {
                                                         </TableCell>
                                                     </TableRow>
                                                     <TableRow>
-                                                        <TableCell sx={{ fontWeight: 600 }}>Products</TableCell>
+                                                        <TableCell sx={{ fontWeight: 600 }}>{t('meteor_m2x_lrpt_folder_dialog.products', { defaultValue: 'Products' })}</TableCell>
                                                         <TableCell>{folder.products?.join(', ') || 'N/A'}</TableCell>
                                                     </TableRow>
                                                     <TableRow>
-                                                        <TableCell sx={{ fontWeight: 600 }}>Pipeline</TableCell>
+                                                        <TableCell sx={{ fontWeight: 600 }}>{t('meteor_m2x_lrpt_folder_dialog.pipeline', { defaultValue: 'Pipeline' })}</TableCell>
                                                         <TableCell>{folder.pipeline || 'N/A'}</TableCell>
                                                     </TableRow>
                                                     <TableRow>
-                                                        <TableCell sx={{ fontWeight: 600 }}>Total Images</TableCell>
+                                                        <TableCell sx={{ fontWeight: 600 }}>{t('meteor_m2x_lrpt_folder_dialog.total_images', { defaultValue: 'Total Images' })}</TableCell>
                                                         <TableCell>{folder.image_count}</TableCell>
                                                     </TableRow>
                                                     <TableRow>
-                                                        <TableCell sx={{ fontWeight: 600 }}>Total Size</TableCell>
+                                                        <TableCell sx={{ fontWeight: 600 }}>{t('meteor_m2x_lrpt_folder_dialog.total_size', { defaultValue: 'Total Size' })}</TableCell>
                                                         <TableCell>{formatBytes(folder.size)}</TableCell>
                                                     </TableRow>
                                                     <TableRow>
-                                                        <TableCell sx={{ fontWeight: 600 }}>CADU Data</TableCell>
+                                                        <TableCell sx={{ fontWeight: 600 }}>{t('meteor_m2x_lrpt_folder_dialog.cadu_data', { defaultValue: 'CADU Data' })}</TableCell>
                                                         <TableCell>{folder.has_cadu ? 'Yes' : 'No'}</TableCell>
                                                     </TableRow>
                                                     <TableRow>
-                                                        <TableCell sx={{ fontWeight: 600 }}>Created</TableCell>
+                                                        <TableCell sx={{ fontWeight: 600 }}>{t('meteor_m2x_lrpt_folder_dialog.created', { defaultValue: 'Created' })}</TableCell>
                                                         <TableCell>{formatDateTime(folder.created, { timezone, locale })}</TableCell>
                                                     </TableRow>
                                                 </TableBody>
@@ -286,20 +276,20 @@ export default function MeteorM2xLrptFolderDialog({ open, onClose, folder }) {
                                             <>
                                                 <Typography variant="h6" sx={{ mb: 2, mt: 3, display: 'flex', alignItems: 'center', gap: 1 }}>
                                                     <ImageIcon color="success" />
-                                                    Telemetry Data
+                                                    {t('meteor_m2x_lrpt_folder_dialog.telemetry_data', { defaultValue: 'Telemetry Data' })}
                                                 </Typography>
                                                 <TableContainer component={Paper}>
                                                     <Table size="small">
                                                         <TableBody>
                                                             {folder.telemetry.msu_mr_id !== undefined && (
                                                                 <TableRow>
-                                                                    <TableCell sx={{ fontWeight: 600 }}>MSU-MR ID</TableCell>
+                                                                    <TableCell sx={{ fontWeight: 600 }}>{t('meteor_m2x_lrpt_folder_dialog.msu_mr_id', { defaultValue: 'MSU-MR ID' })}</TableCell>
                                                                     <TableCell>{folder.telemetry.msu_mr_id}</TableCell>
                                                                 </TableRow>
                                                             )}
                                                             {folder.telemetry.msu_mr_set && (
                                                                 <TableRow>
-                                                                    <TableCell sx={{ fontWeight: 600 }}>MSU-MR Set</TableCell>
+                                                                    <TableCell sx={{ fontWeight: 600 }}>{t('meteor_m2x_lrpt_folder_dialog.msu_mr_set', { defaultValue: 'MSU-MR Set' })}</TableCell>
                                                                     <TableCell>{folder.telemetry.msu_mr_set}</TableCell>
                                                                 </TableRow>
                                                             )}
@@ -386,20 +376,27 @@ export default function MeteorM2xLrptFolderDialog({ open, onClose, folder }) {
                 </DialogContent>
 
                 <DialogActions
+                    disableSpacing
                     sx={{
                         bgcolor: (theme) => (theme.palette.mode === 'dark' ? 'grey.900' : 'grey.100'),
                         borderTop: (theme) => `1px solid ${theme.palette.divider}`,
                         px: 3,
                         py: 2.5,
                         gap: 1,
+                        flexDirection: { xs: 'column', sm: 'row' },
+                        alignItems: { xs: 'stretch', sm: 'center' },
+                        justifyContent: { xs: 'stretch', sm: 'flex-end' },
+                        '& .MuiButton-root': {
+                            width: { xs: '100%', sm: 'auto' },
+                        },
                     }}
                 >
                     {folder.images && folder.images.length > 0 && (
-                        <Button onClick={handleDownloadFolder} startIcon={<DownloadIcon />} variant="outlined">
-                            DOWNLOAD ZIP ({folder.image_count})
-                        </Button>
+                        <CapsButton onClick={handleDownloadFolder} startIcon={<DownloadIcon />} variant="outlined">
+                            {t('meteor_m2x_lrpt_folder_dialog.download_zip', { defaultValue: 'DOWNLOAD ZIP (' })}{folder.image_count})
+                        </CapsButton>
                     )}
-                    <Button
+                    <CapsButton
                         onClick={onClose}
                         variant="outlined"
                         sx={{
@@ -410,13 +407,13 @@ export default function MeteorM2xLrptFolderDialog({ open, onClose, folder }) {
                             },
                         }}
                     >
-                        Close
-                    </Button>
+                        {t('meteor_m2x_lrpt_folder_dialog.close', { defaultValue: 'Close' })}
+                    </CapsButton>
                 </DialogActions>
             </Dialog>
 
             {/* Full-size image preview dialog */}
-            {selectedImage && (
+            {open && selectedImage && (
                 <Dialog
                     open={!!selectedImage}
                     onClose={() => setSelectedImage(null)}
@@ -427,22 +424,22 @@ export default function MeteorM2xLrptFolderDialog({ open, onClose, folder }) {
                             bgcolor: 'background.paper',
                             border: (theme) => `1px solid ${theme.palette.divider}`,
                             borderRadius: 2,
+                            ...mobileFullScreenPaperSx,
                         },
                     }}
                 >
                     <DialogTitle
                         sx={{
+                            ...compactDialogTitleSx,
                             bgcolor: (theme) => (theme.palette.mode === 'dark' ? 'grey.900' : 'grey.100'),
                             borderBottom: (theme) => `1px solid ${theme.palette.divider}`,
-                            py: 2.5,
-                            px: 3,
                         }}
                     >
-                        <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                            <Typography variant="h6" sx={{ fontFamily: 'monospace', fontSize: '0.9rem' }}>
+                        <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 1, minWidth: 0 }}>
+                            <Typography variant="h6" noWrap sx={{ fontFamily: 'monospace', fontSize: '0.9rem', minWidth: 0, flex: '1 1 auto' }}>
                                 {selectedImage.filename}
                             </Typography>
-                            <Box sx={{ display: 'flex', gap: 1 }}>
+                            <Box sx={{ display: 'flex', flexWrap: 'nowrap', gap: 0.5, justifyContent: 'flex-end', alignItems: 'center', flexShrink: 0 }}>
                                 {selectedImage.width && selectedImage.height && (
                                     <Chip
                                         label={`${selectedImage.width}×${selectedImage.height}`}
@@ -455,6 +452,9 @@ export default function MeteorM2xLrptFolderDialog({ open, onClose, folder }) {
                                     size="small"
                                     variant="outlined"
                                 />
+                                <IconButton onClick={() => setSelectedImage(null)} size="small" aria-label={t('common:close', { defaultValue: 'Close' })}>
+                                    <CloseIcon fontSize="small" />
+                                </IconButton>
                             </Box>
                         </Box>
                     </DialogTitle>
@@ -486,22 +486,29 @@ export default function MeteorM2xLrptFolderDialog({ open, onClose, folder }) {
                         />
                     </DialogContent>
                     <DialogActions
+                        disableSpacing
                         sx={{
                             bgcolor: (theme) => (theme.palette.mode === 'dark' ? 'grey.900' : 'grey.100'),
                             borderTop: (theme) => `1px solid ${theme.palette.divider}`,
                             px: 3,
                             py: 2.5,
                             gap: 1,
+                            flexDirection: { xs: 'column', sm: 'row' },
+                            alignItems: { xs: 'stretch', sm: 'center' },
+                            justifyContent: { xs: 'stretch', sm: 'flex-end' },
+                            '& .MuiButton-root': {
+                                width: { xs: '100%', sm: 'auto' },
+                            },
                         }}
                     >
-                        <Button
+                        <CapsButton
                             onClick={() => window.open(selectedImage.url, '_blank')}
                             startIcon={<DownloadIcon />}
                             variant="outlined"
                         >
-                            Download
-                        </Button>
-                        <Button
+                            {t('meteor_m2x_lrpt_folder_dialog.download', { defaultValue: 'Download' })}
+                        </CapsButton>
+                        <CapsButton
                             onClick={() => setSelectedImage(null)}
                             variant="outlined"
                             sx={{
@@ -512,8 +519,8 @@ export default function MeteorM2xLrptFolderDialog({ open, onClose, folder }) {
                                 },
                             }}
                         >
-                            Close
-                        </Button>
+                            {t('meteor_m2x_lrpt_folder_dialog.close', { defaultValue: 'Close' })}
+                        </CapsButton>
                     </DialogActions>
                 </Dialog>
             )}

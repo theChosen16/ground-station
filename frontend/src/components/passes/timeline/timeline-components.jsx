@@ -2,10 +2,51 @@ import React, { useRef, useEffect } from 'react';
 import { Box, Typography, useTheme } from '@mui/material';
 import { useTranslation } from 'react-i18next';
 import { Y_AXIS_WIDTH, X_AXIS_HEIGHT, Y_AXIS_TOP_MARGIN, elevationToYPercent } from './timeline-constants.jsx';
+import TargetNumberIcon from '../../common/target-number-icon.jsx';
 
 const normalizeHexColor = (value) => {
   const text = String(value || '').trim();
   return /^#[0-9A-Fa-f]{6}$/.test(text) ? text.toUpperCase() : '';
+};
+
+export const calculateVisibleCurveMidpoint = (segments = []) => {
+  const usableSegments = (Array.isArray(segments) ? segments : [])
+    .filter((segment) => Array.isArray(segment) && segment.length >= 2)
+    .map((segment) => segment.filter(
+      (point) => Array.isArray(point)
+        && Number.isFinite(Number(point[0]))
+        && Number.isFinite(Number(point[1])),
+    ))
+    .filter((segment) => segment.length >= 2);
+  if (!usableSegments.length) return null;
+
+  const segment = usableSegments.reduce((widest, candidate) => {
+    const candidateSpan = Math.abs(Number(candidate[candidate.length - 1][0]) - Number(candidate[0][0]));
+    const widestSpan = Math.abs(Number(widest[widest.length - 1][0]) - Number(widest[0][0]));
+    return candidateSpan > widestSpan ? candidate : widest;
+  });
+  const startX = Number(segment[0][0]);
+  const endX = Number(segment[segment.length - 1][0]);
+  const midpointX = (startX + endX) / 2;
+
+  for (let index = 1; index < segment.length; index += 1) {
+    const previous = segment[index - 1];
+    const next = segment[index];
+    const previousX = Number(previous[0]);
+    const nextX = Number(next[0]);
+    if (midpointX < Math.min(previousX, nextX) || midpointX > Math.max(previousX, nextX)) continue;
+    const span = nextX - previousX;
+    const fraction = Math.abs(span) < 1e-9 ? 0 : (midpointX - previousX) / span;
+    return {
+      x: midpointX,
+      y: Number(previous[1]) + ((Number(next[1]) - Number(previous[1])) * fraction),
+    };
+  }
+
+  return {
+    x: midpointX,
+    y: Number(segment[Math.floor(segment.length / 2)][1]),
+  };
 };
 
 /**
@@ -43,6 +84,8 @@ export const PassCurve = ({
   const shouldEmphasizeForSelection = isTargetSelectionActive && isSelectedTarget;
   const shouldForceSelectedLabel = shouldEmphasizeForSelection;
   const shouldRenderLabel = !suppressCurveLabels && (Boolean(labelType) || shouldForceSelectedLabel);
+  const normalizedTargetNumber = Number(pass?.targetNumber);
+  const hasTargetNumber = Number.isFinite(normalizedTargetNumber) && normalizedTargetNumber > 0;
   // Celestial passes carry an assigned mission/body color in `pass.color`; use it when enabled by parent.
   const assignedPassColor = usePassAssignedColor ? normalizeHexColor(pass?.color) : '';
 
@@ -98,7 +141,7 @@ export const PassCurve = ({
         const clampedPointTime = Math.max(chartStartMs, Math.min(pointTime, chartEndMs));
         const x = ((clampedPointTime - chartStartMs) / totalDuration) * 100;
         const y = elevationToYPercent(point.elevation);
-        return `${x},${y}`;
+        return [x, y];
       });
       if (segmentPath.length >= 2) computedPathDataSegments.push(segmentPath);
     });
@@ -121,9 +164,45 @@ export const PassCurve = ({
     })()
     : null;
 
+  const buildProjectionBoundaryMarker = (curvePoint, isEstimatedBoundary) => {
+    if (!hasElevationCurve || !isEstimatedBoundary || totalDuration <= 0) return null;
+
+    const boundaryMs = new Date(curvePoint?.time).getTime();
+    const boundaryElevation = Number(curvePoint?.elevation);
+    if (
+      !Number.isFinite(boundaryMs)
+      || !Number.isFinite(boundaryElevation)
+      || boundaryMs < chartStartMs
+      || boundaryMs > chartEndMs
+    ) {
+      return null;
+    }
+
+    return {
+      x: ((boundaryMs - chartStartMs) / totalDuration) * 100,
+      y: Math.max(0, Math.min(100, elevationToYPercent(boundaryElevation))),
+    };
+  };
+
+  // Estimated boundaries mean the pass is already above the horizon where
+  // this target's projection begins or ends. Join each cutoff to the time axis
+  // so it cannot be mistaken for a normal horizon crossing.
+  const projectionStartMarker = buildProjectionBoundaryMarker(
+    pass.elevation_curve?.[0],
+    pass?.estimated_start,
+  );
+  const projectionEndMarker = buildProjectionBoundaryMarker(
+    pass.elevation_curve?.[pass.elevation_curve.length - 1],
+    pass?.estimated_end,
+  );
+
   if (!estimatedPathData && computedPathDataSegments.length === 0) {
     return null;
   }
+
+  const selectedVisibleCurveMidpoint = shouldForceSelectedLabel
+    ? calculateVisibleCurveMidpoint(computedPathDataSegments)
+    : null;
 
   // Find the peak point (highest elevation) for the label
   let peakPoint = null;
@@ -169,6 +248,11 @@ export const PassCurve = ({
     const passMidpoint = (passStartTime + passEndTime) / 2;
     peakX = ((passMidpoint - chartStartMs) / totalDuration) * 100;
     peakY = elevationToYPercent(pass.peak_altitude || 0);
+  }
+
+  if (selectedVisibleCurveMidpoint) {
+    peakX = selectedVisibleCurveMidpoint.x;
+    peakY = selectedVisibleCurveMidpoint.y;
   }
 
   return (
@@ -227,13 +311,13 @@ export const PassCurve = ({
         {computedPathDataSegments.map((pathData, segmentIndex) => {
           // Create SVG path from points
           const pathString = pathData.map((point, i) => {
-            const [x, y] = point.split(',');
+            const [x, y] = point;
             return i === 0 ? `M ${x} ${y}` : `L ${x} ${y}`;
           }).join(' ');
 
           // Get first and last X coordinates for closing the fill path
-          const firstX = pathData[0].split(',')[0];
-          const lastX = pathData[pathData.length - 1].split(',')[0];
+          const firstX = pathData[0][0];
+          const lastX = pathData[pathData.length - 1][0];
           const bottomY = 100; // 0° elevation at bottom
 
           // Create closed path for fill area
@@ -289,6 +373,28 @@ export const PassCurve = ({
             </g>
           );
         })}
+
+        {[projectionStartMarker, projectionEndMarker].map((marker, markerIndex) => (
+          marker && marker.y < 100 ? (
+            <line
+              key={markerIndex === 0 ? 'projection-start' : 'projection-end'}
+              x1={marker.x}
+              y1={marker.y}
+              x2={marker.x}
+              y2="100"
+              stroke={theme.palette.grey[500]}
+              strokeWidth={shouldEmphasizeForSelection ? '0.8' : '0.65'}
+              strokeDasharray="2,2"
+              opacity={
+                isTargetSelectionActive
+                  ? (isSelectedTarget ? 1 : 0.3)
+                  : (highlightActivePasses ? (pass.isCurrent ? 1 : 0.8) : 0.8)
+              }
+              vectorEffect="non-scaling-stroke"
+              style={{ pointerEvents: 'none' }}
+            />
+          ) : null
+        ))}
       </svg>
 
       {/* Label at peak - force a label for selected target even when labelType is disabled */}
@@ -325,7 +431,7 @@ export const PassCurve = ({
           fontSize = '0.6rem'; // Smaller font for low elevation passes (30-45°)
         }
         const effectiveLabelVerticalOffset = shouldForceSelectedLabel
-          ? Math.min(labelVerticalOffset, 112)
+          ? Math.min(labelVerticalOffset, 130)
           : labelVerticalOffset;
 
         return (
@@ -339,7 +445,7 @@ export const PassCurve = ({
               fontWeight: 'bold',
               color: hasElevationCurve ? passColor : estimatedStrokeColor,
               backgroundColor: theme.palette.background.paper,
-              padding: '2px 6px',
+              padding: '2px',
               borderRadius: '3px',
               border: (pass.isCurrent || shouldEmphasizeForSelection)
                 ? `1px solid ${hasElevationCurve ? passColor : estimatedStrokeColor}`
@@ -347,6 +453,9 @@ export const PassCurve = ({
               whiteSpace: 'nowrap',
               pointerEvents: 'none',
               zIndex: 25,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 0.5,
               opacity: (
                 isTargetSelectionActive
                   ? (isSelectedTarget ? 0.95 : 0.32)
@@ -356,7 +465,15 @@ export const PassCurve = ({
               transition: 'opacity 260ms ease-out, color 260ms ease-out, border-color 260ms ease-out',
             }}
           >
-            {labelContent}
+            {hasTargetNumber ? (
+              <TargetNumberIcon
+                targetNumber={normalizedTargetNumber}
+                prefix="T"
+                size={13}
+                sx={{ flexShrink: 0 }}
+              />
+            ) : null}
+            <Box component="span">{labelContent}</Box>
           </Box>
         );
       })()}
@@ -366,7 +483,7 @@ export const PassCurve = ({
 
 /**
  * CurrentTimeMarker component - Renders the NOW marker showing current time
- * Uses CSS transforms and requestAnimationFrame for smooth movement without re-renders
+ * Updates outside React so the marker can follow time without rerendering the timeline.
  */
 export const CurrentTimeMarker = ({ startTime, endTime }) => {
   const theme = useTheme();
@@ -375,7 +492,7 @@ export const CurrentTimeMarker = ({ startTime, endTime }) => {
   const markerRef = useRef(null);
   const labelRef = useRef(null);
   const bottomLabelRef = useRef(null);
-  const animationFrameRef = useRef(null);
+  const updateIntervalRef = useRef(null);
 
   useEffect(() => {
     const updateMarkerPosition = () => {
@@ -390,7 +507,6 @@ export const CurrentTimeMarker = ({ startTime, endTime }) => {
         markerRef.current.style.display = 'none';
         if (labelRef.current) labelRef.current.style.display = 'none';
         if (bottomLabelRef.current) bottomLabelRef.current.style.display = 'none';
-        animationFrameRef.current = requestAnimationFrame(updateMarkerPosition);
         return;
       }
 
@@ -413,17 +529,18 @@ export const CurrentTimeMarker = ({ startTime, endTime }) => {
         bottomLabelRef.current.style.left = translateX;
       }
 
-      // Continue animation
-      animationFrameRef.current = requestAnimationFrame(updateMarkerPosition);
     };
 
-    // Start animation loop
-    animationFrameRef.current = requestAnimationFrame(updateMarkerPosition);
+    // The displayed time range spans minutes or hours, so sub-second updates are
+    // visually smooth while avoiding a layout pass on every display frame.
+    updateMarkerPosition();
+    updateIntervalRef.current = window.setInterval(updateMarkerPosition, 250);
 
     // Cleanup
     return () => {
-      if (animationFrameRef.current) {
-        cancelAnimationFrame(animationFrameRef.current);
+      if (updateIntervalRef.current != null) {
+        clearInterval(updateIntervalRef.current);
+        updateIntervalRef.current = null;
       }
     };
   }, [startTime, endTime]);

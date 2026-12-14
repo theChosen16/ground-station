@@ -1,45 +1,66 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
     Box,
     Button,
-    Checkbox,
     Chip,
-    Dialog,
-    DialogActions,
-    DialogContent,
-    DialogTitle,
-    Divider,
-    FormControl,
-    FormControlLabel,
-    FormGroup,
     IconButton,
-    InputLabel,
-    MenuItem,
-    Select,
     Tooltip,
     Typography,
     useMediaQuery,
     useTheme,
 } from '@mui/material';
 import { alpha, darken, lighten, styled } from '@mui/material/styles';
-import { DataGrid, gridClasses } from '@mui/x-data-grid';
+import {
+    DataGrid,
+    gridClasses,
+} from '@mui/x-data-grid';
 import AccessTimeFilledIcon from '@mui/icons-material/AccessTimeFilled';
 import ArrowUpwardRoundedIcon from '@mui/icons-material/ArrowUpwardRounded';
+import CellTowerOutlinedIcon from '@mui/icons-material/CellTowerOutlined';
+import ContentCopyOutlinedIcon from '@mui/icons-material/ContentCopyOutlined';
 import DoneAllIcon from '@mui/icons-material/DoneAll';
+import EditOutlinedIcon from '@mui/icons-material/EditOutlined';
+import KeyOutlinedIcon from '@mui/icons-material/KeyOutlined';
+import MyLocationOutlinedIcon from '@mui/icons-material/MyLocationOutlined';
 import RadioButtonCheckedIcon from '@mui/icons-material/RadioButtonChecked';
 import RefreshIcon from '@mui/icons-material/Refresh';
-import SettingsIcon from '@mui/icons-material/Settings';
+import SummarizeOutlinedIcon from '@mui/icons-material/SummarizeOutlined';
+import TimelineOutlinedIcon from '@mui/icons-material/TimelineOutlined';
 import { useDispatch, useSelector } from 'react-redux';
 import { useTranslation } from 'react-i18next';
 import {
+    refreshMonitoredCelestialNow,
     setCelestialPassesTableColumnVisibility,
     setCelestialPassesTablePageSize,
     setCelestialPassesTableSortModel,
 } from './celestial-slice.jsx';
+import {
+    fetchMonitoredCelestial,
+    updateMonitoredCelestial,
+} from './monitored-slice.jsx';
 import { getClassNamesBasedOnGridEditing, islandTitleBarCompactSx, TitleBar } from '../common/common.jsx';
 import { useUserTimeSettings } from '../../hooks/useUserTimeSettings.jsx';
 import { toRowSelectionModel, toSelectedIds } from '../../utils/datagrid-selection.js';
-import ProgressFormatter from '../overview/progressbar-widget.jsx';
+import ProgressFormatter from '../earthview/progressbar-widget.jsx';
+import TargetNumberIcon from '../common/target-number-icon.jsx';
+import GridPaginationActions from '../common/grid-pagination-actions.jsx';
+import {compactGridFooterSx} from '../common/compact-grid-footer.js';
+import GridTableToolbar from '../common/grid-table-toolbar.jsx';
+import CelestialContextMenu from '../target/celestialcontextmenu.jsx';
+import { useSocket } from '../common/socket.jsx';
+import { useTargetRotatorSelectionDialog } from '../target/use-target-rotator-selection-dialog.jsx';
+import { setRotator, setTrackerId, setTrackingStateInBackend } from '../target/target-slice.jsx';
+import { toast } from '../../utils/toast-with-timestamp.jsx';
+import TransmittersDialog from '../satellites/transmitters-dialog.jsx';
+import ElevationDisplay from '../common/elevation-display.jsx';
+import {
+    calculateElevationTrend,
+    pruneElevationHistory,
+    updateElevationHistory,
+} from '../../utils/elevationtrend.js';
+import { replaceCelestialTargetKey } from '../target/celestial-target-utils.js';
+import CelestialEditDialog from './celestialeditdialog.jsx';
+import VectorCoverageDialog from './vector-coverage-dialog.jsx';
 
 const getPassBackgroundColor = (color, theme, coefficient) => ({
     backgroundColor: darken(color, coefficient),
@@ -116,17 +137,76 @@ const StyledDataGrid = styled(DataGrid)(({ theme }) => ({
         paddingBottom: 0,
     },
 }));
-
-const getPassStatus = (row, now) => {
+export const getCelestialPassStatus = (row, now) => {
     const startMs = Number(row?.eventStartMs);
     const endMs = Number(row?.eventEndMs);
     if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) {
         return 'upcoming';
     }
+    if (row?.estimatedEnd && endMs < now) return 'projection-expired';
     if (startMs <= now && endMs >= now) return 'live';
     if (endMs < now) return 'passed';
     return 'upcoming';
 };
+
+const PROJECTION_PROGRESS_INTERVAL_MS = 5000;
+
+export const calculateProjectionProgress = (row, nowMs) => {
+    const startMs = Number(row?.eventStartMs);
+    const endMs = Number(row?.eventEndMs);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+        return 0;
+    }
+    const cadenceNowMs = Math.floor(Number(nowMs) / PROJECTION_PROGRESS_INTERVAL_MS)
+        * PROJECTION_PROGRESS_INTERVAL_MS;
+    const percentage = ((cadenceNowMs - startMs) / (endMs - startMs)) * 100;
+    return Math.max(0, Math.min(100, Math.round(percentage)));
+};
+
+export const calculateProjectionRemainingSeconds = (row, nowMs) => {
+    const endMs = Number(row?.eventEndMs);
+    const currentMs = Number(nowMs);
+    if (!Number.isFinite(endMs) || !Number.isFinite(currentMs)) return Number.NaN;
+    return Math.max(0, Math.ceil((endMs - currentMs) / 1000));
+};
+
+export const resolvePassBoundaryNowMs = (sceneTimestampUtc, fallbackNowMs) => {
+    const sceneTimestampMs = new Date(sceneTimestampUtc || '').getTime();
+    return Number.isFinite(sceneTimestampMs) ? sceneTimestampMs : Number(fallbackNowMs);
+};
+
+const ProjectionProgress = ({ row, nowMs, t }) => {
+    return (
+        <Tooltip title={t('passes.projection_window_progress', { defaultValue: 'Projection window progress' })}>
+            <Box sx={{ width: '100%' }}>
+                <ProgressFormatter row={row} nowMs={nowMs} />
+            </Box>
+        </Tooltip>
+    );
+};
+
+const ProjectionLimitMarker = ({ title }) => (
+    <Tooltip title={title}>
+        <Box
+            component="span"
+            aria-label={title}
+            sx={{
+                width: 17,
+                height: 17,
+                flexShrink: 0,
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                border: 1,
+                borderColor: 'divider',
+                borderRadius: '50%',
+                color: 'text.secondary',
+            }}
+        >
+            <AccessTimeFilledIcon sx={{ fontSize: 11 }} />
+        </Box>
+    </Tooltip>
+);
 
 const getStatusPriority = (status) => {
     if (status === 'live') return 0;
@@ -135,23 +215,29 @@ const getStatusPriority = (status) => {
     return 3;
 };
 
-const formatRelativeTime = (isoValue, nowMs) => {
+const formatRelativeTime = (isoValue, nowMs, t) => {
     const parsed = new Date(isoValue).getTime();
     if (!Number.isFinite(parsed)) return '-';
     const deltaSec = Math.round((parsed - nowMs) / 1000);
     const absSec = Math.abs(deltaSec);
 
-    if (absSec < 60) return deltaSec >= 0 ? 'in <1m' : '<1m ago';
+    if (absSec < 60) return deltaSec >= 0 ? t('time.relative.in_less_than_minute') : t('time.relative.less_than_minute_ago');
     if (absSec < 3600) {
         const minutes = Math.floor(absSec / 60);
-        return deltaSec >= 0 ? `in ${minutes}m` : `${minutes}m ago`;
+        return deltaSec >= 0
+            ? t('time.relative.in_minutes', { count: minutes })
+            : t('time.relative.minutes_ago', { count: minutes });
     }
     if (absSec < 86400) {
         const hours = Math.floor(absSec / 3600);
-        return deltaSec >= 0 ? `in ${hours}h` : `${hours}h ago`;
+        return deltaSec >= 0
+            ? t('time.relative.in_hours', { count: hours })
+            : t('time.relative.hours_ago', { count: hours });
     }
     const days = Math.floor(absSec / 86400);
-    return deltaSec >= 0 ? `in ${days}d` : `${days}d ago`;
+    return deltaSec >= 0
+        ? t('time.relative.in_days', { count: days })
+        : t('time.relative.days_ago', { count: days });
 };
 
 const formatAbsoluteTime = (isoValue, timezone, locale) => {
@@ -161,13 +247,13 @@ const formatAbsoluteTime = (isoValue, timezone, locale) => {
     return parsed.toLocaleString(locale, options);
 };
 
-const formatDuration = (seconds) => {
+const formatDuration = (seconds, t) => {
     const value = Number(seconds);
     if (!Number.isFinite(value) || value < 0) return '-';
     const whole = Math.round(value);
     const minutes = Math.floor(whole / 60);
     const remainder = whole % 60;
-    return `${minutes}m ${String(remainder).padStart(2, '0')}s`;
+    return t('time.duration.minutes_seconds', { minutes, seconds: String(remainder).padStart(2, '0') });
 };
 
 const formatAngle = (value) => {
@@ -176,188 +262,229 @@ const formatAngle = (value) => {
     return `${numeric.toFixed(2)}°`;
 };
 
-const PassStatusCell = ({ status }) => {
+const buildTrackingTargetKey = (trackingState = {}) => {
+    const targetType = String(
+        trackingState?.target_type
+        || (trackingState?.command ? 'mission' : (trackingState?.body_id ? 'body' : 'satellite')),
+    ).toLowerCase();
+    return targetType === 'mission' || targetType === 'body'
+        ? String(trackingState?.target_key || '').trim()
+        : '';
+};
+
+const PassStatusCell = ({ status, targetNumber = null, t }) => {
+    const hasTargetNumber = Number.isFinite(Number(targetNumber)) && Number(targetNumber) > 0;
+    const markerSize = 16;
+    let statusChip = null;
     if (status === 'live') {
-        return (
+        statusChip = (
             <Chip
                 icon={<RadioButtonCheckedIcon sx={{ fontSize: '0.85rem' }} />}
                 size="small"
                 color="success"
-                label="Visible"
+                label={t('passes.status.visible')}
                 variant="filled"
                 sx={{ fontWeight: 700, minWidth: 85 }}
             />
         );
-    }
-    if (status === 'passed') {
-        return (
+    } else if (status === 'projection-expired') {
+        statusChip = (
+            <Chip
+                icon={<AccessTimeFilledIcon sx={{ fontSize: '0.85rem' }} />}
+                size="small"
+                color="warning"
+                label={t('passes.status.projection_expired', { defaultValue: 'Projection expired' })}
+                variant="outlined"
+                sx={{ fontWeight: 700, minWidth: 125 }}
+            />
+        );
+    } else if (status === 'passed') {
+        statusChip = (
             <Chip
                 icon={<DoneAllIcon sx={{ fontSize: '0.85rem' }} />}
                 size="small"
                 color="info"
-                label="Passed"
+                label={t('passes.status.passed')}
                 variant="filled"
                 sx={{ fontWeight: 700, minWidth: 85 }}
             />
         );
+    } else {
+        statusChip = (
+            <Chip
+                icon={<AccessTimeFilledIcon sx={{ fontSize: '0.85rem' }} />}
+                size="small"
+                color="warning"
+                label={t('passes.status.upcoming')}
+                variant="outlined"
+                sx={{ fontWeight: 700, minWidth: 85 }}
+            />
+        );
     }
-    return (
-        <Chip
-            icon={<AccessTimeFilledIcon sx={{ fontSize: '0.85rem' }} />}
-            size="small"
-            color="warning"
-            label="Upcoming"
-            variant="outlined"
-            sx={{ fontWeight: 700, minWidth: 85 }}
-        />
-    );
-};
-
-const PassesTableSettingsDialog = ({ open, onClose }) => {
-    const dispatch = useDispatch();
-    const columnVisibility = useSelector((state) => state.celestial?.passesTableColumnVisibility || {});
-    const pageSize = useSelector((state) => state.celestial?.passesTablePageSize || 10);
-
-    const columns = [
-        { name: 'status', label: 'Status', category: 'basic', alwaysVisible: true },
-        { name: 'name', label: 'Name', category: 'basic', alwaysVisible: true },
-        { name: 'targetType', label: 'Type', category: 'basic' },
-        { name: 'peakElevationDeg', label: 'Peak Elevation', category: 'metrics' },
-        { name: 'progress', label: 'Progress', category: 'basic' },
-        { name: 'duration', label: 'Duration', category: 'basic' },
-        { name: 'eventStart', label: 'Start', category: 'time' },
-        { name: 'eventEnd', label: 'End', category: 'time' },
-        { name: 'startAzimuthDeg', label: 'Start Azimuth', category: 'metrics' },
-        { name: 'endAzimuthDeg', label: 'End Azimuth', category: 'metrics' },
-        { name: 'peakAzimuthDeg', label: 'Peak Azimuth', category: 'metrics' },
-        { name: 'cacheStatus', label: 'Cache', category: 'source' },
-        { name: 'stale', label: 'Stale', category: 'source' },
-        { name: 'source', label: 'Source', category: 'source' },
-        { name: 'targetId', label: 'Target ID', category: 'source' },
-    ];
-
-    const categories = {
-        basic: 'Basic',
-        time: 'Time',
-        metrics: 'Metrics',
-        source: 'Source',
-    };
-
-    const columnsByCategory = {
-        basic: columns.filter((column) => column.category === 'basic'),
-        time: columns.filter((column) => column.category === 'time'),
-        metrics: columns.filter((column) => column.category === 'metrics'),
-        source: columns.filter((column) => column.category === 'source'),
-    };
 
     return (
-        <Dialog open={open} onClose={onClose} maxWidth="sm" fullWidth>
-            <DialogTitle>Celestial Passes Table Settings</DialogTitle>
-            <DialogContent>
-                <Box sx={{ mb: 2 }}>
-                    <FormControl fullWidth size="small" sx={{ mt: 1 }}>
-                        <InputLabel id="celestial-passes-rows-label">Rows per page</InputLabel>
-                        <Select
-                            labelId="celestial-passes-rows-label"
-                            label="Rows per page"
-                            value={pageSize}
-                            onChange={(event) => dispatch(setCelestialPassesTablePageSize(event.target.value))}
-                        >
-                            {[5, 10, 15, 20, 25].map((option) => (
-                                <MenuItem key={option} value={option}>
-                                    {option}
-                                </MenuItem>
-                            ))}
-                        </Select>
-                    </FormControl>
-                    <Divider sx={{ mt: 2 }} />
-                </Box>
-                {Object.entries(columnsByCategory).map(([category, items]) => (
-                    <Box key={category} sx={{ mb: 2 }}>
-                        <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1 }}>
-                            {categories[category]}
-                        </Typography>
-                        <FormGroup>
-                            {items.map((column) => (
-                                <FormControlLabel
-                                    key={column.name}
-                                    control={(
-                                        <Checkbox
-                                            checked={column.alwaysVisible || columnVisibility[column.name] !== false}
-                                            disabled={column.alwaysVisible}
-                                            onChange={() =>
-                                                dispatch(
-                                                    setCelestialPassesTableColumnVisibility({
-                                                        ...columnVisibility,
-                                                        [column.name]: columnVisibility[column.name] === false,
-                                                    }),
-                                                )
-                                            }
-                                        />
-                                    )}
-                                    label={column.label}
-                                />
-                            ))}
-                        </FormGroup>
-                        <Divider sx={{ mt: 1 }} />
-                    </Box>
-                ))}
-            </DialogContent>
-            <DialogActions>
-                <Button onClick={onClose} variant="contained">
-                    Close
-                </Button>
-            </DialogActions>
-        </Dialog>
+        <Box sx={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 0.6, width: '100%' }}>
+            {statusChip}
+            <Box sx={{ minWidth: markerSize + 6, display: 'inline-flex', justifyContent: 'center', alignItems: 'center', flexShrink: 0 }}>
+                {hasTargetNumber ? (
+                    <TargetNumberIcon
+                        targetNumber={targetNumber}
+                        prefix="T"
+                        size={markerSize}
+                        sx={{ filter: 'brightness(1.12)' }}
+                    />
+                ) : null}
+            </Box>
+        </Box>
     );
 };
 
 const CelestialPasses = ({
     passes = [],
+    tracks = [],
+    monitoredRows = [],
+    sceneTimestampUtc = '',
     loading = false,
     gridEditable = false,
+    targetNumberByTargetKey = {},
     onTargetSelected = null,
     onRefresh = null,
     refreshDisabled = false,
 }) => {
-    const { t } = useTranslation('overview');
+    const { t } = useTranslation('earthview');
+    const { t: tCelestial } = useTranslation('celestial');
+    const { t: tSat } = useTranslation('satellites');
+    const { socket } = useSocket();
     const dispatch = useDispatch();
+    const { requestRotatorForTarget, dialog: rotatorSelectionDialog } = useTargetRotatorSelectionDialog();
     const theme = useTheme();
     const isCompactHeader = useMediaQuery(theme.breakpoints.down('lg'));
     const isTightHeader = useMediaQuery(theme.breakpoints.down('md'));
     const { timezone, locale } = useUserTimeSettings();
+    const trackerInstances = useSelector((state) => state.trackerInstances?.instances || []);
+    const { trackingState, trackerViews } = useSelector((state) => state.targetSatTrack || {});
     const [quickFilterPreset, setQuickFilterPreset] = useState('all');
-    const [settingsOpen, setSettingsOpen] = useState(false);
+    const [toolbarContainer, setToolbarContainer] = useState(null);
     const [nowMs, setNowMs] = useState(() => Date.now());
+    // Pass boundaries and this timestamp are produced by the same backend
+    // snapshot, so relative Start/End labels cannot straddle a client timer tick.
+    const boundaryNowMs = resolvePassBoundaryNowMs(sceneTimestampUtc, nowMs);
     const [page, setPage] = useState(0);
     const [selectedIds, setSelectedIds] = useState([]);
+    const [rowContextMenu, setRowContextMenu] = useState(null);
+    const [transmittersDialogOpen, setTransmittersDialogOpen] = useState(false);
+    const [transmittersDialogData, setTransmittersDialogData] = useState(null);
+    const [propertiesTarget, setPropertiesTarget] = useState(null);
+    const [propertiesSaving, setPropertiesSaving] = useState(false);
+    const [propertiesError, setPropertiesError] = useState('');
+    const [vectorTarget, setVectorTarget] = useState(null);
+    const elevationHistoryByTargetKeyRef = useRef({});
     const columnVisibility = useSelector((state) => state.celestial?.passesTableColumnVisibility || {});
     const pageSize = useSelector((state) => state.celestial?.passesTablePageSize || 10);
     const sortModel = useSelector((state) => state.celestial?.passesTableSortModel || []);
     const rowSelectionModel = useMemo(() => toRowSelectionModel(selectedIds), [selectedIds]);
+    const currentlyTrackedTargetKey = useMemo(() => buildTrackingTargetKey(trackingState), [trackingState]);
 
     useEffect(() => {
-        const interval = setInterval(() => setNowMs(Date.now()), 1000);
+        const interval = setInterval(() => setNowMs(Date.now()), PROJECTION_PROGRESS_INTERVAL_MS);
         return () => clearInterval(interval);
     }, []);
+
+    const trackByTargetKey = useMemo(() => {
+        const entries = Array.isArray(tracks) ? tracks : [];
+        return entries.reduce((acc, track) => {
+            const key = String(track?.target_key || track?.targetKey || '').trim();
+            if (key) acc[key] = track;
+            return acc;
+        }, {});
+    }, [tracks]);
+
+    const monitoredByTargetKey = useMemo(() => (monitoredRows || []).reduce((acc, entry) => {
+        const key = String(entry?.targetKey || entry?.target_key || '').trim();
+        if (key) acc[key] = entry;
+        return acc;
+    }, {}), [monitoredRows]);
+
+    const elevationTrendByTargetKey = useMemo(() => {
+        const historyByTargetKey = elevationHistoryByTargetKeyRef.current;
+        const nextTrendByTargetKey = {};
+        const activeTargetKeys = new Set();
+        const entries = Array.isArray(tracks) ? tracks : [];
+
+        entries.forEach((track) => {
+            const targetKey = String(track?.target_key || track?.targetKey || '').trim();
+            if (!targetKey) return;
+            activeTargetKeys.add(targetKey);
+
+            const elevationDeg = Number(track?.sky_position?.el_deg);
+            if (!Number.isFinite(elevationDeg)) return;
+
+            const history = updateElevationHistory(historyByTargetKey, targetKey, elevationDeg);
+            nextTrendByTargetKey[targetKey] = calculateElevationTrend(history, elevationDeg);
+        });
+
+        pruneElevationHistory(historyByTargetKey, activeTargetKeys);
+        return nextTrendByTargetKey;
+    }, [tracks]);
 
     const rows = useMemo(() => (passes || []).map((pass) => {
         const eventStartMs = new Date(pass.event_start).getTime();
         const eventEndMs = new Date(pass.event_end).getTime();
-        const status = getPassStatus({ eventStartMs, eventEndMs }, nowMs);
+        const targetTypeKey = String(pass.target_type || 'mission').toLowerCase() === 'body' ? 'body' : 'mission';
+        const normalizedTargetKey = String(pass.target_key || '').trim();
+        const track = trackByTargetKey[normalizedTargetKey] || {};
+        const monitoredEntry = monitoredByTargetKey[normalizedTargetKey] || null;
+        const missionCommand = String(
+            pass.command
+            || track.command
+            || ''
+        ).trim();
+        const missionId = String(pass.mission_id || pass.missionId || track.mission_id || track.missionId || '').trim().toLowerCase();
+        const bodyId = String(pass.body_id || pass.bodyId || track.body_id || track.bodyId || '').trim().toLowerCase();
+        const targetIdentifier = targetTypeKey === 'body'
+            ? String(bodyId || pass.target_identifier || '').trim().toLowerCase()
+            : String(
+                missionCommand
+                || pass.target_identifier
+                || missionId
+                || ''
+            ).trim();
+        const rawCurrentElevationDeg = Number(track?.sky_position?.el_deg);
+        const currentElevationDeg = Number.isFinite(rawCurrentElevationDeg) ? rawCurrentElevationDeg : null;
+        const estimatedEnd = Boolean(pass.estimated_end ?? pass.estimatedEnd);
+        const estimatedStart = Boolean(pass.estimated_start ?? pass.estimatedStart);
+        const status = getCelestialPassStatus({ eventStartMs, eventEndMs, estimatedEnd }, nowMs);
+        const elevationTrend = elevationTrendByTargetKey[normalizedTargetKey] || {};
+        const peakTimeMs = new Date(pass.peak_time).getTime();
+        const timeToPeakSeconds = Number.isFinite(peakTimeMs) && peakTimeMs > nowMs
+            ? Math.floor((peakTimeMs - nowMs) / 1000)
+            : null;
         return {
             id: pass.id || `${pass.target_key || 'target'}_${pass.event_start || ''}`,
             status,
             name: pass.name || '-',
-            targetType: String(pass.target_type || 'mission').toLowerCase() === 'body' ? 'Body' : 'Mission',
+            targetType: targetTypeKey === 'body' ? tCelestial('common.body') : tCelestial('common.mission'),
+            targetTypeKey,
             targetKey: pass.target_key || '',
-            targetId:
-                String(pass.target_type || 'mission').toLowerCase() === 'body'
-                    ? (pass.body_id || '-')
-                    : (pass.command || '-'),
+            monitoredEntry,
+            targetIdentifier,
+            command: missionCommand,
+            missionId,
+            bodyId,
+            transmitters: Array.isArray(pass?.transmitters)
+                ? pass.transmitters
+                : (Array.isArray(track?.transmitters) ? track.transmitters : []),
             peakElevationDeg: Number(pass.peak_elevation_deg),
+            currentElevationDeg,
+            elevationTrend: elevationTrend.trend || null,
+            elevationRate: Number.isFinite(elevationTrend.elRate) ? elevationTrend.elRate : null,
+            timeToPeakSeconds,
             eventStart: pass.event_start,
             eventEnd: pass.event_end,
+            estimatedEnd,
+            estimatedStart,
+            projectionEnd: pass.projection_end || pass.projectionEnd || null,
+            projectionStart: pass.projection_start || pass.projectionStart || null,
             event_start: pass.event_start,
             event_end: pass.event_end,
             peak_time: pass.peak_time,
@@ -368,10 +495,10 @@ const CelestialPasses = ({
             endAzimuthDeg: Number(pass.end_azimuth_deg),
             peakAzimuthDeg: Number(pass.peak_azimuth_deg),
             cacheStatus: pass.cache || '-',
-            stale: pass.stale ? 'Yes' : 'No',
+            stale: pass.stale ? tCelestial('common.yes') : tCelestial('common.no'),
             source: pass.source || '-',
         };
-    }), [passes, nowMs]);
+    }), [passes, nowMs, trackByTargetKey, monitoredByTargetKey, elevationTrendByTargetKey, tCelestial]);
 
     const filteredRows = useMemo(() => {
         if (quickFilterPreset === 'live') {
@@ -401,11 +528,33 @@ const CelestialPasses = ({
         }
     }, [filteredRows, selectedIds]);
 
+    const lastPage = Math.max(0, Math.ceil(filteredRows.length / pageSize) - 1);
+    const paginationModel = useMemo(() => ({ pageSize, page }), [pageSize, page]);
+
+    const handlePageChange = useCallback((nextPage) => {
+        const normalizedPage = Math.max(0, Math.min(Number(nextPage) || 0, lastPage));
+        setPage(normalizedPage);
+    }, [lastPage]);
+
+    const handlePageSizeChange = useCallback((event) => {
+        const nextPageSize = Number(event?.target?.value ?? event);
+        if (!Number.isFinite(nextPageSize) || nextPageSize <= 0) return;
+        setPage(0);
+        dispatch(setCelestialPassesTablePageSize(nextPageSize));
+    }, [dispatch]);
+
+    useEffect(() => {
+        // Live celestial payloads can change the row count. Keep the current
+        // page when it still exists and clamp only after a genuine reduction.
+        setPage((currentPage) => Math.min(currentPage, lastPage));
+    }, [lastPage]);
+
     const columns = useMemo(() => [
         {
             field: 'status',
-            headerName: 'Status',
-            minWidth: 140,
+            headerName: tCelestial('passes.columns.status'),
+            width: 150,
+            minWidth: 150,
             align: 'center',
             headerAlign: 'center',
             cellClassName: 'passes-cell-status',
@@ -420,15 +569,19 @@ const CelestialPasses = ({
                         justifyContent: 'center',
                     }}
                 >
-                    <PassStatusCell status={params.value} />
+                    <PassStatusCell
+                        status={params.value}
+                        t={tCelestial}
+                        targetNumber={targetNumberByTargetKey?.[String(params.row?.targetKey || '').trim()] ?? null}
+                    />
                 </Box>
             ),
         },
         {
             field: 'name',
-            headerName: 'Name',
-            minWidth: 150,
-            flex: 1.2,
+            headerName: tCelestial('passes.columns.name'),
+            minWidth: 110,
+            flex: 0.8,
             renderCell: (params) => (
                 <Typography
                     component="span"
@@ -445,11 +598,12 @@ const CelestialPasses = ({
                 </Typography>
             ),
         },
-        { field: 'targetType', headerName: 'Type', minWidth: 90, flex: 0.8 },
+        { field: 'targetType', headerName: tCelestial('passes.columns.type'), minWidth: 90, flex: 0.8 },
         {
-            field: 'peakElevationDeg',
-            headerName: 'Peak Elevation',
-            minWidth: 125,
+            field: 'peakElevationDeg', type: 'number',
+            headerName: tCelestial('passes.columns.peak_elevation'),
+            width: 90,
+            minWidth: 90,
             valueFormatter: (value) => formatAngle(value),
             cellClassName: (params) => {
                 const value = Number(params?.value);
@@ -460,30 +614,77 @@ const CelestialPasses = ({
             },
         },
         {
+            field: 'currentElevationDeg', type: 'number',
+            headerName: tCelestial('passes.columns.current_elevation', { defaultValue: 'Current Elevation' }),
+            width: 120,
+            minWidth: 120,
+            align: 'center',
+            headerAlign: 'center',
+            sortable: false,
+            renderCell: (params) => {
+                return (
+                    <ElevationDisplay
+                        elevation={params.row?.currentElevationDeg}
+                        trend={params.row?.elevationTrend}
+                        elRate={params.row?.elevationRate}
+                        timeToMaxEl={params.row?.timeToPeakSeconds}
+                        // This is the target's current sky position, not the
+                        // elevation at the pass event, so retain it below 0°.
+                        showNegative={true}
+                        decimalPlaces={2}
+                    />
+                );
+            },
+        },
+        {
             field: 'progress',
-            headerName: 'Progress',
+            filterable: false,
+            headerName: tCelestial('passes.columns.progress'),
             minWidth: 150,
             sortable: false,
             renderCell: (params) => {
+                if (params.row?.estimatedEnd) {
+                    return <ProjectionProgress row={params.row} nowMs={nowMs} t={tCelestial} />;
+                }
                 return <ProgressFormatter row={params.row} nowMs={nowMs} />;
             },
         },
         {
             field: 'duration',
-            headerName: 'Duration',
+            headerName: tCelestial('passes.columns.duration'),
             minWidth: 100,
-            valueGetter: (_value, row) => formatDuration(row.durationSeconds),
+            valueGetter: (_value, row) => {
+                if (row.estimatedEnd) {
+                    return formatDuration(
+                        calculateProjectionRemainingSeconds(row, nowMs),
+                        tCelestial,
+                    );
+                }
+                return formatDuration(row.durationSeconds, tCelestial);
+            },
+            renderCell: (params) => params.row?.estimatedEnd ? (
+                <Tooltip title={tCelestial('passes.projection_time_remaining', {
+                    defaultValue: 'Time remaining until projection limit',
+                })}>
+                    <Typography component="span" variant="body2">
+                        {params.value}
+                    </Typography>
+                </Tooltip>
+            ) : params.value,
         },
         {
             field: 'eventStart',
-            headerName: 'Start',
-            minWidth: 180,
+            headerName: tCelestial('passes.columns.start'),
+            minWidth: 240,
             renderCell: (params) => (
-                <Box sx={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    <Typography component="span" variant="caption" sx={{ fontWeight: 700, color: 'text.primary' }}>
-                        {formatRelativeTime(params.value, nowMs)}
+                <Box sx={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', gap: 0.5, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden' }}>
+                    <Typography component="span" variant="caption" sx={{ display: 'inline-flex', alignItems: 'center', lineHeight: 1.2, fontWeight: 700, color: 'text.primary' }}>
+                        {formatRelativeTime(params.value, boundaryNowMs, tCelestial)}
                     </Typography>
-                    <Typography component="span" className="passes-time-absolute" variant="caption" sx={{ color: 'text.secondary', ml: 0.5 }}>
+                    {params.row?.estimatedStart && (
+                        <ProjectionLimitMarker title={tCelestial('passes.projection_limit')} />
+                    )}
+                    <Typography component="span" className="passes-time-absolute" variant="caption" sx={{ display: 'inline-flex', alignItems: 'center', lineHeight: 1.2, color: 'text.secondary', ml: 0.5 }}>
                         · {formatAbsoluteTime(params.value, timezone, locale)}
                     </Typography>
                 </Box>
@@ -491,27 +692,33 @@ const CelestialPasses = ({
         },
         {
             field: 'eventEnd',
-            headerName: 'End',
-            minWidth: 180,
+            headerName: tCelestial('passes.columns.end'),
+            minWidth: 230,
             renderCell: (params) => (
-                <Box sx={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    <Typography component="span" variant="caption" sx={{ fontWeight: 700, color: 'text.primary' }}>
-                        {formatRelativeTime(params.value, nowMs)}
+                <Box sx={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', gap: 0.5, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden' }}>
+                    <Typography component="span" variant="caption" sx={{ display: 'inline-flex', alignItems: 'center', lineHeight: 1.2, fontWeight: 700, color: 'text.primary' }}>
+                        {params.row?.estimatedEnd && params.row?.eventEndMs < boundaryNowMs
+                            ? tCelestial('passes.projection_expired', { defaultValue: 'Projection expired' })
+                            : formatRelativeTime(params.value, boundaryNowMs, tCelestial)}
                     </Typography>
-                    <Typography component="span" className="passes-time-absolute" variant="caption" sx={{ color: 'text.secondary', ml: 0.5 }}>
+                    {params.row?.estimatedEnd && (
+                        <ProjectionLimitMarker title={params.row?.eventEndMs < boundaryNowMs
+                            ? tCelestial('passes.projection_expired', { defaultValue: 'Projection expired' })
+                            : tCelestial('passes.projection_limit')} />
+                    )}
+                    <Typography component="span" className="passes-time-absolute" variant="caption" sx={{ display: 'inline-flex', alignItems: 'center', lineHeight: 1.2, color: 'text.secondary', ml: 0.5 }}>
                         · {formatAbsoluteTime(params.value, timezone, locale)}
                     </Typography>
                 </Box>
             ),
         },
-        { field: 'startAzimuthDeg', headerName: 'Start Azimuth', minWidth: 120, valueFormatter: (value) => formatAngle(value) },
-        { field: 'endAzimuthDeg', headerName: 'End Azimuth', minWidth: 120, valueFormatter: (value) => formatAngle(value) },
-        { field: 'peakAzimuthDeg', headerName: 'Peak Azimuth', minWidth: 120, valueFormatter: (value) => formatAngle(value) },
-        { field: 'cacheStatus', headerName: 'Cache', minWidth: 90 },
-        { field: 'stale', headerName: 'Stale', minWidth: 80 },
-        { field: 'source', headerName: 'Source', minWidth: 130 },
-        { field: 'targetId', headerName: 'Target ID', minWidth: 180 },
-    ], [nowMs, timezone, locale]);
+        { field: 'startAzimuthDeg', type: 'number', headerName: tCelestial('passes.columns.start_azimuth'), width: 90, minWidth: 90, valueFormatter: (value) => formatAngle(value) },
+        { field: 'endAzimuthDeg', type: 'number', headerName: tCelestial('passes.columns.end_azimuth'), width: 90, minWidth: 90, valueFormatter: (value) => formatAngle(value) },
+        { field: 'peakAzimuthDeg', type: 'number', headerName: tCelestial('passes.columns.peak_azimuth'), minWidth: 120, valueFormatter: (value) => formatAngle(value) },
+        { field: 'cacheStatus', headerName: tCelestial('passes.columns.cache'), width: 90, minWidth: 90 },
+        { field: 'stale', headerName: tCelestial('passes.columns.stale'), width: 80, minWidth: 80 },
+        { field: 'source', headerName: tCelestial('passes.columns.source'), width: 110, minWidth: 110 },
+    ], [boundaryNowMs, nowMs, timezone, locale, targetNumberByTargetKey, tCelestial]);
 
     const handleQuickPreset = useCallback((preset) => {
         setQuickFilterPreset(preset);
@@ -571,8 +778,339 @@ const CelestialPasses = ({
         return classes.join(' ');
     };
 
+    const copyTextToClipboard = useCallback(async (text) => {
+        if (navigator?.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+            return;
+        }
+        const textArea = document.createElement('textarea');
+        textArea.value = text;
+        textArea.setAttribute('readonly', '');
+        textArea.style.position = 'absolute';
+        textArea.style.left = '-9999px';
+        document.body.appendChild(textArea);
+        textArea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textArea);
+    }, []);
+
+    const openPropertiesDialog = useCallback((row) => {
+        const monitoredEntry = row?.monitoredEntry;
+        if (!monitoredEntry?.id) return;
+        setPropertiesError('');
+        setPropertiesTarget({
+            ...monitoredEntry,
+            projectionPastHours: Number(monitoredEntry.projectionPastHours ?? 1),
+            projectionFutureHours: Number(monitoredEntry.projectionFutureHours ?? 24),
+            projectionStepMinutes: Number(monitoredEntry.projectionStepMinutes ?? 60),
+        });
+    }, []);
+
+    const saveProperties = useCallback(async () => {
+        if (!socket || !propertiesTarget) return;
+        const name = String(propertiesTarget.displayName || '').trim();
+        const identifier = propertiesTarget.targetType === 'body'
+            ? String(propertiesTarget.bodyId || '').trim()
+            : String(propertiesTarget.command || '').trim();
+        if (!name || !identifier) {
+            setPropertiesError(tCelestial('admin.targets.errors.name_identifier_required'));
+            return;
+        }
+        setPropertiesSaving(true);
+        setPropertiesError('');
+        try {
+            await dispatch(updateMonitoredCelestial({
+                socket,
+                entry: propertiesTarget,
+            })).unwrap();
+            await dispatch(refreshMonitoredCelestialNow({
+                socket,
+                ids: [propertiesTarget.id],
+            })).unwrap();
+            await dispatch(fetchMonitoredCelestial({ socket })).unwrap();
+            setPropertiesTarget(null);
+        } catch (error) {
+            setPropertiesError(error?.message || error?.error || tCelestial('errors.unknown_error'));
+        } finally {
+            setPropertiesSaving(false);
+        }
+    }, [dispatch, propertiesTarget, socket, tCelestial]);
+
+    const openVectorDialog = useCallback((row) => {
+        const monitoredEntry = row?.monitoredEntry || {};
+        if (!row?.targetKey) return;
+        setVectorTarget({
+            ...monitoredEntry,
+            id: monitoredEntry.id || null,
+            targetKey: row.targetKey,
+            targetType: row.targetTypeKey,
+            displayName: row.name,
+            command: row.command,
+            bodyId: row.bodyId,
+            projectionPastHours: Number(monitoredEntry.projectionPastHours ?? 1),
+            projectionFutureHours: Number(monitoredEntry.projectionFutureHours ?? 24),
+            projectionStepMinutes: Number(monitoredEntry.projectionStepMinutes ?? 60),
+        });
+    }, []);
+
+    const refreshVectorTarget = useCallback(async (id) => {
+        if (!socket || !id) return;
+        await dispatch(refreshMonitoredCelestialNow({ socket, ids: [id] })).unwrap();
+        await dispatch(fetchMonitoredCelestial({ socket })).unwrap();
+    }, [dispatch, socket]);
+
+    const handleCloseRowContextMenu = useCallback(() => {
+        setRowContextMenu(null);
+    }, []);
+
+    const handleSuppressNativeContextMenu = useCallback((event) => {
+        event.preventDefault();
+        if (typeof event.stopPropagation === 'function') {
+            event.stopPropagation();
+        }
+        setRowContextMenu(null);
+    }, []);
+
+    // Bind context-menu directly on rows for stable behavior across browsers.
+    const handleRowContextMenu = useCallback((event) => {
+        const rowId = event.currentTarget?.getAttribute?.('data-id');
+        if (!rowId) return;
+        const row = filteredRows.find((entry) => String(entry?.id) === String(rowId));
+        if (!row) return;
+        event.preventDefault();
+        event.stopPropagation();
+        // Match earth-view behavior: a second right-click closes the open menu.
+        if (rowContextMenu) {
+            setRowContextMenu(null);
+            return;
+        }
+        setSelectedIds([row.id]);
+        if (row?.targetKey && onTargetSelected) {
+            onTargetSelected(row.targetKey);
+        }
+        setRowContextMenu({
+            mouseX: event.clientX + 2,
+            mouseY: event.clientY - 6,
+            row,
+        });
+    }, [filteredRows, onTargetSelected, rowContextMenu]);
+
+    const handleRowMenuAction = useCallback(async (action) => {
+        const row = rowContextMenu?.row;
+        if (!row) return;
+        try {
+            if (action === 'set-target') {
+                const targetType = row.targetTypeKey === 'body' ? 'body' : 'mission';
+                const missionCommand = String(row.command || row.targetIdentifier || '').trim();
+                const missionId = String(row.missionId || '').trim().toLowerCase();
+                const bodyId = String(row.bodyId || row.targetIdentifier || '').trim().toLowerCase();
+                const isTargetable = targetType === 'body' ? Boolean(bodyId) : Boolean(missionCommand);
+                if (!socket || !isTargetable) {
+                    return;
+                }
+                const selectedAssignment = await requestRotatorForTarget(row.name || row.targetIdentifier || row.targetKey);
+                if (!selectedAssignment) {
+                    return;
+                }
+                const assignmentAction = String(selectedAssignment?.action || 'retarget_current_slot');
+                const isCreateNewSlot = assignmentAction === 'create_new_slot';
+                const trackerId = String(selectedAssignment?.trackerId || '');
+                const rotatorId = String(selectedAssignment?.rotatorId || 'none');
+                const assignmentRigId = String(selectedAssignment?.rigId || 'none');
+                if (!trackerId) {
+                    return;
+                }
+                const selectedTrackerInstance = trackerInstances.find(
+                    (instance) => String(instance?.tracker_id || '') === trackerId
+                );
+                const selectedTrackerView = trackerViews?.[trackerId] || {};
+                const selectedTrackerState = selectedTrackerView?.trackingState || selectedTrackerInstance?.tracking_state || {};
+                const nextRigId = isCreateNewSlot
+                    ? assignmentRigId
+                    : String(
+                        selectedTrackerView?.selectedRadioRig
+                        ?? selectedTrackerState?.rig_id
+                        ?? assignmentRigId
+                        ?? 'none'
+                    );
+                const nextRotatorId = isCreateNewSlot ? 'none' : rotatorId;
+                const nextTransmitterId = isCreateNewSlot
+                    ? 'none'
+                    : String(selectedTrackerState?.transmitter_id || 'none');
+
+                dispatch(setTrackerId(trackerId));
+                dispatch(setRotator({ value: nextRotatorId, trackerId }));
+
+                const targetPatch = replaceCelestialTargetKey(targetType === 'body'
+                    ? {
+                        target_type: 'body',
+                        target_name: row.name || bodyId,
+                        body_id: bodyId,
+                        mission_id: null,
+                        command: null,
+                    }
+                    : {
+                        target_type: 'mission',
+                        target_name: row.name || missionCommand,
+                        mission_id: missionId || null,
+                        command: missionCommand,
+                        body_id: null,
+                    }, row.targetKey);
+
+                const newTrackingState = isCreateNewSlot
+                    ? {
+                        tracker_id: trackerId,
+                        ...targetPatch,
+                        norad_id: null,
+                        group_id: null,
+                        rig_id: nextRigId,
+                        rotator_id: nextRotatorId,
+                        transmitter_id: 'none',
+                        rig_state: 'disconnected',
+                        rotator_state: 'disconnected',
+                        rig_vfo: 'none',
+                        vfo1: 'uplink',
+                        vfo2: 'downlink',
+                    }
+                    : {
+                        ...selectedTrackerState,
+                        tracker_id: trackerId,
+                        ...targetPatch,
+                        norad_id: null,
+                        group_id: null,
+                        rig_id: nextRigId,
+                        rotator_id: nextRotatorId,
+                        transmitter_id: nextTransmitterId,
+                    };
+
+                await dispatch(setTrackingStateInBackend({ socket, data: newTrackingState })).unwrap();
+                return;
+            }
+            if (action === 'edit-transmitters') {
+                setTransmittersDialogData({
+                    name: row.name || row.targetIdentifier || row.targetKey || '',
+                    target_key: row.targetKey || '',
+                    transmitters: Array.isArray(row.transmitters) ? row.transmitters : [],
+                });
+                setTransmittersDialogOpen(true);
+                return;
+            }
+            if (action === 'edit-properties') {
+                openPropertiesDialog(row);
+                return;
+            }
+            if (action === 'vector-details') {
+                openVectorDialog(row);
+                return;
+            }
+            if (action === 'copy-identifier') {
+                await copyTextToClipboard(row.targetIdentifier || '-');
+                return;
+            }
+            if (action === 'copy-target-key') {
+                await copyTextToClipboard(row.targetKey || '-');
+                return;
+            }
+            if (action === 'copy-summary') {
+                const summary = [
+                    row.name || '-',
+                    row.targetTypeKey === 'body'
+                        ? `${tCelestial('common.body')} ${row.targetIdentifier || '-'}`
+                        : `${tCelestial('common.mission')} ${row.targetIdentifier || '-'}`,
+                    `${tCelestial('passes.summary.start')} ${row.eventStart || '-'}`,
+                    `${tCelestial('passes.summary.end')} ${row.eventEnd || '-'}`,
+                ].join(' | ');
+                await copyTextToClipboard(summary);
+            }
+        } catch (error) {
+            toast.error(`${t('satellite_info.failed_tracking')}: ${error?.message || error?.error || tCelestial('errors.unknown_error')}`);
+        } finally {
+            setRowContextMenu(null);
+        }
+    }, [
+        copyTextToClipboard,
+        dispatch,
+        onTargetSelected,
+        openPropertiesDialog,
+        openVectorDialog,
+        requestRotatorForTarget,
+        rowContextMenu?.row,
+        socket,
+        t,
+        tCelestial,
+        trackerInstances,
+        trackerViews,
+    ]);
+
+    const rowContextMenuItems = useMemo(() => {
+        const row = rowContextMenu?.row;
+        if (!row) return [];
+        const targetType = row.targetTypeKey === 'body' ? 'body' : 'mission';
+        const missionCommand = String(row.command || row.targetIdentifier || '').trim();
+        const bodyId = String(row.bodyId || row.targetIdentifier || '').trim().toLowerCase();
+        const isTargetable = targetType === 'body' ? Boolean(bodyId) : Boolean(missionCommand);
+        const isCurrentlyTargeted = Boolean(row.targetKey) && String(row.targetKey).trim() === currentlyTrackedTargetKey;
+        return [
+            {
+                key: 'set-target',
+                label: t('satellites_table.context_menu.set_as_target'),
+                icon: <MyLocationOutlinedIcon />,
+                opensDialog: true,
+                disabled: !socket || !isTargetable || isCurrentlyTargeted,
+                onClick: () => handleRowMenuAction('set-target'),
+            },
+            {
+                key: 'edit-properties',
+                label: tCelestial('admin.targets.actions.edit_properties', { defaultValue: 'Edit properties' }),
+                icon: <EditOutlinedIcon />,
+                opensDialog: true,
+                disabled: !socket || !row?.monitoredEntry?.id,
+                onClick: () => handleRowMenuAction('edit-properties'),
+            },
+            {
+                key: 'edit-transmitters',
+                label: t('satellites_table.context_menu.edit_transmitters'),
+                icon: <CellTowerOutlinedIcon />,
+                opensDialog: true,
+                disabled: !row?.targetKey,
+                onClick: () => handleRowMenuAction('edit-transmitters'),
+            },
+            {
+                key: 'vector-details',
+                label: tCelestial('admin.targets.actions.vector_details'),
+                icon: <TimelineOutlinedIcon />,
+                opensDialog: true,
+                disabled: !socket || !row?.targetKey,
+                onClick: () => handleRowMenuAction('vector-details'),
+            },
+            { type: 'divider', key: 'divider-copy' },
+            {
+                key: 'copy-identifier',
+                label: row.targetTypeKey === 'body'
+                    ? tCelestial('context.copy_body_id')
+                    : tCelestial('context.copy_mission_command'),
+                icon: <ContentCopyOutlinedIcon />,
+                onClick: () => handleRowMenuAction('copy-identifier'),
+            },
+            {
+                key: 'copy-target-key',
+                label: tCelestial('context.copy_target_key'),
+                icon: <KeyOutlinedIcon />,
+                onClick: () => handleRowMenuAction('copy-target-key'),
+            },
+            {
+                key: 'copy-summary',
+                label: tCelestial('context.copy_pass_summary'),
+                icon: <SummarizeOutlinedIcon />,
+                onClick: () => handleRowMenuAction('copy-summary'),
+            },
+        ];
+    }, [currentlyTrackedTargetKey, handleRowMenuAction, rowContextMenu?.row, socket, t, tCelestial]);
+
     return (
-        <Box sx={{ height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+        <>
+            {rotatorSelectionDialog}
+            <Box sx={{ height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
             <TitleBar
                 className={getClassNamesBasedOnGridEditing(gridEditable, ['window-title-bar'])}
                 sx={islandTitleBarCompactSx}
@@ -580,75 +1118,69 @@ const CelestialPasses = ({
                 <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', height: '100%' }}>
                     <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0, flex: 1 }}>
                         <Typography variant="subtitle2" sx={{ fontWeight: 700, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {t('celestial.passes_title', { defaultValue: 'Celestial Passes' })}
+                            {tCelestial('passes.title')}
                         </Typography>
                         <Typography variant="caption" sx={{ color: 'text.secondary', whiteSpace: 'nowrap' }}>
                             ({rows.length} {rows.length === 1
-                                ? t('celestial.pass_label', { defaultValue: 'pass' })
-                                : t('celestial.passes_label', { defaultValue: 'passes' })})
+                                ? tCelestial('passes.count_label_single')
+                                : tCelestial('passes.count_label_plural')})
                         </Typography>
                     </Box>
                     <Box sx={{ display: 'flex', gap: 0.5, alignItems: 'center' }}>
-                        <Tooltip title="All passes (Alt+1)">
+                        <Tooltip title={tCelestial('passes.quick_filters.all_tooltip')}>
                             <span>
                                 <Button
                                     size="small"
                                     variant={quickFilterPreset === 'all' ? 'contained' : 'outlined'}
                                     onClick={() => handleQuickPreset('all')}
                                     sx={quickFilterButtonSx}
-                                    aria-label="All passes"
+                                    aria-label={tCelestial('passes.quick_filters.all_aria')}
                                 >
-                                    {useIconQuickFilters ? <DoneAllIcon sx={{ fontSize: isTightHeader ? '0.82rem' : '0.9rem' }} /> : 'All'}
+                                    {useIconQuickFilters ? <DoneAllIcon sx={{ fontSize: isTightHeader ? '0.82rem' : '0.9rem' }} /> : tCelestial('passes.quick_filters.all_short')}
                                 </Button>
                             </span>
                         </Tooltip>
-                        <Tooltip title="Live passes (Alt+2)">
+                        <Tooltip title={tCelestial('passes.quick_filters.live_tooltip')}>
                             <span>
                                 <Button
                                     size="small"
                                     variant={quickFilterPreset === 'live' ? 'contained' : 'outlined'}
                                     onClick={() => handleQuickPreset('live')}
                                     sx={quickFilterButtonSx}
-                                    aria-label="Live passes"
+                                    aria-label={tCelestial('passes.quick_filters.live_aria')}
                                 >
-                                    {useIconQuickFilters ? <RadioButtonCheckedIcon sx={{ fontSize: isTightHeader ? '0.82rem' : '0.9rem' }} /> : 'Live'}
+                                    {useIconQuickFilters ? <RadioButtonCheckedIcon sx={{ fontSize: isTightHeader ? '0.82rem' : '0.9rem' }} /> : tCelestial('passes.quick_filters.live_short')}
                                 </Button>
                             </span>
                         </Tooltip>
-                        <Tooltip title="Live or next 30 minutes (Alt+3)">
+                        <Tooltip title={tCelestial('passes.quick_filters.next_30_tooltip')}>
                             <span>
                                 <Button
                                     size="small"
                                     variant={quickFilterPreset === 'next30' ? 'contained' : 'outlined'}
                                     onClick={() => handleQuickPreset('next30')}
                                     sx={quickFilterButtonSx}
-                                    aria-label="Next 30 minutes"
+                                    aria-label={tCelestial('passes.quick_filters.next_30_aria')}
                                 >
-                                    {useIconQuickFilters ? <AccessTimeFilledIcon sx={{ fontSize: isTightHeader ? '0.82rem' : '0.9rem' }} /> : 'Next 30m'}
+                                    {useIconQuickFilters ? <AccessTimeFilledIcon sx={{ fontSize: isTightHeader ? '0.82rem' : '0.9rem' }} /> : tCelestial('passes.quick_filters.next_30_short')}
                                 </Button>
                             </span>
                         </Tooltip>
-                        <Tooltip title="Highest elevation first (Alt+4)">
+                        <Tooltip title={tCelestial('passes.quick_filters.highest_elevation_tooltip')}>
                             <span>
                                 <Button
                                     size="small"
                                     variant={quickFilterPreset === 'highEl' ? 'contained' : 'outlined'}
                                     onClick={() => handleQuickPreset('highEl')}
                                     sx={quickFilterButtonSx}
-                                    aria-label="Highest elevation first"
+                                    aria-label={tCelestial('passes.quick_filters.highest_elevation_aria')}
                                 >
-                                    {useIconQuickFilters ? <ArrowUpwardRoundedIcon sx={{ fontSize: isTightHeader ? '0.82rem' : '0.9rem' }} /> : 'High El'}
+                                    {useIconQuickFilters ? <ArrowUpwardRoundedIcon sx={{ fontSize: isTightHeader ? '0.82rem' : '0.9rem' }} /> : tCelestial('passes.quick_filters.high_el_short')}
                                 </Button>
                             </span>
                         </Tooltip>
-                        <Tooltip title="Table settings">
-                            <span>
-                                <IconButton size="small" onClick={() => setSettingsOpen(true)} sx={titleIconButtonSx}>
-                                    <SettingsIcon fontSize="small" />
-                                </IconButton>
-                            </span>
-                        </Tooltip>
-                        <Tooltip title="Refresh passes">
+                        <Box ref={setToolbarContainer} />
+                        <Tooltip title={tCelestial('passes.refresh')}>
                             <span>
                                 <IconButton
                                     size="small"
@@ -665,16 +1197,26 @@ const CelestialPasses = ({
             </TitleBar>
             <Box sx={{ flex: 1, minHeight: 0 }}>
                 <StyledDataGrid
+                    showToolbar
+                    slots={{ toolbar: GridTableToolbar }}
                     rows={filteredRows}
                     columns={columns}
                     loading={loading}
+                    slotProps={{
+                        toolbar: { container: toolbarContainer },
+                        row: {
+                            onContextMenu: handleRowContextMenu,
+                        },
+                        basePagination: {
+                            ActionsComponent: GridPaginationActions,
+                            // Live row replacements should only clamp the page when it no longer exists.
+                            onPageChange: (_event, nextPage) => handlePageChange(nextPage),
+                            onRowsPerPageChange: handlePageSizeChange,
+                        },
+                    }}
                     disableMultipleRowSelection
                     pageSizeOptions={[5, 10, 15, 20, 25]}
-                    paginationModel={{ pageSize, page }}
-                    onPaginationModelChange={(model) => {
-                        setPage(model.page);
-                        dispatch(setCelestialPassesTablePageSize(model.pageSize));
-                    }}
+                    paginationModel={paginationModel}
                     rowSelectionModel={rowSelectionModel}
                     onRowSelectionModelChange={(model) => {
                         const ids = toSelectedIds(model);
@@ -693,6 +1235,7 @@ const CelestialPasses = ({
                     getRowClassName={getRowClassName}
                     density="compact"
                     sx={{
+                        ...compactGridFooterSx,
                         border: 0,
                         marginTop: 0,
                         [`& .${gridClasses.cell}:focus, & .${gridClasses.cell}:focus-within`]: {
@@ -706,15 +1249,59 @@ const CelestialPasses = ({
                             fontStyle: 'italic',
                             color: 'text.secondary',
                         },
-                        '& .MuiDataGrid-selectedRowCount': {
-                            visibility: 'hidden',
-                            position: 'absolute',
-                        },
                     }}
                 />
             </Box>
-            <PassesTableSettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} />
-        </Box>
+            <CelestialContextMenu
+                open={Boolean(rowContextMenu)}
+                onClose={handleCloseRowContextMenu}
+                onSuppressNativeContextMenu={handleSuppressNativeContextMenu}
+                anchorPosition={
+                    rowContextMenu
+                        ? { top: rowContextMenu.mouseY, left: rowContextMenu.mouseX }
+                        : undefined
+                }
+                title={rowContextMenu?.row?.name || '-'}
+                targetType={rowContextMenu?.row?.targetTypeKey || 'mission'}
+                targetIdentifier={rowContextMenu?.row?.targetIdentifier || '-'}
+                items={rowContextMenuItems}
+            />
+            <TransmittersDialog
+                open={transmittersDialogOpen}
+                onClose={() => setTransmittersDialogOpen(false)}
+                title={tSat('satellite_database.edit_transmitters_title', {
+                    name: transmittersDialogData?.name || rowContextMenu?.row?.name || '',
+                })}
+                satelliteData={transmittersDialogData}
+                variant="paper"
+                widthOffsetPx={20}
+            />
+            <CelestialEditDialog
+                target={propertiesTarget}
+                saving={propertiesSaving}
+                error={propertiesError}
+                onChange={(field, value) => {
+                    setPropertiesTarget((current) => (
+                        current ? { ...current, [field]: value } : current
+                    ));
+                }}
+                onClose={() => {
+                    setPropertiesTarget(null);
+                    setPropertiesError('');
+                }}
+                onSave={saveProperties}
+            />
+            <VectorCoverageDialog
+                open={Boolean(vectorTarget)}
+                target={vectorTarget}
+                socket={socket}
+                timezone={timezone}
+                locale={locale}
+                onClose={() => setVectorTarget(null)}
+                onRefresh={vectorTarget?.id ? refreshVectorTarget : null}
+            />
+            </Box>
+        </>
     );
 };
 

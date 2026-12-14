@@ -25,6 +25,7 @@ import numpy as np
 from scipy import signal
 
 from common.audio_queue_config import get_audio_queue_config
+from demodulators.dsp import Mixer
 from vfos.state import VFOManager
 
 logger = logging.getLogger("fm-stereo-demodulator")
@@ -37,7 +38,7 @@ class FMStereoDemodulator(threading.Thread):
     This demodulator:
     1. Reads IQ samples from iq_queue (a subscriber queue from IQBroadcaster)
     2. Translates frequency based on VFO center frequency
-    3. Decimates to appropriate bandwidth (preserving full MPX signal up to 53 kHz)
+    3. Filters to the selected VFO bandwidth and decimates
     4. Demodulates FM using phase differentiation
     5. Decodes stereo multiplex (MPX) signal:
        - Extracts L+R (mono sum) at baseband
@@ -74,6 +75,7 @@ class FMStereoDemodulator(threading.Thread):
 
         # Processing state
         self.last_sample = 0 + 0j
+        self.mixer = Mixer()
         self.sdr_sample_rate = None
         self.current_center_freq = None
         self.current_bandwidth = None
@@ -177,10 +179,12 @@ class FMStereoDemodulator(threading.Thread):
     def _design_decimation_filter(self, sdr_rate, bandwidth):
         """Design cascaded decimation filters for efficient multi-stage decimation.
 
-        For FM stereo, we need to preserve the full MPX signal up to 53 kHz:
+        Full stereo decoding needs the MPX signal up to 53 kHz:
         - L+R: 0-15 kHz (baseband)
         - Pilot: 19 kHz
         - L-R: 23-53 kHz (38 kHz ± 15 kHz DSB-SC)
+
+        Narrow VFO settings deliberately sacrifice stereo content for selectivity.
 
         Uses cascaded low-order (4th) IIR filters to avoid numerical instability
         while providing good anti-aliasing at high decimation ratios.
@@ -191,8 +195,8 @@ class FMStereoDemodulator(threading.Thread):
         total_decimation = int(sdr_rate / target_rate)
         total_decimation = max(1, total_decimation)
 
-        # For stereo, ensure we preserve at least 60 kHz bandwidth
-        min_bandwidth = 60e3
+        # Honor narrow VFO settings even when they remove the stereo multiplex.
+        min_bandwidth = 3e3
         effective_bandwidth = max(bandwidth, min_bandwidth)
 
         # For high decimation ratios, use 2-stage cascaded decimation
@@ -203,7 +207,8 @@ class FMStereoDemodulator(threading.Thread):
             # Single stage for low decimation
             nyquist = sdr_rate / 2.0
             cutoff = effective_bandwidth / 2.0
-            normalized_cutoff = min(0.4, max(0.01, cutoff / nyquist))
+            # A normalized lower bound would widen a 3 kHz channel at high SDR rates.
+            normalized_cutoff = min(0.4, cutoff / nyquist)
             b, a = signal.butter(4, normalized_cutoff, btype="low")
             stages.append(((b, a), total_decimation))
         else:
@@ -222,15 +227,17 @@ class FMStereoDemodulator(threading.Thread):
             if stage2_decimation > 1:
                 rate_after_stage1 = sdr_rate / stage1_decimation
                 nyquist2 = rate_after_stage1 / 2.0
-                # Final cutoff preserves stereo bandwidth
+                # Apply the selected channel width after the first decimation stage.
                 cutoff2 = min(
                     effective_bandwidth / 2.0, (rate_after_stage1 / stage2_decimation) * 0.4
                 )
-                normalized_cutoff2 = min(0.4, max(0.01, cutoff2 / nyquist2))
+                normalized_cutoff2 = min(0.4, cutoff2 / nyquist2)
                 b2, a2 = signal.butter(4, normalized_cutoff2, btype="low")
                 stages.append(((b2, a2), stage2_decimation))
 
-        return stages, total_decimation
+        # The stages multiply to less than total_decimation when it is not a multiple
+        # of 5 (12 at 2.4 MS/s gives 5 x 2), so report what they actually do.
+        return stages, int(np.prod([factor for _, factor in stages]))
 
     def _design_audio_filters(self, intermediate_rate):
         """Design audio low-pass filters for L and R channels.
@@ -300,13 +307,8 @@ class FMStereoDemodulator(threading.Thread):
 
     def _frequency_translate(self, samples, offset_freq, sample_rate):
         """Translate frequency by offset (shift signal in frequency domain)."""
-        if offset_freq == 0:
-            return samples
-
-        # Generate complex exponential for frequency shift
-        t = np.arange(len(samples)) / sample_rate
-        shift = np.exp(-2j * np.pi * offset_freq * t)
-        return samples * shift
+        # The mixer keeps its phase continuous across chunks and retunes.
+        return self.mixer.shift(samples, -offset_freq, sample_rate)
 
     def _fm_demodulate(self, samples):
         """

@@ -12,7 +12,7 @@ Features:
 - Real-time progress updates via Queue
 - Process status tracking (running, completed, failed, stopped)
 - Graceful termination with timeout
-- In-memory storage only (no persistence)
+- In-memory task tracking with persisted orbital sync end-state snapshots
 - No shell command injection vulnerabilities
 
 Usage Example (Python):
@@ -62,14 +62,30 @@ import traceback
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from queue import Empty
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from common.logger import logger
+from common.satdump import (
+    resolve_satdump_bundle,
+    resolve_satdump_output_dir,
+    resolve_satdump_recording_bundle,
+)
+from db import AsyncSessionLocal
 from handlers.entities.filebrowser import emit_file_browser_state
-from hardware.soapysdrbrowser import update_discovered_servers
+from hardware.soapysdrbrowser import DISCOVERY_SEARCH_SECONDS, update_discovered_servers
+from observations.bundle import add_bundle_processing_task, finish_bundle_processing_task
+from server.schedulerstate import get_orbital_sync_next_run_time
+from tasks.waterfallgenerator import generate_waterfall_task
+from tlesync.persist import is_terminal_orbital_sync_state, save_orbital_sync_state
 from tlesync.state import sync_state_manager
 from tracker.runner import get_all_tracker_managers
+
+WORKER_EXIT_TIMEOUT_SECONDS = 5.0
+WORKER_TERMINATE_TIMEOUT_SECONDS = 2.0
+WORKER_KILL_TIMEOUT_SECONDS = 1.0
+PROCESS_POLL_INTERVAL_SECONDS = 0.05
 
 
 class TaskStatus(Enum):
@@ -109,6 +125,28 @@ class TaskInfo:
     error_lines: List[str] = field(default_factory=list)
     queue: Optional[mp.Queue] = None
     tracker_notified: bool = False
+    # A result can arrive before interpreter/thread cleanup finishes in the child.
+    reported_status: Optional[TaskStatus] = None
+    result_received_at: Optional[float] = None
+    stop_requested: bool = False
+    observation_bundle: Optional[Path] = None
+    bundle_finalized: bool = False
+    termination_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+
+
+def _is_soapysdr_task(task_name: str, func_name: str) -> bool:
+    normalized_name = str(task_name or "").strip().lower()
+    normalized_func_name = str(func_name or "").strip().lower()
+    return "soapysdr" in normalized_name or "soapysdr" in normalized_func_name
+
+
+def _is_orbital_sync_task(task_name: str, func_name: str) -> bool:
+    normalized_name = str(task_name or "").strip().lower()
+    normalized_func_name = str(func_name or "").strip().lower()
+    patterns = ("orbital_sync", "orbital data sync", "tle_sync", "tle sync")
+    return any(
+        pattern in normalized_name or pattern in normalized_func_name for pattern in patterns
+    )
 
 
 def _task_wrapper(func: Callable, args: Tuple, kwargs: Dict, queue: mp.Queue):
@@ -148,7 +186,7 @@ class BackgroundTaskManager:
     - Socket.IO event emission for UI updates
     - Task cancellation support
     - Automatic cleanup on completion
-    - In-memory task tracking (no persistence)
+    - In-memory task tracking (orbital sync end state persisted separately)
     """
 
     def __init__(self, socketio):
@@ -161,7 +199,21 @@ class BackgroundTaskManager:
         self.sio = socketio
         self.tasks: Dict[str, TaskInfo] = {}
         self._monitor_tasks: Dict[str, asyncio.Task] = {}
+        self._shutting_down = False
         logger.info("BackgroundTaskManager (multiprocessing) initialized")
+
+    async def _persist_orbital_sync_state(self, state: Dict[str, Any]) -> None:
+        """
+        Persist terminal orbital sync snapshots for post-restart UI hydration.
+
+        Only terminal snapshots are persisted to avoid frequent writes while a
+        sync is still in progress.
+        """
+        try:
+            async with AsyncSessionLocal() as dbsession:
+                await save_orbital_sync_state(dbsession, state)
+        except Exception:
+            logger.exception("Failed to persist orbital sync state snapshot")
 
     async def start_task(
         self,
@@ -170,6 +222,7 @@ class BackgroundTaskManager:
         kwargs: Optional[Dict[str, Any]] = None,
         name: Optional[str] = None,
         task_id: Optional[str] = None,
+        observation_bundle: Optional[str] = None,
     ) -> str:
         """
         Start a new background task.
@@ -180,6 +233,7 @@ class BackgroundTaskManager:
             kwargs: Keyword arguments for the function
             name: Human-readable task name (defaults to function name)
             task_id: Optional task ID (generated if not provided)
+            observation_bundle: Owner of an observation's processing task
 
         Returns:
             Task ID string
@@ -188,6 +242,9 @@ class BackgroundTaskManager:
             RuntimeError: If task fails to start
             ValueError: If a singleton task is already running
         """
+        if self._shutting_down:
+            raise RuntimeError("Background task manager is shutting down")
+
         if task_id is None:
             task_id = str(uuid.uuid4())
 
@@ -196,6 +253,15 @@ class BackgroundTaskManager:
 
         if kwargs is None:
             kwargs = {}
+
+        # Discovery and refresh share the same server snapshot. Multiple clients
+        # must not launch competing workers even if each disables its own button.
+        if _is_soapysdr_task(name, func.__name__):
+            if any(
+                task.status == TaskStatus.RUNNING and _is_soapysdr_task(task.name, task.func_name)
+                for task in self.tasks.values()
+            ):
+                raise ValueError("A SoapySDR discovery task is already running")
 
         # Check for singleton tasks (tasks that should not run concurrently with themselves)
         # Orbital sync is a singleton task because it modifies shared database state.
@@ -224,7 +290,43 @@ class BackgroundTaskManager:
 
         logger.info(f"Starting background task '{name}' (ID: {task_id}): {func.__name__}")
 
+        bundle_dir = None
+        process = None
         try:
+            bundle_owner = observation_bundle or kwargs.get("observation_bundle")
+            if func.__name__ == "satdump_process_recording" and not bundle_owner:
+                backend_dir = Path(__file__).resolve().parents[1]
+                source, inferred_bundle = resolve_satdump_recording_bundle(args[0], backend_dir)
+                if inferred_bundle:
+                    # Manual jobs inherit storage and lifecycle tracking from their IQ source.
+                    # Validate the requested product path before moving it into that bundle.
+                    shared_output = resolve_satdump_output_dir(args[1], backend_dir)
+                    relative_output = shared_output.relative_to(
+                        (backend_dir / "data" / "decoded").resolve()
+                    )
+                    output = inferred_bundle / "decoded" / relative_output
+                    args = (str(source), str(output), *args[2:])
+                    bundle_owner = str(inferred_bundle)
+                    kwargs = {**kwargs, "observation_bundle": bundle_owner}
+            if bundle_owner:
+                backend_dir = Path(__file__).resolve().parents[1]
+                bundle_dir = resolve_satdump_bundle(bundle_owner, backend_dir)
+                source = Path(args[0]).resolve()
+                source.relative_to(bundle_dir / "recordings")
+                if func.__name__ == "satdump_process_recording":
+                    output = resolve_satdump_output_dir(args[1], backend_dir, bundle_dir)
+                    pipeline = args[2]
+                elif func is generate_waterfall_task:
+                    output = source.with_suffix(".png")
+                    pipeline = "waterfall"
+                else:
+                    raise ValueError("Unsupported observation processing task")
+                add_bundle_processing_task(bundle_dir, task_id, str(source), str(output), pipeline)
+
+            # Nothing else prunes the registry, so a long-running server would
+            # keep every finished task and its captured output indefinitely.
+            self.cleanup_finished_tasks()
+
             # Create inter-process queue for communication
             queue: mp.Queue = mp.Queue()
 
@@ -245,6 +347,7 @@ class BackgroundTaskManager:
                 process=process,
                 pid=process.pid,
                 queue=queue,
+                observation_bundle=bundle_dir,
             )
 
             self.tasks[task_id] = task_info
@@ -262,6 +365,22 @@ class BackgroundTaskManager:
                 },
             )
 
+            if _is_soapysdr_task(name, func.__name__):
+                # Publish discovery lifecycle events for hardware-page notifications.
+                await self.sio.emit(
+                    "soapysdr:discovery_started",
+                    {
+                        "task_id": task_id,
+                        "name": name,
+                        "duration": DISCOVERY_SEARCH_SECONDS,
+                    },
+                )
+
+            # Socket.IO notifications above can yield to shutdown. That path
+            # already owns the registered process and must not gain a late monitor.
+            if self._shutting_down:
+                return task_id
+
             # Start monitoring in background
             monitor_task = asyncio.create_task(self._monitor_task(task_id))
             self._monitor_tasks[task_id] = monitor_task
@@ -270,12 +389,37 @@ class BackgroundTaskManager:
             return task_id
 
         except Exception as e:
+            # A notification failure after launch must not release protection
+            # while a worker can still write into the bundle.
+            if bundle_dir and process is not None and process.is_alive() and task_id in self.tasks:
+                await self._terminate_process(self.tasks[task_id], WORKER_TERMINATE_TIMEOUT_SECONDS)
+            if bundle_dir and (process is None or not process.is_alive()):
+                finish_bundle_processing_task(bundle_dir, task_id, "failed", str(e))
             logger.error(f"Failed to start background task '{name}': {e}")
             await self.sio.emit(
                 "background_task:error",
                 {"task_id": task_id, "name": name, "error": str(e)},
             )
             raise RuntimeError(f"Failed to start task: {e}")
+
+    async def _finish_bundle_processing(self, task_info: TaskInfo) -> None:
+        """Publish terminal storage state only after the worker has exited."""
+        if not task_info.observation_bundle or task_info.bundle_finalized:
+            return
+        if task_info.process and task_info.process.is_alive():
+            return
+        finish_bundle_processing_task(
+            task_info.observation_bundle,
+            task_info.task_id,
+            task_info.status.value,
+            "\n".join(task_info.error_lines[-5:]) or None,
+        )
+        task_info.bundle_finalized = True
+        await emit_file_browser_state(
+            self.sio,
+            {"action": "observation-bundle-finalized", "task_id": task_info.task_id},
+            logger,
+        )
 
     async def _monitor_task(self, task_id: str):
         """
@@ -300,6 +444,35 @@ class BackgroundTaskManager:
             # Monitor queue for messages
             process_exited_at: Optional[float] = None
             while True:
+                # Explicit stops own finalization while the monitor continues to
+                # exist. This prevents a killed worker also emitting completion.
+                if task_info.stop_requested:
+                    await asyncio.sleep(PROCESS_POLL_INTERVAL_SECONDS)
+                    continue
+
+                # Check before reading messages so output cannot starve the
+                # deadline. asyncio timeouts cannot stop native executor threads.
+                if (
+                    task_info.result_received_at is not None
+                    and time.monotonic() - task_info.result_received_at
+                    >= WORKER_EXIT_TIMEOUT_SECONDS
+                    and process.is_alive()
+                ):
+                    error = "Task returned, but worker failed to exit before its cleanup deadline"
+                    logger.error("Background task '%s': %s", task_info.name, error)
+                    if not await self._terminate_process(
+                        task_info, timeout=WORKER_TERMINATE_TIMEOUT_SECONDS
+                    ):
+                        raise RuntimeError(f"Could not stop worker for task '{task_info.name}'")
+                    if task_info.stop_requested:
+                        return
+                    await self._handle_message(
+                        task_id, {"type": TaskMessage.FAILED, "error": error}
+                    )
+                    # The result already followed the task's output in the FIFO.
+                    # Do not read a queue that SIGKILL may have interrupted.
+                    break
+
                 try:
                     message = queue.get_nowait()
                     await self._handle_message(task_id, message)
@@ -318,27 +491,30 @@ class BackgroundTaskManager:
                 # Give multiprocessing queue feeder threads a short grace period
                 # to flush trailing messages after process exit.
                 if process_exited_at is None:
-                    process_exited_at = time.time()
+                    process_exited_at = time.monotonic()
                     await asyncio.sleep(0.05)
                     continue
-                if time.time() - process_exited_at < 0.5:
+                if time.monotonic() - process_exited_at < 0.5:
                     await asyncio.sleep(0.05)
                     continue
 
                 break
 
             # Wait for process to complete
-            process.join(timeout=1)
+            process.join(timeout=0)
             return_code = process.exitcode if process.exitcode is not None else -1
+
+            if task_info.stop_requested or task_info.status == TaskStatus.STOPPED:
+                return
 
             # Update task info
             task_info.end_time = time.time()
             task_info.return_code = return_code
 
-            # Check if we received a completion/failure message
+            # Finalize only after exit, combining the reported outcome with the
+            # actual exit code. A result alone does not establish success.
             if task_info.status == TaskStatus.RUNNING:
-                # No explicit completion message, check exit code
-                if return_code == 0:
+                if return_code == 0 and task_info.reported_status != TaskStatus.FAILED:
                     task_info.status = TaskStatus.COMPLETED
                     logger.info(f"Background task '{task_info.name}' completed successfully")
                 else:
@@ -367,6 +543,20 @@ class BackgroundTaskManager:
                     "duration": task_info.end_time - task_info.start_time,
                 },
             )
+
+            if (
+                task_info.status == TaskStatus.FAILED
+                and _is_soapysdr_task(task_info.name, task_info.func_name)
+                and not any(line.startswith("FAILED:") for line in task_info.error_lines)
+            ):
+                await self.sio.emit(
+                    "soapysdr:discovery_error",
+                    {
+                        "task_id": task_id,
+                        "name": task_info.name,
+                        "error": f"Task failed with return code {return_code}",
+                    },
+                )
 
             # Special handling for waterfall generation tasks
             if task_info.name.startswith("Waterfall:") and task_info.status == TaskStatus.COMPLETED:
@@ -399,6 +589,43 @@ class BackgroundTaskManager:
                 except Exception as e:
                     logger.error(f"Error emitting satdump-completed notification: {e}")
 
+            if (
+                task_info.name.startswith("SatDump:")
+                and task_info.status == TaskStatus.FAILED
+                and not self._shutting_down
+                and task_info.kwargs.get("delete_input_after")
+                and task_info.kwargs.get("retain_input_on_failure", True)
+                and task_info.args
+            ):
+                try:
+                    recording_file = Path(task_info.args[0])
+                    recording_base = recording_file.with_suffix("")
+                    metadata_file = recording_base.with_suffix(".sigmf-meta")
+                    if recording_file.is_file() and metadata_file.is_file():
+                        # The recorder skipped its normal waterfall because this IQ
+                        # was expected to be deleted after SatDump succeeded.
+                        waterfall_task_id = await self.start_task(
+                            func=generate_waterfall_task,
+                            args=(str(recording_base),),
+                            name=f"Waterfall: {recording_base.name}",
+                            observation_bundle=(
+                                str(task_info.observation_bundle)
+                                if task_info.observation_bundle
+                                else None
+                            ),
+                        )
+                        logger.info(
+                            "Started waterfall task %s for retained SatDump IQ %s",
+                            waterfall_task_id,
+                            recording_file,
+                        )
+                except Exception:
+                    logger.exception("Failed to start waterfall for retained SatDump IQ")
+
+            # Register any retained-input waterfall first, so protection transfers
+            # to that job without briefly exposing the bundle as finished.
+            await self._finish_bundle_processing(task_info)
+
         except asyncio.CancelledError:
             logger.info(f"Monitoring cancelled for task '{task_info.name}'")
             raise
@@ -406,6 +633,7 @@ class BackgroundTaskManager:
             logger.error(f"Error monitoring task '{task_info.name}': {e}")
             task_info.status = TaskStatus.FAILED
             task_info.end_time = time.time()
+            await self._finish_bundle_processing(task_info)
             await self.sio.emit(
                 "background_task:error",
                 {"task_id": task_id, "name": task_info.name, "error": str(e)},
@@ -472,12 +700,15 @@ class BackgroundTaskManager:
             )
 
         elif msg_type == TaskMessage.COMPLETE:
-            # Task completed successfully
-            task_info.status = TaskStatus.COMPLETED
+            # Keep owning the live process even after its function has returned.
+            task_info.reported_status = TaskStatus.COMPLETED
+            if task_info.result_received_at is None:
+                task_info.result_received_at = time.monotonic()
 
         elif msg_type == TaskMessage.FAILED:
-            # Task failed
-            task_info.status = TaskStatus.FAILED
+            task_info.reported_status = TaskStatus.FAILED
+            if task_info.result_received_at is None:
+                task_info.result_received_at = time.monotonic()
             error = message.get("error", "Unknown error")
             task_info.error_lines.append(f"FAILED: {error}")
             await self.sio.emit(
@@ -497,6 +728,15 @@ class BackgroundTaskManager:
                     "error": error,
                 },
             )
+            if _is_soapysdr_task(task_info.name, task_info.func_name):
+                await self.sio.emit(
+                    "soapysdr:discovery_error",
+                    {
+                        "task_id": task_id,
+                        "name": task_info.name,
+                        "error": error,
+                    },
+                )
 
         elif msg_type == "discovery_update":
             # SoapySDR discovery data update from background task
@@ -544,7 +784,7 @@ class BackgroundTaskManager:
 
         elif msg_type in ("orbital_sync_state", "tle_sync_state"):
             # Orbital synchronization state update from background task
-            state = message.get("state", {})
+            state = dict(message.get("state", {}) or {})
             progress = message.get("progress", 0)
 
             # Keep main-process sync state in sync for fetch-sync-state requests
@@ -553,9 +793,16 @@ class BackgroundTaskManager:
             except Exception as e:
                 logger.error(f"Failed to update main sync state: {e}")
 
+            if is_terminal_orbital_sync_state(state):
+                await self._persist_orbital_sync_state(state)
+
+            # Keep scheduler-derived fields runtime-only (not stored in tracking_state).
+            payload_state = dict(state)
+            payload_state["next_scheduled_sync_at"] = get_orbital_sync_next_run_time()
+
             # Forward the complete sync state to the frontend
             # This maintains compatibility with existing UI expectations
-            await self.sio.emit("sat-sync-events", state)
+            await self.sio.emit("sat-sync-events", payload_state)
 
             # Also emit generic progress update for task list visibility
             await self.sio.emit(
@@ -564,7 +811,7 @@ class BackgroundTaskManager:
                     "task_id": task_id,
                     "name": task_info.name,
                     "stream": "stdout",
-                    "output": state.get("message", "Synchronizing..."),
+                    "output": payload_state.get("message", "Synchronizing..."),
                     "progress": progress,
                 },
             )
@@ -619,6 +866,42 @@ class BackgroundTaskManager:
                 except Exception as e:
                     logger.debug(f"Failed to notify tracker manager after orbital sync: {e}")
 
+    @staticmethod
+    async def _wait_for_process_exit(process: mp.Process, timeout: float) -> bool:
+        """Poll without blocking the event loop or leaving an executor join behind."""
+        deadline = time.monotonic() + timeout
+        while process.is_alive():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(PROCESS_POLL_INTERVAL_SECONDS, remaining))
+        process.join(timeout=0)
+        return True
+
+    async def _terminate_process(self, task_info: TaskInfo, timeout: float) -> bool:
+        """Stop and reap a worker regardless of its recorded task/result status."""
+        # A deadline and an administrator stop can overlap. Only one caller may
+        # signal a worker at a time; later callers just reap the exited process.
+        async with task_info.termination_lock:
+            process = task_info.process
+            if process is None:
+                return True
+            if not process.is_alive():
+                process.join(timeout=0)
+                return True
+
+            process.terminate()
+            if await self._wait_for_process_exit(process, timeout):
+                return True
+
+            logger.warning("Task '%s' did not terminate, sending SIGKILL", task_info.name)
+            process.kill()
+            if await self._wait_for_process_exit(process, WORKER_KILL_TIMEOUT_SECONDS):
+                return True
+
+            logger.error("Worker for task '%s' is still alive after SIGKILL", task_info.name)
+            return False
+
     async def stop_task(self, task_id: str, timeout: float = 5.0) -> bool:
         """
         Stop a running background task.
@@ -637,43 +920,56 @@ class BackgroundTaskManager:
             logger.warning(f"Cannot stop task {task_id}: not found")
             return False
 
-        if task_info.status != TaskStatus.RUNNING:
-            logger.warning(f"Cannot stop task {task_id}: status is {task_info.status.value}")
-            return False
-
         process = task_info.process
         if not process:
             logger.warning(f"Cannot stop task {task_id}: no process")
             return False
 
+        if not process.is_alive():
+            process.join(timeout=0)
+            return False
+
         logger.info(f"Stopping background task '{task_info.name}' (PID: {process.pid})")
 
+        task_info.stop_requested = True
         try:
-            # Terminate the process (SIGTERM)
-            process.terminate()
-            logger.debug(f"Sent SIGTERM to task '{task_info.name}'")
+            if not await self._terminate_process(task_info, timeout):
+                return False
 
-            # Wait for graceful termination
-            process.join(timeout=timeout)
-
-            if process.is_alive():
-                # Force kill if still running
-                logger.warning(
-                    f"Task '{task_info.name}' did not terminate gracefully, sending SIGKILL"
-                )
-                process.kill()
-                process.join(timeout=1)
-                logger.info(f"Task '{task_info.name}' killed")
+            # The queue must stay available until the worker has exited. Await
+            # monitor cancellation so it cannot race later state/queue cleanup.
+            monitor_task = self._monitor_tasks.get(task_id)
+            if monitor_task and not monitor_task.done():
+                monitor_task.cancel()
+                await asyncio.gather(monitor_task, return_exceptions=True)
 
             # Update task info
             task_info.status = TaskStatus.STOPPED
             task_info.end_time = time.time()
             task_info.return_code = process.exitcode
+            await self._finish_bundle_processing(task_info)
 
-            # Cancel monitoring task
-            monitor_task = self._monitor_tasks.get(task_id)
-            if monitor_task and not monitor_task.done():
-                monitor_task.cancel()
+            if _is_orbital_sync_task(task_info.name, task_info.func_name):
+                stopped_message = "Orbital data synchronization stopped by user"
+                current_state = dict(sync_state_manager.get_state() or {})
+                errors = list(current_state.get("errors") or [])
+                if stopped_message not in errors:
+                    errors.append(stopped_message)
+                current_state.update(
+                    {
+                        "status": "complete",
+                        "progress": 100,
+                        "success": False,
+                        "message": stopped_message,
+                        "active_sources": [],
+                        "errors": errors,
+                    }
+                )
+                sync_state_manager.set_state(current_state)
+                await self._persist_orbital_sync_state(sync_state_manager.get_state())
+                payload_state = dict(sync_state_manager.get_state() or {})
+                payload_state["next_scheduled_sync_at"] = get_orbital_sync_next_run_time()
+                await self.sio.emit("sat-sync-events", payload_state)
 
             # Emit stopped event
             await self.sio.emit(
@@ -690,6 +986,8 @@ class BackgroundTaskManager:
         except Exception as e:
             logger.error(f"Error stopping task '{task_info.name}': {e}")
             return False
+        finally:
+            task_info.stop_requested = False
 
     def get_task(self, task_id: str) -> Optional[Dict]:
         """
@@ -759,6 +1057,10 @@ class BackgroundTaskManager:
         tasks_to_remove = []
 
         for task_id, task_info in self.tasks.items():
+            # Failed monitoring or a reported result must never drop ownership
+            # of a worker that Python would still join during interpreter exit.
+            if task_info.process and task_info.process.is_alive():
+                continue
             if task_info.status != TaskStatus.RUNNING and task_info.end_time:
                 age = current_time - task_info.end_time
                 if age > max_age_seconds:
@@ -779,25 +1081,50 @@ class BackgroundTaskManager:
         Shutdown the task manager and stop all running tasks.
         """
         logger.info("Shutting down BackgroundTaskManager...")
+        self._shutting_down = True
 
-        # Stop all running tasks
-        running_tasks = [
-            task_id for task_id, info in self.tasks.items() if info.status == TaskStatus.RUNNING
+        # Task metadata is not proof of process exit. Signal live workers in
+        # parallel so shutdown time does not grow by one timeout per worker.
+        live_tasks = [
+            task_id
+            for task_id, info in self.tasks.items()
+            if info.process and info.process.is_alive()
         ]
 
-        if running_tasks:
-            logger.info(f"Stopping {len(running_tasks)} running tasks...")
-            for task_id in running_tasks:
-                await self.stop_task(task_id, timeout=2.0)
+        if live_tasks:
+            logger.info("Stopping %s live background worker(s)...", len(live_tasks))
+            await asyncio.gather(
+                *(
+                    self.stop_task(task_id, timeout=WORKER_TERMINATE_TIMEOUT_SECONDS)
+                    for task_id in live_tasks
+                ),
+                return_exceptions=True,
+            )
 
-        # Cancel all monitor tasks
-        for monitor_task in self._monitor_tasks.values():
+        # Monitor finalizers remove themselves from the mapping, so iterate over
+        # a snapshot and await them before closing queues a second time.
+        monitors = list(self._monitor_tasks.values())
+        for monitor_task in monitors:
             if not monitor_task.done():
                 monitor_task.cancel()
+        await asyncio.gather(*monitors, return_exceptions=True)
 
-        # Close all queues
+        survivors = []
         for task_info in self.tasks.values():
+            if task_info.process:
+                if task_info.process.is_alive():
+                    survivors.append(task_info.task_id)
+                    continue
+                task_info.process.join(timeout=0)
+            # Shutdown can cancel a monitor after its worker exits but before
+            # it consumes the terminal message. Persist that interruption too.
+            if task_info.observation_bundle and not task_info.bundle_finalized:
+                task_info.status = TaskStatus.STOPPED
+                await self._finish_bundle_processing(task_info)
             if task_info.queue:
                 task_info.queue.close()
+
+        if survivors:
+            raise RuntimeError(f"Background workers did not exit during shutdown: {survivors}")
 
         logger.info("BackgroundTaskManager shutdown complete")

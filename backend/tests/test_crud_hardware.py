@@ -68,7 +68,53 @@ class TestRotatorsCRUD:
         assert result["data"]["azimuth_mode"] == "0_360"
         assert result["data"]["parkaz"] is None
         assert result["data"]["parkel"] is None
+        assert result["data"]["tracking_lead_seconds"] == 2.0
         assert "id" in result["data"]
+
+    async def test_add_and_edit_rotator_tracking_lead(self, db_session):
+        """Persist a bounded feed-forward delay with the rotator definition."""
+        add_result = await add_rotator(
+            db_session,
+            {
+                "name": "Slow Rotator",
+                "host": "localhost",
+                "port": 4533,
+                "minaz": 0,
+                "maxaz": 360,
+                "minel": 0,
+                "maxel": 90,
+                "tracking_lead_seconds": 4.5,
+            },
+        )
+
+        assert add_result["success"] is True
+        assert add_result["data"]["tracking_lead_seconds"] == 4.5
+
+        edit_result = await edit_rotator(
+            db_session,
+            {"id": add_result["data"]["id"], "tracking_lead_seconds": 1.25},
+        )
+        assert edit_result["success"] is True
+        assert edit_result["data"]["tracking_lead_seconds"] == 1.25
+
+    async def test_rejects_rotator_tracking_lead_outside_supported_range(self, db_session):
+        """Reject values that could create an unexpectedly large pointing error."""
+        result = await add_rotator(
+            db_session,
+            {
+                "name": "Invalid Lead",
+                "host": "localhost",
+                "port": 4533,
+                "minaz": 0,
+                "maxaz": 360,
+                "minel": 0,
+                "maxel": 90,
+                "tracking_lead_seconds": 10.1,
+            },
+        )
+
+        assert result["success"] is False
+        assert "between 0 and 10" in result["error"]
 
     async def test_add_rotator_with_negative_azimuth_mode(self, db_session):
         """Test successful rotator creation with -180_180 azimuth mode."""
@@ -87,6 +133,24 @@ class TestRotatorsCRUD:
 
         assert result["success"] is True
         assert result["data"]["azimuth_mode"] == "-180_180"
+
+    async def test_add_rotator_with_overlap_azimuth_mode(self, db_session):
+        """Test successful rotator creation with 0_450 azimuth mode."""
+        rotator_data = {
+            "name": "Overlap Rotator",
+            "host": "localhost",
+            "port": 4533,
+            "minaz": 0,
+            "maxaz": 450,
+            "minel": 0,
+            "maxel": 180,
+            "azimuth_mode": "0_450",
+        }
+
+        result = await add_rotator(db_session, rotator_data)
+
+        assert result["success"] is True
+        assert result["data"]["azimuth_mode"] == "0_450"
 
     async def test_fetch_rotators_all(self, db_session):
         """Test fetching all rotators."""
@@ -379,14 +443,14 @@ class TestCamerasCRUD:
         camera_data = {
             "name": "Test Camera",
             "url": "http://localhost:1984/stream.html",
-            "type": "webrtc",
+            "type": "mjpeg",
         }
 
         result = await add_camera(db_session, camera_data)
 
         assert result["success"] is True
         assert result["data"]["name"] == "Test Camera"
-        assert result["data"]["type"] == "webrtc"
+        assert result["data"]["type"] == "mjpeg"
 
     async def test_fetch_cameras_all(self, db_session):
         """Test fetching all cameras."""
@@ -454,6 +518,42 @@ class TestSDRsCRUD:
         assert result["success"] is True
         assert result["data"]["name"] == "RTL-SDR TCP"
         assert result["data"]["host"] == "192.168.1.100"
+
+    async def test_add_sdr_airspy_success(self, db_session):
+        """Test successful native Airspy SDR creation."""
+        sdr_data = {
+            "name": "Airspy R2",
+            "type": "airspy",
+            "driver": "airspy",
+            "serial": "B58069DC394C1413",
+            "frequency_min": 24,
+            "frequency_max": 1750,
+        }
+
+        result = await add_sdr(db_session, sdr_data)
+
+        assert result["success"] is True
+        assert str(result["data"]["type"]).lower() == "airspy"
+        assert result["data"]["driver"] == "airspy"
+        assert result["data"]["serial"] == "B58069DC394C1413"
+
+    async def test_add_sdr_airspyhf_success(self, db_session):
+        """Test successful native Airspy HF+ SDR creation."""
+        sdr_data = {
+            "name": "Airspy HF+ Discovery",
+            "type": "airspyhf",
+            "driver": "airspyhf",
+            "serial": "A000000000000001",
+            "frequency_min": 0,
+            "frequency_max": 260,
+        }
+
+        result = await add_sdr(db_session, sdr_data)
+
+        assert result["success"] is True
+        assert str(result["data"]["type"]).lower() == "airspyhf"
+        assert result["data"]["driver"] == "airspyhf"
+        assert result["data"]["serial"] == "A000000000000001"
 
     async def test_add_sdr_missing_name(self, db_session):
         """Test SDR creation fails without name."""

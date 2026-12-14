@@ -21,24 +21,14 @@
 import * as React from "react";
 import {useSocket} from "../common/socket.jsx";
 import {useDispatch, useSelector} from "react-redux";
-import {useEffect} from "react";
 import {
-    fetchSatelliteGroups,
-    fetchSatellitesByGroupId,
-    setGroupOfSats,
     setRadioRig,
-    setRotator,
     setRigVFO,
     setVFO1,
     setVFO2,
-    setSatelliteGroupSelectOpen,
-    setSatelliteId,
-    setSatGroupId,
     setSelectedTransmitter,
-    setStarting,
     setTrackingStateInBackend
 } from "../target/target-slice.jsx";
-import { toast } from "../../utils/toast-with-timestamp.jsx";
 import { useTranslation } from 'react-i18next';
 import {
     getClassNamesBasedOnGridEditing,
@@ -51,36 +41,30 @@ import Grid from "@mui/material/Grid";
 import {Box, Button, Chip, FormControl, IconButton, InputLabel, ListSubheader, MenuItem, Select, Tooltip} from "@mui/material";
 import SwapVertIcon from '@mui/icons-material/SwapVert';
 import Typography from "@mui/material/Typography";
-import CheckCircleOutlineIcon from "@mui/icons-material/CheckCircleOutline";
-import ErrorOutlineIcon from "@mui/icons-material/ErrorOutline";
-import AutorenewIcon from '@mui/icons-material/Autorenew';
-import MoreHorizIcon from '@mui/icons-material/MoreHoriz';
-import {setCenterFrequency} from "../waterfall/waterfall-slice.jsx";
+import CapsButton from '../common/capsbutton.jsx';
 import LCDFrequencyDisplay from "../common/lcd-frequency-display.jsx";
 import SettingsIcon from '@mui/icons-material/Settings';
-import { RIG_STATES, TRACKER_COMMAND_SCOPES, TRACKER_COMMAND_STATUS } from '../target/tracking-constants.js';
+import { RIG_STATES } from '../target/tracking-constants.js';
 import RigQuickEditDialog from "./rig-quick-edit-dialog.jsx";
-import { resolveRigLedStatus, RIG_LED_STATUS } from "../common/hardware-status.js";
 
+
+import {useHardwareCommand} from '../target/use-hardware-command.js';
+import {hardwareControlActionsSx, operationalButtonSx} from '../common/hardware-status-presentation.jsx';
+import {resolveHardwareStatus, resolveHardwareConnectionStatus} from '../common/hardware-status.js';
+import LinkIcon from '@mui/icons-material/Link';
+import LinkOffIcon from '@mui/icons-material/LinkOff';
+import GpsFixedIcon from '@mui/icons-material/GpsFixed';
+import PauseIcon from '@mui/icons-material/Pause';
+import HardwareControlHeader from './hardware-control-header.jsx';
 
 const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride = "" }) {
     const { socket } = useSocket();
     const dispatch = useDispatch();
     const { t } = useTranslation('target');
     const {
-        satGroups,
-        groupId,
-        loading,
-        error,
-        satelliteSelectOpen,
-        satelliteGroupSelectOpen,
-        groupOfSats,
         trackingState,
         satelliteId,
-        uiTrackerDisabled,
-        starting,
         selectedRadioRig,
-        selectedRotator,
         selectedRigVFO,
         selectedVFO1,
         selectedVFO2,
@@ -92,34 +76,30 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
         trackerViews,
         trackerId: activeTrackerId,
     } = useSelector((state) => state.targetSatTrack);
+    const connectedAt = useSelector((state) => state.dashboard?.connectedAt || 0);
     const scopedTrackerId = trackerIdOverride || activeTrackerId || "";
     const scopedTrackerView = React.useMemo(
         () => (scopedTrackerId ? trackerViews?.[scopedTrackerId] || null : null),
         [trackerViews, scopedTrackerId]
     );
     const effectiveTrackingState = scopedTrackerView?.trackingState || trackingState;
-    const effectiveGroupId = scopedTrackerView?.groupId ?? groupId;
     const effectiveSatelliteId = scopedTrackerView?.satelliteId ?? satelliteId;
     const effectiveSelectedRadioRig = scopedTrackerView?.selectedRadioRig ?? selectedRadioRig;
-    const effectiveSelectedRotator = scopedTrackerView?.selectedRotator ?? selectedRotator;
     const effectiveSelectedRigVFO = scopedTrackerView?.selectedRigVFO ?? selectedRigVFO;
     const effectiveSelectedVFO1 = scopedTrackerView?.selectedVFO1 ?? selectedVFO1;
     const effectiveSelectedVFO2 = scopedTrackerView?.selectedVFO2 ?? selectedVFO2;
     const effectiveSelectedTransmitter = scopedTrackerView?.selectedTransmitter ?? selectedTransmitter;
     const effectiveAvailableTransmitters = scopedTrackerView?.availableTransmitters ?? availableTransmitters;
     const effectiveRigData = scopedTrackerView?.rigData || rigData;
-    const scopedRigCommand = (scopedTrackerId && trackerCommandsById?.[scopedTrackerId]) || null;
-    const isRigCommandBusy = Boolean(
-        scopedRigCommand &&
-        [TRACKER_COMMAND_SCOPES.RIG, TRACKER_COMMAND_SCOPES.TRACKING].includes(scopedRigCommand.scope) &&
-        scopedRigCommand?.requestedState?.rigState &&
-        [TRACKER_COMMAND_STATUS.SUBMITTED, TRACKER_COMMAND_STATUS.STARTED].includes(scopedRigCommand.status)
-    );
-    const inFlightRigState = scopedRigCommand?.requestedState?.rigState;
-    const isConnectRigActionPending = isRigCommandBusy && inFlightRigState === RIG_STATES.CONNECTED;
-    const isDisconnectRigActionPending = isRigCommandBusy && inFlightRigState === RIG_STATES.DISCONNECTED;
-    const isTrackRigActionPending = isRigCommandBusy && inFlightRigState === RIG_STATES.TRACKING;
-    const isStopRigActionPending = isRigCommandBusy && inFlightRigState === RIG_STATES.STOPPED;
+    const {command: activeRigCommand, busy: isRigCommandBusy, isPending,
+        connected: isSocketConnected, ready: hardwareReady, lastUpdateAge} = useHardwareCommand({
+        socket, view: scopedTrackerView, commands: trackerCommandsById, trackerId: scopedTrackerId,
+        scope: 'rig', deviceId: effectiveSelectedRadioRig, connectedAt,
+    });
+    const isConnectRigActionPending = isPending(RIG_STATES.CONNECTED);
+    const isDisconnectRigActionPending = isPending(RIG_STATES.DISCONNECTED);
+    const isTrackRigActionPending = isPending(RIG_STATES.TRACKING);
+    const isStopRigActionPending = isPending(RIG_STATES.STOPPED);
 
     // Safeguard: Reset VFO if hardware rig is selected with VFO 3 or 4
     React.useEffect(() => {
@@ -138,45 +118,7 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
     } = useSelector((state) => state.rigs);
     const trackerInstances = useSelector((state) => state.trackerInstances?.instances || []);
     const hasTargets = trackerInstances.length > 0;
-    const [isSocketConnected, setIsSocketConnected] = React.useState(Boolean(socket?.connected));
-    const [lastRigUpdateAt, setLastRigUpdateAt] = React.useState(Date.now());
-    const [now, setNow] = React.useState(Date.now());
     const [openQuickEditDialog, setOpenQuickEditDialog] = React.useState(false);
-
-    const activeRigCommand = React.useMemo(() => {
-        if (!scopedRigCommand) return null;
-        const supportsScope = [TRACKER_COMMAND_SCOPES.RIG, TRACKER_COMMAND_SCOPES.TRACKING].includes(scopedRigCommand.scope);
-        return supportsScope && scopedRigCommand?.requestedState?.rigState ? scopedRigCommand : null;
-    }, [scopedRigCommand]);
-
-    useEffect(() => {
-        if (!socket) return;
-        setIsSocketConnected(Boolean(socket.connected));
-        const handleConnect = () => setIsSocketConnected(true);
-        const handleDisconnect = () => setIsSocketConnected(false);
-        socket.on('connect', handleConnect);
-        socket.on('disconnect', handleDisconnect);
-        return () => {
-            socket.off('connect', handleConnect);
-            socket.off('disconnect', handleDisconnect);
-        };
-    }, [socket]);
-
-    useEffect(() => {
-        const timer = window.setInterval(() => setNow(Date.now()), 1000);
-        return () => window.clearInterval(timer);
-    }, []);
-
-    useEffect(() => {
-        setLastRigUpdateAt(Date.now());
-    }, [
-        effectiveRigData?.connected,
-        effectiveRigData?.tracking,
-        effectiveRigData?.stopped,
-        effectiveRigData?.vfo1?.frequency,
-        effectiveRigData?.vfo2?.frequency,
-        effectiveRigData?.doppler_shift,
-    ]);
 
     const effectiveSelectedRadioRigValue = hasTargets ? effectiveSelectedRadioRig : "none";
     const effectiveSelectedTransmitterValue = hasTargets ? effectiveSelectedTransmitter : "none";
@@ -205,139 +147,52 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
         return usage;
     }, [trackerInstances]);
 
-    const resolvedRigLedStatus = React.useMemo(() => {
-        return resolveRigLedStatus({
-            rigId: effectiveSelectedRadioRigValue,
-            rigData: effectiveRigData,
-            trackingState: effectiveTrackingState,
-        });
-    }, [effectiveSelectedRadioRigValue, effectiveRigData, effectiveTrackingState]);
+    const hardwareStatus = resolveHardwareStatus({
+        kind: 'rig', deviceId: effectiveSelectedRadioRigValue, data: effectiveRigData,
+        trackingState: scopedTrackerView?.confirmedTrackingState || {}, available: hardwareReady,
+    });
+    const connectionStatus = resolveHardwareConnectionStatus({
+        deviceId: effectiveSelectedRadioRigValue, data: effectiveRigData, available: hardwareReady,
+    });
 
-    const rigStatusChip = React.useMemo(() => {
-        if (!isSocketConnected) {
-            return { label: t('common.disconnected', { ns: 'common', defaultValue: 'Disconnected' }), color: 'default' };
+    const resolvedTargetType = React.useMemo(() => {
+        const explicitTargetType = String(effectiveTrackingState?.target_type || '').trim().toLowerCase();
+        if (explicitTargetType === 'satellite' || explicitTargetType === 'mission' || explicitTargetType === 'body') {
+            return explicitTargetType;
         }
-        switch (resolvedRigLedStatus) {
-            case RIG_LED_STATUS.TRACKING:
-                return { label: 'Tracking', color: 'success' };
-            case RIG_LED_STATUS.STOPPED:
-                return { label: 'Stopped', color: 'info' };
-            case RIG_LED_STATUS.CONNECTED:
-                return { label: t('rig_control.connected', { defaultValue: 'Connected' }), color: 'success' };
-            case RIG_LED_STATUS.NONE:
-            case RIG_LED_STATUS.DISCONNECTED:
-            case RIG_LED_STATUS.UNKNOWN:
-            default:
-                return { label: t('common.disconnected', { ns: 'common', defaultValue: 'Disconnected' }), color: 'default' };
+        if (String(effectiveTrackingState?.mission_id || '').trim() || String(effectiveTrackingState?.command || '').trim()) {
+            return 'mission';
         }
-    }, [isSocketConnected, resolvedRigLedStatus, t]);
-    const rigStatusLedColor = React.useMemo(() => {
-        if (!isSocketConnected) return 'action.disabled';
-        switch (resolvedRigLedStatus) {
-            case RIG_LED_STATUS.TRACKING:
-                return 'success.main';
-            case RIG_LED_STATUS.STOPPED:
-                return 'info.main';
-            case RIG_LED_STATUS.CONNECTED:
-                return 'success.main';
-            case RIG_LED_STATUS.NONE:
-            case RIG_LED_STATUS.DISCONNECTED:
-            case RIG_LED_STATUS.UNKNOWN:
-            default:
-                return 'action.disabled';
+        if (String(effectiveTrackingState?.body_id || '').trim()) {
+            return 'body';
         }
-    }, [isSocketConnected, resolvedRigLedStatus]);
+        return 'satellite';
+    }, [effectiveTrackingState]);
 
-    const commandStateLabel = React.useMemo(() => {
-        if (!activeRigCommand) return t('common.not_available', { ns: 'common', defaultValue: 'N/A' });
-        if (activeRigCommand.status === TRACKER_COMMAND_STATUS.SUBMITTED) return t('common.pending', { ns: 'common', defaultValue: 'Pending' });
-        if (activeRigCommand.status === TRACKER_COMMAND_STATUS.STARTED) return t('common.in_progress', { ns: 'common', defaultValue: 'In progress' });
-        if (activeRigCommand.status === TRACKER_COMMAND_STATUS.SUCCEEDED) return t('common.success', { ns: 'common', defaultValue: 'Success' });
-        if (activeRigCommand.status === TRACKER_COMMAND_STATUS.FAILED) return t('common.failed', { ns: 'common', defaultValue: 'Failed' });
-        return t('common.unknown', { ns: 'common', defaultValue: 'Unknown' });
-    }, [activeRigCommand, t]);
-
-    const commandStatusIcon = React.useMemo(() => {
-        if (!activeRigCommand) return { Icon: MoreHorizIcon, color: 'text.disabled' };
-        if (activeRigCommand.status === TRACKER_COMMAND_STATUS.SUCCEEDED) {
-            return { Icon: CheckCircleOutlineIcon, color: 'success.main' };
+    const hasSelectedTarget = React.useMemo(() => {
+        if (resolvedTargetType === 'mission') {
+            return Boolean(
+                String(effectiveTrackingState?.mission_id || '').trim()
+                || String(effectiveTrackingState?.command || '').trim()
+            );
         }
-        if (activeRigCommand.status === TRACKER_COMMAND_STATUS.FAILED) {
-            return { Icon: ErrorOutlineIcon, color: 'error.main' };
+        if (resolvedTargetType === 'body') {
+            return Boolean(String(effectiveTrackingState?.body_id || '').trim());
         }
-        if ([TRACKER_COMMAND_STATUS.SUBMITTED, TRACKER_COMMAND_STATUS.STARTED].includes(activeRigCommand.status)) {
-            return { Icon: AutorenewIcon, color: 'info.main' };
-        }
-        return { Icon: MoreHorizIcon, color: 'text.disabled' };
-    }, [activeRigCommand]);
+        const noradCandidate = effectiveTrackingState?.norad_id ?? effectiveSatelliteId;
+        const parsedNorad = Number(noradCandidate);
+        return Number.isFinite(parsedNorad) && parsedNorad > 0;
+    }, [effectiveTrackingState, effectiveSatelliteId, resolvedTargetType]);
 
-    const lastUpdateAge = Math.max(0, Math.floor((now - lastRigUpdateAt) / 1000));
-
-    const connectRigDisabled =
-        !hasTargets ||
-        isRigCommandBusy ||
-        [RIG_STATES.TRACKING, RIG_STATES.CONNECTED, RIG_STATES.STOPPED].includes(effectiveTrackingState['rig_state']) ||
-        ["none", ""].includes(effectiveSelectedRadioRigValue);
-    const connectRigDisabledReason = !hasTargets
-        ? 'No targets configured'
-        : isRigCommandBusy
-        ? 'Command in progress'
-        : [RIG_STATES.TRACKING, RIG_STATES.CONNECTED, RIG_STATES.STOPPED].includes(effectiveTrackingState['rig_state'])
-            ? 'Rig is already connected or tracking'
-            : ["none", ""].includes(effectiveSelectedRadioRigValue)
-                ? 'Select a rig first'
-                : null;
-
-    const disconnectRigDisabled = !hasTargets || isRigCommandBusy || [RIG_STATES.DISCONNECTED].includes(effectiveTrackingState['rig_state']);
-    const disconnectRigDisabledReason = !hasTargets
-        ? 'No targets configured'
-        : isRigCommandBusy
-        ? 'Command in progress'
-        : [RIG_STATES.DISCONNECTED].includes(effectiveTrackingState['rig_state'])
-            ? 'Rig is already disconnected'
-            : null;
-
-    const trackRigDisabled =
-        !hasTargets ||
-        isRigCommandBusy ||
-        effectiveTrackingState['rig_state'] === RIG_STATES.TRACKING ||
-        effectiveTrackingState['rig_state'] === RIG_STATES.DISCONNECTED ||
-        effectiveSatelliteId === "" ||
-        ["none", ""].includes(effectiveSelectedRadioRigValue) ||
-        ["none", ""].includes(effectiveSelectedTransmitterValue);
-    const trackRigDisabledReason = !hasTargets
-        ? 'No targets configured'
-        : isRigCommandBusy
-        ? 'Command in progress'
-        : effectiveTrackingState['rig_state'] === RIG_STATES.TRACKING
-            ? 'Rig is already tracking'
-            : effectiveTrackingState['rig_state'] === RIG_STATES.DISCONNECTED
-                ? 'Connect the rig first'
-                : effectiveSatelliteId === ""
-                    ? 'Select a satellite first'
-                    : ["none", ""].includes(effectiveSelectedRadioRigValue)
-                        ? 'Select a rig first'
-                        : ["none", ""].includes(effectiveSelectedTransmitterValue)
-                            ? 'Select a transmitter first'
-                            : null;
-
-    const stopRigDisabled =
-        !hasTargets ||
-        isRigCommandBusy ||
-        [RIG_STATES.STOPPED, RIG_STATES.DISCONNECTED, RIG_STATES.CONNECTED].includes(effectiveTrackingState['rig_state']) ||
-        effectiveSatelliteId === "" ||
-        ["none", ""].includes(effectiveSelectedRadioRigValue);
-    const stopRigDisabledReason = !hasTargets
-        ? 'No targets configured'
-        : isRigCommandBusy
-        ? 'Command in progress'
-        : [RIG_STATES.STOPPED, RIG_STATES.DISCONNECTED, RIG_STATES.CONNECTED].includes(effectiveTrackingState['rig_state'])
-            ? 'Rig is not currently tracking'
-            : effectiveSatelliteId === ""
-                ? 'Select a satellite first'
-                : ["none", ""].includes(effectiveSelectedRadioRigValue)
-                    ? 'Select a rig first'
-                    : null;
+    const connectRigDisabled = !hasTargets || !hardwareReady || isRigCommandBusy || effectiveRigData.connected || ["none", ""].includes(effectiveSelectedRadioRigValue);
+    const disconnectRigDisabled = !hasTargets || !hardwareReady || isRigCommandBusy || !effectiveRigData.connected;
+    const trackRigDisabled = !hasTargets || !hardwareReady || isRigCommandBusy || !effectiveRigData.connected || effectiveRigData.tracking || !hasSelectedTarget || ["none", ""].includes(effectiveSelectedTransmitterValue);
+    const stopRigDisabled = !hasTargets || !isSocketConnected || isStopRigActionPending || (!isRigCommandBusy && !effectiveRigData.tracking);
+    const busyReason = !hardwareReady ? 'Waiting for hardware status' : isRigCommandBusy ? 'Command in progress' : '';
+    const connectRigDisabledReason = busyReason || 'Select a disconnected rig';
+    const disconnectRigDisabledReason = busyReason || 'Rig is disconnected';
+    const trackRigDisabledReason = busyReason || 'Connect the rig and select a target and transmitter';
+    const stopRigDisabledReason = busyReason || 'Rig is not tracking';
 
     const groupedTransmitters = React.useMemo(() => {
         const groups = {};
@@ -364,51 +219,17 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
         return sortedBands.map((band) => ({ band, transmitters: groups[band] }));
     }, [effectiveAvailableTransmitters]);
 
-    const handleTrackingStop = () => {
-        const newTrackingState = {
-            ...effectiveTrackingState,
-            tracker_id: scopedTrackerId,
-            'rig_state': RIG_STATES.STOPPED,
-            'vfo1': effectiveSelectedVFO1,
-            'vfo2': effectiveSelectedVFO2,
-        };
-        dispatch(setTrackingStateInBackend({socket, data: newTrackingState}));
+    const submitRigChanges = (overrides) => {
+        // Include staged rig selections, while leaving other hardware untouched.
+        const values = {rig_id: effectiveSelectedRadioRig, transmitter_id: effectiveSelectedTransmitter,
+            rig_vfo: effectiveSelectedRigVFO, vfo1: effectiveSelectedVFO1, vfo2: effectiveSelectedVFO2, ...overrides};
+        const changes = Object.fromEntries(Object.entries(values)
+            .filter(([key, value]) => key === 'rig_state' || value !== effectiveTrackingState[key]));
+        return dispatch(setTrackingStateInBackend({socket, data: {tracker_id: scopedTrackerId}, changes}));
     };
+    const handleTrackingStop = () => dispatch(setTrackingStateInBackend({socket, data: {tracker_id: scopedTrackerId}, changes: {rig_state: RIG_STATES.STOPPED}}));
 
-    function getConnectionStatusofRig() {
-        if (effectiveRigData['connected'] === true) {
-            return t('rig_control.connected');
-        } else  if (effectiveRigData['connected'] === false) {
-            return t('common.disconnected', { ns: 'common', defaultValue: 'Disconnected' });
-        } else {
-            return t('rig_control.unknown');
-        }
-    }
-
-    const handleTrackingStart = () => {
-        const newTrackingState = {
-            'tracker_id': scopedTrackerId,
-            'norad_id': effectiveSatelliteId,
-            'group_id': effectiveGroupId,
-            'rotator_state': effectiveTrackingState['rotator_state'],
-            'rig_state': RIG_STATES.TRACKING,
-            'rig_id': effectiveSelectedRadioRig,
-            'rotator_id': effectiveSelectedRotator,
-            'transmitter_id': effectiveSelectedTransmitter,
-            'rig_vfo': effectiveSelectedRigVFO,
-            'vfo1': effectiveSelectedVFO1,
-            'vfo2': effectiveSelectedVFO2,
-        };
-
-        dispatch(setTrackingStateInBackend({socket, data: newTrackingState}))
-            .unwrap()
-            .then((response) => {
-
-            })
-            .catch((error) => {
-                toast.error(`${t('rig_control.failed_start_tracking')}: ${error.message}`);
-            });
-    };
+    const handleTrackingStart = () => submitRigChanges({rig_state: RIG_STATES.TRACKING});
 
     function determineRadioType(selectedRadioRigOrSDR) {
         let selectedType = "unknown";
@@ -429,9 +250,7 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
     }
 
     function handleRigChange(event) {
-        // Find the selected MenuItem to get its type
         const selectedValue = event.target.value;
-        const selectedType = determineRadioType(selectedValue);
 
         // Set the selected radio rig
         dispatch(setRadioRig({ value: selectedValue, trackerId: scopedTrackerId }));
@@ -441,179 +260,31 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
     }
 
     function handleTransmitterChange(event) {
-        const transmitterId = event.target.value;
-        dispatch(setSelectedTransmitter({ value: transmitterId, trackerId: scopedTrackerId }));
-
-        const data = {
-            ...effectiveTrackingState,
-            'tracker_id': scopedTrackerId,
-            'norad_id': effectiveSatelliteId,
-            'rotator_state': effectiveTrackingState['rotator_state'],
-            'rig_state': effectiveTrackingState['rig_state'],
-            'group_id': effectiveGroupId,
-            'rig_id': effectiveSelectedRadioRig,
-            'rotator_id': effectiveSelectedRotator,
-            'transmitter_id': event.target.value,
-            'rig_vfo': effectiveSelectedRigVFO,
-            'vfo1': effectiveSelectedVFO1,
-            'vfo2': effectiveSelectedVFO2,
-        };
-
-        dispatch(setTrackingStateInBackend({ socket: socket, data: data}))
-            .unwrap()
-            .then((response) => {
-
-            })
-            .catch((error) => {
-
-            });
-    }
-
-    function handleRigVFOChange(event) {
-        const vfoValue = event.target.value;
-        dispatch(setRigVFO({ value: vfoValue, trackerId: scopedTrackerId }));
-
-        const data = {
-            ...effectiveTrackingState,
-            'tracker_id': scopedTrackerId,
-            'norad_id': effectiveSatelliteId,
-            'rotator_state': effectiveTrackingState['rotator_state'],
-            'rig_state': effectiveTrackingState['rig_state'],
-            'group_id': effectiveGroupId,
-            'rig_id': effectiveSelectedRadioRig,
-            'rotator_id': effectiveSelectedRotator,
-            'transmitter_id': effectiveSelectedTransmitter,
-            'rig_vfo': event.target.value,
-            'vfo1': effectiveSelectedVFO1,
-            'vfo2': effectiveSelectedVFO2,
-        };
-
-        dispatch(setTrackingStateInBackend({ socket: socket, data: data}))
-            .unwrap()
-            .then((response) => {
-
-            })
-            .catch((error) => {
-
-            });
+        const value = event.target.value;
+        dispatch(setSelectedTransmitter({value, trackerId: scopedTrackerId}));
+        return submitRigChanges({transmitter_id: value});
     }
 
     function handleVFO1Change(event) {
-        const vfo1Value = event.target.value;
-        dispatch(setVFO1({ value: vfo1Value, trackerId: scopedTrackerId }));
-
-        const data = {
-            ...effectiveTrackingState,
-            'tracker_id': scopedTrackerId,
-            'norad_id': effectiveSatelliteId,
-            'rotator_state': effectiveTrackingState['rotator_state'],
-            'rig_state': effectiveTrackingState['rig_state'],
-            'group_id': effectiveGroupId,
-            'rig_id': effectiveSelectedRadioRig,
-            'rotator_id': effectiveSelectedRotator,
-            'transmitter_id': effectiveSelectedTransmitter,
-            'rig_vfo': effectiveSelectedRigVFO,
-            'vfo1': vfo1Value,
-            'vfo2': effectiveSelectedVFO2,
-        };
-
-        dispatch(setTrackingStateInBackend({ socket: socket, data: data}))
-            .unwrap()
-            .then((response) => {
-
-            })
-            .catch((error) => {
-
-            });
+        const value = event.target.value;
+        dispatch(setVFO1({value, trackerId: scopedTrackerId}));
+        return submitRigChanges({vfo1: value});
     }
 
     function handleVFO2Change(event) {
-        const vfo2Value = event.target.value;
-        dispatch(setVFO2({ value: vfo2Value, trackerId: scopedTrackerId }));
-
-        const data = {
-            ...effectiveTrackingState,
-            'tracker_id': scopedTrackerId,
-            'norad_id': effectiveSatelliteId,
-            'rotator_state': effectiveTrackingState['rotator_state'],
-            'rig_state': effectiveTrackingState['rig_state'],
-            'group_id': effectiveGroupId,
-            'rig_id': effectiveSelectedRadioRig,
-            'rotator_id': effectiveSelectedRotator,
-            'transmitter_id': effectiveSelectedTransmitter,
-            'rig_vfo': effectiveSelectedRigVFO,
-            'vfo1': effectiveSelectedVFO1,
-            'vfo2': vfo2Value,
-        };
-
-        dispatch(setTrackingStateInBackend({ socket: socket, data: data}))
-            .unwrap()
-            .then((response) => {
-
-            })
-            .catch((error) => {
-
-            });
+        const value = event.target.value;
+        dispatch(setVFO2({value, trackerId: scopedTrackerId}));
+        return submitRigChanges({vfo2: value});
     }
 
     function handleVFOSwap() {
-        // Swap VFO1 and VFO2 values
-        const tempVFO1 = effectiveSelectedVFO1;
-        const tempVFO2 = effectiveSelectedVFO2;
-
-        dispatch(setVFO1({ value: tempVFO2, trackerId: scopedTrackerId }));
-        dispatch(setVFO2({ value: tempVFO1, trackerId: scopedTrackerId }));
-
-        const data = {
-            ...effectiveTrackingState,
-            'tracker_id': scopedTrackerId,
-            'norad_id': effectiveSatelliteId,
-            'rotator_state': effectiveTrackingState['rotator_state'],
-            'rig_state': effectiveTrackingState['rig_state'],
-            'group_id': effectiveGroupId,
-            'rig_id': effectiveSelectedRadioRig,
-            'rotator_id': effectiveSelectedRotator,
-            'transmitter_id': effectiveSelectedTransmitter,
-            'rig_vfo': effectiveSelectedRigVFO,
-            'vfo1': tempVFO2,
-            'vfo2': tempVFO1,
-        };
-
-        dispatch(setTrackingStateInBackend({ socket: socket, data: data}))
-            .unwrap()
-            .then((response) => {
-
-            })
-            .catch((error) => {
-
-            });
+        dispatch(setVFO1({value: effectiveSelectedVFO2, trackerId: scopedTrackerId}));
+        dispatch(setVFO2({value: effectiveSelectedVFO1, trackerId: scopedTrackerId}));
+        return submitRigChanges({vfo1: effectiveSelectedVFO2, vfo2: effectiveSelectedVFO1});
     }
 
-    function connectRig() {
-        const data = {
-            ...effectiveTrackingState,
-            'tracker_id': scopedTrackerId,
-            'rig_state': RIG_STATES.CONNECTED,
-            'rig_id': effectiveSelectedRadioRig,
-            'rig_vfo': effectiveSelectedRigVFO,
-            'vfo1': effectiveSelectedVFO1,
-            'vfo2': effectiveSelectedVFO2,
-        };
-        dispatch(setTrackingStateInBackend({ socket, data: data}));
-    }
-
-    function disconnectRig() {
-        const data = {
-            ...effectiveTrackingState,
-            'tracker_id': scopedTrackerId,
-            'rig_state': RIG_STATES.DISCONNECTED,
-            'rig_id': effectiveSelectedRadioRig,
-            'rig_vfo': effectiveSelectedRigVFO,
-            'vfo1': effectiveSelectedVFO1,
-            'vfo2': effectiveSelectedVFO2,
-        };
-        dispatch(setTrackingStateInBackend({ socket, data: data}));
-    }
+    const connectRig = () => submitRigChanges({rig_state: RIG_STATES.CONNECTED});
+    const disconnectRig = () => submitRigChanges({rig_state: RIG_STATES.DISCONNECTED});
 
     return (
         <>
@@ -621,82 +292,17 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
                 {t('rig_control.title', { defaultValue: 'Radio Rig Control' })}
             </TitleBar>
 
-            <Grid container spacing={{ xs: 0, md: 0 }} columns={{ xs: 12, sm: 12, md: 12 }}>
-                <Grid
-                    size={{ xs: 12, sm: 12, md: 12 }}
-                    sx={{
-                        px: 1.5,
-                        py: 1.05,
-                        background: (() => {
-                            if (!isSocketConnected) {
-                                return (theme) => `linear-gradient(135deg, ${theme.palette.overlay.light} 0%, ${theme.palette.overlay.main} 100%)`;
-                            }
-                            if (resolvedRigLedStatus === RIG_LED_STATUS.TRACKING) {
-                                return (theme) => `linear-gradient(135deg, ${theme.palette.success.main}26 0%, ${theme.palette.success.main}0D 100%)`;
-                            }
-                            if (resolvedRigLedStatus === RIG_LED_STATUS.STOPPED) {
-                                return (theme) => `linear-gradient(135deg, ${theme.palette.info.main}26 0%, ${theme.palette.info.main}0D 100%)`;
-                            }
-                            if (resolvedRigLedStatus === RIG_LED_STATUS.CONNECTED) {
-                                return (theme) => `linear-gradient(135deg, ${theme.palette.info.main}26 0%, ${theme.palette.info.main}0D 100%)`;
-                            }
-                            return (theme) => `linear-gradient(135deg, ${theme.palette.action.disabledBackground} 0%, ${theme.palette.action.hover} 100%)`;
-                        })(),
-                        borderBottom: '1px solid',
-                        borderColor: 'divider'
-                    }}
-                >
-                    <Box
-                        title={
-                            `${selectedRigDevice ? `${selectedRigDevice.name} (${selectedRigDevice.host}:${selectedRigDevice.port})` : 'No rig selected'} | ` +
-                            `Socket ${isSocketConnected ? 'Online' : 'Offline'} | ` +
-                            `Updated ${lastUpdateAge}s | ` +
-                            `Cmd ${commandStateLabel}` +
-                            (activeRigCommand?.status === TRACKER_COMMAND_STATUS.FAILED && activeRigCommand?.reason ? ` | ${activeRigCommand.reason}` : '')
-                        }
-                        sx={{
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: 0.45,
-                            minWidth: 0,
-                        }}
-                    >
-                        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', minWidth: 0, gap: 0.7 }}>
-                            <Box sx={{ display: 'inline-flex', alignItems: 'center', minWidth: 0 }}>
-                                <Box
-                                    sx={{
-                                        width: 9,
-                                        height: 9,
-                                        borderRadius: '50%',
-                                        mr: 0.8,
-                                        flexShrink: 0,
-                                        bgcolor: rigStatusLedColor,
-                                    }}
-                                />
-                                <Box sx={{ minWidth: 0 }}>
-                                    <Typography variant="caption" noWrap sx={{ display: 'block', fontWeight: 800, fontSize: '0.72rem', lineHeight: 1.1 }}>
-                                        {selectedRigDevice ? selectedRigDevice.name : 'No rig selected'}
-                                    </Typography>
-                                    <Typography variant="caption" noWrap sx={{ display: 'block', color: 'text.secondary', fontSize: '0.62rem', lineHeight: 1.1 }}>
-                                        {rigStatusChip.label}
-                                    </Typography>
-                                </Box>
-                            </Box>
-                            <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.4, flexShrink: 0 }}>
-                                <commandStatusIcon.Icon sx={{ fontSize: '0.8rem', color: commandStatusIcon.color }} />
-                                <Typography variant="caption" sx={{ fontSize: '0.62rem', color: 'text.secondary' }}>
-                                    {`${lastUpdateAge}s`}
-                                </Typography>
-                            </Box>
-                        </Box>
-                    </Box>
-                </Grid>
+            <Grid container spacing={{ xs: 0, md: 0 }} columns={{ xs: 12, sm: 12, md: 12 }} sx={hardwareControlActionsSx}>
+                <HardwareControlHeader kind="rig" device={selectedRigDevice}
+                    emptyLabel={t('hardware_status.no_rig', {ns: 'common', defaultValue: 'No rig selected'})}
+                    status={hardwareStatus} connectionStatus={connectionStatus} command={activeRigCommand}
+                    lastUpdateAge={lastUpdateAge} />
 
                 {/* 1. Rig Selection */}
                 <Grid size={{ xs: 12, sm: 12, md: 12 }} style={{padding: '0.5rem 0.5rem 0rem 0.5rem'}}>
                     <Grid container direction="row" spacing={1} sx={{ alignItems: 'flex-end' }}>
                         <Grid size="grow">
-                            <FormControl disabled={!hasTargets || effectiveRigData['connected'] === true}
+                            <FormControl disabled={!hasTargets || isRigCommandBusy || effectiveRigData['connected'] === true}
                                          sx={{minWidth: 200, marginTop: 0, marginBottom: 1}} fullWidth variant="outlined" size="small">
                                 <InputLabel htmlFor="radiorig-select">{t('rig_control_labels.rig_label')}</InputLabel>
                                 <Select
@@ -752,7 +358,7 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
                                                 {t('rig_control_labels.no_rig_control')}
                                             </Typography>
                                             <Chip
-                                                label="None"
+                                                label={t('rig_control.none', { defaultValue: 'None' })}
                                                 size="small"
                                                 variant="outlined"
                                                 sx={{ ml: 'auto', height: 18, fontSize: '0.62rem' }}
@@ -795,7 +401,7 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
                         <Grid>
                             <IconButton
                                 onClick={() => setOpenQuickEditDialog(true)}
-                                disabled={!hasTargets || !effectiveSelectedRadioRigValue || effectiveSelectedRadioRigValue === 'none'}
+                                disabled={!hasTargets || isRigCommandBusy || !effectiveSelectedRadioRigValue || effectiveSelectedRadioRigValue === 'none'}
                                 sx={{
                                     height: '100%',
                                     marginBottom: 1,
@@ -823,7 +429,7 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
 
                 {/* 2. Transmitter Selection */}
                 <Grid size={{xs: 12, sm: 12, md: 12}} style={{padding: '0rem 0.5rem 0rem 0.5rem'}}>
-                    <FormControl disabled={!hasTargets || effectiveRigData['tracking'] === true}
+                    <FormControl disabled={!hasTargets || isRigCommandBusy || effectiveRigData['tracking'] === true}
                                  sx={{minWidth: 200, marginTop: 0, marginBottom: 1}} fullWidth variant="outlined" size="small">
                         <InputLabel htmlFor="transmitter-select">{t('rig_control_labels.transmitter_label')}</InputLabel>
                         <Select
@@ -896,7 +502,7 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
                         {/* VFO dropdowns container */}
                         <Box sx={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 1 }}>
                             {/* VFO 1 */}
-                            <FormControl disabled={!hasTargets || effectiveRigData['tracking'] === true}
+                            <FormControl disabled={!hasTargets || isRigCommandBusy || effectiveRigData['tracking'] === true}
                                          sx={{marginTop: 0, marginBottom: 0}} fullWidth variant="outlined" size="small">
                                 <InputLabel htmlFor="vfo1-select">VFO 1</InputLabel>
                                 <Select
@@ -906,14 +512,14 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
                                         handleVFO1Change(event);
                                     }}
                                     size="small"
-                                    label="VFO 1">
-                                    <MenuItem value="none">[none]</MenuItem>
+                                    label={t('rig_control.vfo_1', { defaultValue: 'VFO 1' })}>
+                                    <MenuItem value="none">{t('rig_control.none_option', { defaultValue: '[none]' })}</MenuItem>
                                     <MenuItem value="uplink">
                                         {effectiveSelectedTransmitter && effectiveSelectedTransmitter !== "none" && effectiveRigData?.transmitters?.length > 0 ? (
                                             (() => {
                                                 const transmitter = effectiveRigData.transmitters.find(t => t.id === effectiveSelectedTransmitter);
                                                 return transmitter ? (
-                                                    <>Uplink: {preciseHumanizeFrequency(transmitter.uplink_observed_freq || 0)}</>
+                                                    <>{t('rig_control.uplink', { defaultValue: 'Uplink:' })} {preciseHumanizeFrequency(transmitter.uplink_observed_freq || 0)}</>
                                                 ) : "Uplink";
                                             })()
                                         ) : "Uplink"}
@@ -923,7 +529,7 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
                                             (() => {
                                                 const transmitter = effectiveRigData.transmitters.find(t => t.id === effectiveSelectedTransmitter);
                                                 return transmitter ? (
-                                                    <>Downlink: {preciseHumanizeFrequency(transmitter.downlink_observed_freq || 0)}</>
+                                                    <>{t('rig_control.downlink', { defaultValue: 'Downlink:' })} {preciseHumanizeFrequency(transmitter.downlink_observed_freq || 0)}</>
                                                 ) : "Downlink";
                                             })()
                                         ) : "Downlink"}
@@ -932,7 +538,7 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
                             </FormControl>
 
                             {/* VFO 2 */}
-                            <FormControl disabled={!hasTargets || effectiveRigData['tracking'] === true}
+                            <FormControl disabled={!hasTargets || isRigCommandBusy || effectiveRigData['tracking'] === true}
                                          sx={{marginTop: 0, marginBottom: 1}} fullWidth variant="outlined" size="small">
                                 <InputLabel htmlFor="vfo2-select">VFO 2</InputLabel>
                                 <Select
@@ -942,14 +548,14 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
                                         handleVFO2Change(event);
                                     }}
                                     size="small"
-                                    label="VFO 2">
-                                    <MenuItem value="none">[none]</MenuItem>
+                                    label={t('rig_control.vfo_2', { defaultValue: 'VFO 2' })}>
+                                    <MenuItem value="none">{t('rig_control.none_option', { defaultValue: '[none]' })}</MenuItem>
                                     <MenuItem value="downlink">
                                         {effectiveSelectedTransmitter && effectiveSelectedTransmitter !== "none" && effectiveRigData?.transmitters?.length > 0 ? (
                                             (() => {
                                                 const transmitter = effectiveRigData.transmitters.find(t => t.id === effectiveSelectedTransmitter);
                                                 return transmitter ? (
-                                                    <>Downlink: {preciseHumanizeFrequency(transmitter.downlink_observed_freq || 0)}</>
+                                                    <>{t('rig_control.downlink', { defaultValue: 'Downlink:' })} {preciseHumanizeFrequency(transmitter.downlink_observed_freq || 0)}</>
                                                 ) : "Downlink";
                                             })()
                                         ) : "Downlink"}
@@ -959,7 +565,7 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
                                             (() => {
                                                 const transmitter = effectiveRigData.transmitters.find(t => t.id === effectiveSelectedTransmitter);
                                                 return transmitter ? (
-                                                    <>Uplink: {preciseHumanizeFrequency(transmitter.uplink_observed_freq || 0)}</>
+                                                    <>{t('rig_control.uplink', { defaultValue: 'Uplink:' })} {preciseHumanizeFrequency(transmitter.uplink_observed_freq || 0)}</>
                                                 ) : "Uplink";
                                             })()
                                         ) : "Uplink"}
@@ -972,7 +578,7 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
                         <Box sx={{ display: 'flex', alignItems: 'stretch', flexShrink: 0 }}>
                             <IconButton
                                 onClick={handleVFOSwap}
-                                disabled={!hasTargets || effectiveRigData['tracking'] === true}
+                                disabled={!hasTargets || isRigCommandBusy || effectiveRigData['tracking'] === true}
                                 sx={{
                                     height: 'calc(100% - 5px)',
                                     borderRadius: 1,
@@ -987,7 +593,7 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
                                         color: 'action.disabled',
                                     }
                                 }}
-                                title="Swap VFO 1 and VFO 2">
+                                title={t('rig_control.swap_vfo_1_and_vfo_2', { defaultValue: 'Swap VFO 1 and VFO 2' })}>
                                 <SwapVertIcon />
                             </IconButton>
                         </Box>
@@ -1003,7 +609,7 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
                                 <Grid container direction="row" sx={{alignItems: "center", gap: 0}}>
                                     <Grid size="auto" style={{minWidth: '100px'}}>
                                         <Typography variant="body2" sx={{color: 'text.secondary'}}>
-                                            VFO 1
+                                            {t('rig_control.vfo_1', { defaultValue: 'VFO 1' })}
                                         </Typography>
                                     </Grid>
                                     <Grid size="grow" style={{textAlign: 'right'}}>
@@ -1019,7 +625,7 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
                                 <Grid container direction="row" sx={{alignItems: "center", gap: 0}}>
                                     <Grid size="auto" style={{minWidth: '100px'}}>
                                         <Typography variant="body2" sx={{color: 'text.secondary'}}>
-                                            VFO 2
+                                            {t('rig_control.vfo_2', { defaultValue: 'VFO 2' })}
                                         </Typography>
                                     </Grid>
                                     <Grid size="grow" style={{textAlign: 'right'}}>
@@ -1057,11 +663,11 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
                         <Grid size="grow" style={{paddingRight: '0.5rem', flex: 1}}>
                             <Tooltip title={connectRigDisabled ? connectRigDisabledReason : ''}>
                                 <span style={{ display: 'block' }}>
-                                    <Button
+                                    <CapsButton
                                         disabled={connectRigDisabled}
                                         fullWidth={true}
-                                        variant="contained"
-                                        color="success"
+                                        variant="outlined"
+                                        color="primary" startIcon={<LinkIcon />}
                                         style={{height: '44px'}}
                                         loading={isConnectRigActionPending}
                                         onClick={() => {
@@ -1069,18 +675,18 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
                                         }}
                                     >
                                         {t('rig_control.connect')}
-                                    </Button>
+                                    </CapsButton>
                                 </span>
                             </Tooltip>
                         </Grid>
                         <Grid size="grow" style={{paddingRight: '0rem', flex: 1}}>
                             <Tooltip title={disconnectRigDisabled ? disconnectRigDisabledReason : ''}>
                                 <span style={{ display: 'block' }}>
-                                    <Button
+                                    <CapsButton
                                         disabled={disconnectRigDisabled}
                                         fullWidth={true}
-                                        variant="contained"
-                                        color="error"
+                                        variant="outlined"
+                                        color="inherit" startIcon={<LinkOffIcon />}
                                         style={{height: '44px'}}
                                         loading={isDisconnectRigActionPending}
                                         onClick={() => {
@@ -1088,7 +694,7 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
                                         }}
                                     >
                                         {t('rig_control.disconnect')}
-                                    </Button>
+                                    </CapsButton>
                                 </span>
                             </Tooltip>
                         </Grid>
@@ -1103,34 +709,34 @@ const RigControl = React.memo(function RigControl({ trackerId: trackerIdOverride
                         <Grid size="grow" style={{paddingRight: '0.5rem'}}>
                             <Tooltip title={trackRigDisabled ? trackRigDisabledReason : ''}>
                                 <span style={{ display: 'block' }}>
-                                    <Button
+                                    <CapsButton
                                         fullWidth={true}
                                         disabled={trackRigDisabled}
                                         variant="contained"
-                                        color="success"
+                                        color="success" startIcon={<GpsFixedIcon />} sx={operationalButtonSx('active')}
                                         style={{height: '56px'}}
                                         loading={isTrackRigActionPending}
                                         onClick={()=>{handleTrackingStart()}}
                                     >
                                         {t('rig_control.track_radio')}
-                                    </Button>
+                                    </CapsButton>
                                 </span>
                             </Tooltip>
                         </Grid>
                         <Grid size="grow">
                             <Tooltip title={stopRigDisabled ? stopRigDisabledReason : ''}>
                                 <span style={{ display: 'block' }}>
-                                    <Button
+                                    <CapsButton
                                         fullWidth={true}
                                         disabled={stopRigDisabled}
-                                        variant="contained"
-                                        color="error"
+                                        variant="outlined"
+                                        color="inherit" startIcon={<PauseIcon />}
                                         style={{height: '56px'}}
                                         loading={isStopRigActionPending}
                                         onClick={() => {handleTrackingStop()}}
                                     >
-                                        {t('rig_control.stop')}
-                                    </Button>
+                                        {t('rig_control.pause_tracking', {defaultValue: 'Pause tracking'})}
+                                    </CapsButton>
                                 </span>
                             </Tooltip>
                         </Grid>

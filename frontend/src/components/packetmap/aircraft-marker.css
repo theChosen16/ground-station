@@ -1,0 +1,97 @@
+.packet-aircraft-marker {
+    background: transparent;
+    border: 0;
+    overflow: visible;
+}
+
+.packet-aircraft-content {
+    --aircraft-lift: 12px;
+    position: relative;
+    width: 100%;
+    height: 100%;
+}
+
+.packet-aircraft-content::before {
+    /* Join both centers using the same lift; zero lift leaves no visible line. */
+    content: '';
+    position: absolute;
+    left: 50%;
+    bottom: 50%;
+    height: var(--aircraft-lift);
+    border-left: 1px dotted rgb(160 170 180 / 55%);
+    transform: translateX(-50%);
+    /* The marker sits above the separate shadow layer; keep its line below the plane. */
+    z-index: 0;
+    pointer-events: none;
+}
+
+.packet-aircraft-symbol,
+.packet-aircraft-crosshair {
+    position: absolute;
+    inset: 0;
+    transform: translateY(calc(-1 * var(--aircraft-lift)));
+    z-index: 1;
+}
+
+.packet-aircraft-symbol > svg {
+    display: block;
+    transform-origin: center;
+    filter: drop-shadow(0 1px 2px rgb(0 0 0 / 65%));
+}
+
+.packet-aircraft-crosshair {
+    position: absolute;
+    /* Center on the raised 28px plane, independently of its heading and shadow. */
+    inset: -12px;
+    width: 52px;
+    height: 52px;
+    filter: drop-shadow(0 0 1px #000);
+    pointer-events: none;
+}
+
+.packet-aircraft-selected .packet-aircraft-label {
+    /* Leave room above the square and its upper tick. */
+    bottom: calc(100% + var(--aircraft-lift) + 16px);
+}
+
+.packet-marker-stale .packet-aircraft-symbol,
+.packet-marker-stale .packet-aircraft-label {
+    /* Fade received data while keeping the selection crosshair in full color. */
+    filter: grayscale(1);
+    opacity: 0.65;
+}
+
+.packet-aircraft-shadow {
+    position: absolute;
+    inset: 0;
+    opacity: 0.45;
+    /* Darken the same symbol into a silhouette without changing its shape. */
+    filter: brightness(0) blur(0.6px);
+    pointer-events: none;
+}
+
+.packet-aircraft-shadow > svg {
+    display: block;
+    transform-origin: center;
+}
+
+.packet-marker-stale .packet-aircraft-shadow {
+    opacity: calc(0.45 * 0.65);
+}
+
+.packet-aircraft-label {
+    position: absolute;
+    left: 50%;
+    bottom: calc(100% + var(--aircraft-lift) + 4px);
+    transform: translateX(-50%);
+    padding: 1px 4px;
+    border-radius: 3px;
+    background: rgb(18 25 30 / 75%);
+    color: #f5f5f5;
+    font-size: 10px;
+    font-weight: 500;
+    line-height: 1.4;
+    white-space: nowrap;
+    pointer-events: none;
+    user-select: none;
+}

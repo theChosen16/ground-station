@@ -8,6 +8,7 @@ import {
     DialogActions,
     DialogContent,
     DialogTitle,
+    FormHelperText,
     FormControlLabel,
     MenuItem,
     Stack,
@@ -19,10 +20,13 @@ import Button from '@mui/material/Button';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch } from 'react-redux';
 import { useTranslation } from 'react-i18next';
+import CapsButton from '../common/capsbutton.jsx';
 import { submitOrEditSatellite } from './satellite-slice.jsx';
 import { useSocket } from '../common/socket.jsx';
+import { useDelayedUnmount } from '../../hooks/useDelayedUnmount.js';
+import { tabCapsLabel } from '../../utils/greekcaps.js';
 
-const normalizeSatelliteFormValues = (satelliteData) => {
+export const normalizeSatelliteFormValues = (satelliteData) => {
     if (!satelliteData) {
         return {
             id: null,
@@ -39,6 +43,10 @@ const normalizeSatelliteFormValues = (satelliteData) => {
             alternative_name: '',
             website: '',
             image: '',
+            orbit_epoch: '',
+            orbit_fetched_at: '',
+            orbit_first_seen_at: '',
+            orbit_changed_at: '',
         };
     }
 
@@ -94,12 +102,21 @@ const normalizeSatelliteFormValues = (satelliteData) => {
         orbit_model_kind: orbitModelKind,
         orbit_central_body: orbitCentralBody,
         orbit_epoch: orbitEpoch,
+        orbit_fetched_at: String(
+            details.orbit_fetched_at ?? satelliteData.orbit_fetched_at ?? '',
+        ).trim(),
+        orbit_first_seen_at: String(
+            details.orbit_first_seen_at ?? satelliteData.orbit_first_seen_at ?? '',
+        ).trim(),
+        orbit_changed_at: String(
+            details.orbit_changed_at ?? satelliteData.orbit_changed_at ?? '',
+        ).trim(),
         orbit_omm_payload: orbitOmmPayload,
     };
 };
 
-const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
-    const { t } = useTranslation('satellites');
+const SatelliteEditDialogContent = ({ open, onClose, satelliteData, onSaved }) => {
+    const { t, i18n } = useTranslation('satellites');
     const dispatch = useDispatch();
     const { socket } = useSocket();
 
@@ -110,6 +127,7 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
     const [hasLocalEdits, setHasLocalEdits] = useState(false);
     const [activeTab, setActiveTab] = useState(0);
     const initializedSatelliteIdRef = useRef(null);
+    const frequencyViolationHelpId = React.useId();
 
     useEffect(() => {
         if (!open) {
@@ -174,8 +192,8 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
         name: !String(formValues.name || '').trim(),
         norad_id: !formValues.id
             && (formValues.norad_id === '' || formValues.norad_id === null || formValues.norad_id === undefined),
-        tle1: !tle1Trimmed,
-        tle2: !tle2Trimmed,
+        tle1: !requiresOmmPayload && !tle1Trimmed,
+        tle2: !requiresOmmPayload && !tle2Trimmed,
         orbit_model_kind: !supportedModelKinds.includes(normalizedModelKind),
         orbit_central_body: !supportedCentralBodies.includes(normalizedCentralBody),
         orbit_omm_payload: requiresOmmPayload ? Boolean(parsedOmmPayload.error) : false,
@@ -306,15 +324,25 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
                     })
                     : t('satellite_database.dialog_title_add')}
             </DialogTitle>
-            <DialogContent sx={{ bgcolor: 'background.paper', px: 3, py: 3 }}>
+            <DialogContent
+                sx={{
+                    bgcolor: (theme) => (
+                        theme.palette.mode === 'dark'
+                            ? theme.palette.background.elevated
+                            : theme.palette.background.paper
+                    ),
+                    px: 3,
+                    py: 3,
+                }}
+            >
                 <Tabs
                     value={activeTab}
                     onChange={(_event, value) => setActiveTab(value)}
-                    aria-label="satellite edit tabs"
+                    aria-label={t('satellite_edit_dialog.satellite_edit_tabs', { defaultValue: 'satellite edit tabs' })}
                     sx={{ mt: 1.5, borderBottom: (theme) => `1px solid ${theme.palette.divider}` }}
                 >
-                    <Tab label={t('satellite_database.tab_general', { defaultValue: 'General' })} />
-                    <Tab label={t('satellite_database.tab_orbital', { defaultValue: 'Orbital' })} />
+                    <Tab label={tabCapsLabel(t('satellite_database.tab_general', { defaultValue: 'General' }), i18n)} />
+                    <Tab label={tabCapsLabel(t('satellite_database.tab_orbital', { defaultValue: 'Orbital' }), i18n)} />
                 </Tabs>
                 <Stack spacing={2} sx={{ mt: 2.5 }}>
                     {submitError ? (
@@ -337,6 +365,7 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
                                 size="small"
                                 error={Boolean(validationErrors.name || submitErrorFields.name)}
                                 disabled={isSubmitting}
+                                helperText={t('satellite_edit_dialog.help.name')}
                             />
                             <TextField
                                 label={t('satellite_database.norad_id')}
@@ -349,6 +378,7 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
                                 disabled={Boolean(formValues.id) || isSubmitting}
                                 size="small"
                                 error={Boolean(validationErrors.norad_id || submitErrorFields.norad_id)}
+                                helperText={t('satellite_edit_dialog.help.norad_id')}
                             />
                             <TextField
                                 label={t('satellite_database.sat_id')}
@@ -358,6 +388,7 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
                                 fullWidth
                                 size="small"
                                 disabled={isSubmitting}
+                                helperText={t('satellite_edit_dialog.help.sat_id')}
                             />
                             <TextField
                                 label={t('satellite_database.status')}
@@ -367,19 +398,26 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
                                 fullWidth
                                 size="small"
                                 disabled={isSubmitting}
+                                helperText={t('satellite_edit_dialog.help.status')}
                             />
-                            <FormControlLabel
-                                control={(
-                                    <Checkbox
-                                        checked={Boolean(formValues.is_frequency_violator)}
-                                        onChange={handleCheckboxChange}
-                                        name="is_frequency_violator"
-                                        size="small"
-                                        disabled={isSubmitting}
-                                    />
-                                )}
-                                label={t('satellite_database.is_frequency_violator')}
-                            />
+                            <Box>
+                                <FormControlLabel
+                                    control={(
+                                        <Checkbox
+                                            checked={Boolean(formValues.is_frequency_violator)}
+                                            onChange={handleCheckboxChange}
+                                            name="is_frequency_violator"
+                                            size="small"
+                                            disabled={isSubmitting}
+                                            inputProps={{ 'aria-describedby': frequencyViolationHelpId }}
+                                        />
+                                    )}
+                                    label={t('satellite_database.is_frequency_violator')}
+                                />
+                                <FormHelperText id={frequencyViolationHelpId} sx={{ ml: 4, mt: -0.5 }}>
+                                    {t('satellite_edit_dialog.help.is_frequency_violator')}
+                                </FormHelperText>
+                            </Box>
                             <TextField
                                 label={t('satellite_database.operator')}
                                 name="operator"
@@ -388,6 +426,7 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
                                 fullWidth
                                 size="small"
                                 disabled={isSubmitting}
+                                helperText={t('satellite_edit_dialog.help.operator')}
                             />
                             <TextField
                                 label={t('satellite_database.countries')}
@@ -397,6 +436,7 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
                                 fullWidth
                                 size="small"
                                 disabled={isSubmitting}
+                                helperText={t('satellite_edit_dialog.help.countries')}
                             />
                             <TextField
                                 label={t('satellite_database.name_other')}
@@ -406,6 +446,7 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
                                 fullWidth
                                 size="small"
                                 disabled={isSubmitting}
+                                helperText={t('satellite_edit_dialog.help.name_other')}
                             />
                             <TextField
                                 label={t('satellite_database.alternative_name')}
@@ -415,6 +456,7 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
                                 fullWidth
                                 size="small"
                                 disabled={isSubmitting}
+                                helperText={t('satellite_edit_dialog.help.alternative_name')}
                             />
                             <TextField
                                 label={t('satellite_database.website')}
@@ -424,6 +466,7 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
                                 fullWidth
                                 size="small"
                                 disabled={isSubmitting}
+                                helperText={t('satellite_edit_dialog.help.website')}
                             />
                             <TextField
                                 label={t('satellite_database.image')}
@@ -433,6 +476,7 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
                                 fullWidth
                                 size="small"
                                 disabled={isSubmitting}
+                                helperText={t('satellite_edit_dialog.help.image')}
                             />
                         </Box>
                     )}
@@ -448,6 +492,7 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
                                 size="small"
                                 error={Boolean(validationErrors.orbit_model_kind || submitErrorFields.orbit_model_kind)}
                                 disabled={isSubmitting}
+                                helperText={t('satellite_edit_dialog.help.orbit_model_kind')}
                             >
                                 <MenuItem value="tle">TLE</MenuItem>
                                 <MenuItem value="omm">OMM</MenuItem>
@@ -462,6 +507,7 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
                                 size="small"
                                 error={Boolean(validationErrors.orbit_central_body || submitErrorFields.orbit_central_body)}
                                 disabled={isSubmitting}
+                                helperText={t('satellite_edit_dialog.help.orbit_central_body')}
                             >
                                 <MenuItem value="earth">earth</MenuItem>
                                 <MenuItem value="moon">moon</MenuItem>
@@ -473,13 +519,14 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
                                 value={formValues.tle1 || ''}
                                 onChange={handleInputChange}
                                 fullWidth
-                                required
+                                required={!requiresOmmPayload}
                                 multiline
                                 minRows={2}
                                 size="small"
                                 error={Boolean(validationErrors.tle1 || submitErrorFields.tle1)}
                                 disabled={isSubmitting}
                                 sx={monospaceInputSx}
+                                helperText={t('satellite_edit_dialog.help.tle1')}
                             />
                             <TextField
                                 label={t('satellite_database.tle2')}
@@ -487,13 +534,14 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
                                 value={formValues.tle2 || ''}
                                 onChange={handleInputChange}
                                 fullWidth
-                                required
+                                required={!requiresOmmPayload}
                                 multiline
                                 minRows={2}
                                 size="small"
                                 error={Boolean(validationErrors.tle2 || submitErrorFields.tle2)}
                                 disabled={isSubmitting}
                                 sx={monospaceInputSx}
+                                helperText={t('satellite_edit_dialog.help.tle2')}
                             />
                             <TextField
                                 label={t('satellite_database.orbit_epoch', { defaultValue: 'Orbit Epoch (ISO 8601)' })}
@@ -504,8 +552,41 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
                                 size="small"
                                 disabled={isSubmitting}
                                 placeholder="2026-05-09T12:34:56Z"
+                                InputProps={formValues.id ? { readOnly: true } : undefined}
                                 sx={monospaceInputSx}
+                                helperText={t('satellite_edit_dialog.help.orbit_epoch')}
                             />
+                            {formValues.id && (
+                                <>
+                                    <TextField
+                                        label={t('satellite_database.orbit_fetched')}
+                                        value={formValues.orbit_fetched_at || ''}
+                                        fullWidth
+                                        size="small"
+                                        InputProps={{ readOnly: true }}
+                                        sx={monospaceInputSx}
+                                        helperText={t('satellite_edit_dialog.help.orbit_fetched_at')}
+                                    />
+                                    <TextField
+                                        label={t('satellite_database.orbit_first_seen')}
+                                        value={formValues.orbit_first_seen_at || ''}
+                                        fullWidth
+                                        size="small"
+                                        InputProps={{ readOnly: true }}
+                                        sx={monospaceInputSx}
+                                        helperText={t('satellite_edit_dialog.help.orbit_first_seen_at')}
+                                    />
+                                    <TextField
+                                        label={t('satellite_database.orbit_changed')}
+                                        value={formValues.orbit_changed_at || ''}
+                                        fullWidth
+                                        size="small"
+                                        InputProps={{ readOnly: true }}
+                                        sx={monospaceInputSx}
+                                        helperText={t('satellite_edit_dialog.help.orbit_changed_at')}
+                                    />
+                                </>
+                            )}
                             {requiresOmmPayload && (
                                 <TextField
                                     label={t('satellite_database.omm_payload', { defaultValue: 'OMM Payload (JSON object)' })}
@@ -520,6 +601,7 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
                                     error={Boolean(validationErrors.orbit_omm_payload || submitErrorFields.orbit_omm_payload)}
                                     disabled={isSubmitting}
                                     sx={monospaceInputSx}
+                                    helperText={t('satellite_edit_dialog.help.orbit_omm_payload')}
                                 />
                             )}
                         </Box>
@@ -535,20 +617,27 @@ const SatelliteEditDialog = ({ open, onClose, satelliteData, onSaved }) => {
                     gap: 2,
                 }}
             >
-                <Button onClick={handleClose} variant="outlined" disabled={isSubmitting}>
+                <CapsButton onClick={handleClose} variant="outlined" disabled={isSubmitting}>
                     {t('satellite_database.cancel')}
-                </Button>
-                <Button
+                </CapsButton>
+                <CapsButton
                     variant="contained"
                     onClick={handleSubmit}
                     color="success"
                     disabled={isSubmitDisabled || isSubmitting}
                 >
                     {formValues.id ? t('satellite_database.edit') : t('satellite_database.submit')}
-                </Button>
+                </CapsButton>
             </DialogActions>
         </Dialog>
     );
+};
+
+// Skip the dialog's hooks and subtree entirely while it is closed (after the exit transition);
+// closed dialogs otherwise re-render on every parent update.
+const SatelliteEditDialog = (props) => {
+    const shouldRender = useDelayedUnmount(props.open);
+    return shouldRender ? <SatelliteEditDialogContent {...props} /> : null;
 };
 
 export default SatelliteEditDialog;

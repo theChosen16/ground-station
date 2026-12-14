@@ -17,6 +17,24 @@
  *
  */
 
+import i18n from '../../../i18n/config.js';
+
+export const DEFAULT_VFO_COLORS = Object.freeze(['#FF0000', '#207820', '#144bff', '#9e129e']);
+
+/**
+ * Module-level translator.
+ *
+ * The DEMODULATORS/DECODERS objects below are module-level constants that are also
+ * consumed by non-React modules (the VFO redux slice, canvas/drawing utilities), where
+ * the `useTranslation` hook is unavailable. Bind a fixed-namespace translator to the
+ * shared i18n instance instead (same approach as src/config/navigation.jsx).
+ *
+ * The translated `description` fields are exposed as getters so they are resolved on
+ * every access: module constants are evaluated only once, so a plain `t(...)` value
+ * would freeze the language that was active when this module first loaded.
+ */
+const t = i18n.getFixedT(null, 'waterfall');
+
 /**
  * Global VFO Configuration Object
  *
@@ -33,7 +51,7 @@ export const DEMODULATORS = {
     NONE: {
         internalName: 'none',
         displayName: 'none',
-        description: 'No demodulation - center line only',
+        get description() { return t('vfo_config.no_demodulation_center_line_only', { defaultValue: 'No demodulation - center line only' }); },
         defaultBandwidth: 1000, // 1 kHz minimal
         minBandwidth: 100,
         maxBandwidth: 10000,
@@ -47,7 +65,7 @@ export const DEMODULATORS = {
     FM: {
         internalName: 'FM',
         displayName: 'FM',
-        description: 'Frequency Modulation - Double Sideband',
+        get description() { return t('vfo_config.frequency_modulation_double_sideband', { defaultValue: 'Frequency Modulation - Double Sideband' }); },
         defaultBandwidth: 10000, // 10 kHz
         minBandwidth: 1000,
         maxBandwidth: 100000,
@@ -61,9 +79,9 @@ export const DEMODULATORS = {
     FM_STEREO: {
         internalName: 'FM_STEREO',
         displayName: 'FMS',
-        description: 'Stereo Frequency Modulation',
+        get description() { return t('vfo_config.stereo_frequency_modulation', { defaultValue: 'Stereo Frequency Modulation' }); },
         defaultBandwidth: 150000, // 150 kHz for broadcast FM
-        minBandwidth: 1000, // allow narrowing below broadcast width (same floor as FM)
+        minBandwidth: 3000, // match the FM stereo demodulator's minimum channel width
         maxBandwidth: 200000,
         bandwidthType: 'double-sided',
         showBothEdges: true,
@@ -75,7 +93,7 @@ export const DEMODULATORS = {
     AM: {
         internalName: 'AM',
         displayName: 'AM',
-        description: 'Amplitude Modulation - Double Sideband',
+        get description() { return t('vfo_config.amplitude_modulation_double_sideband', { defaultValue: 'Amplitude Modulation - Double Sideband' }); },
         defaultBandwidth: 10000, // 10 kHz
         minBandwidth: 1000,
         maxBandwidth: 20000,
@@ -89,7 +107,7 @@ export const DEMODULATORS = {
     USB: {
         internalName: 'USB',
         displayName: 'USB',
-        description: 'Upper Sideband - Single Sideband',
+        get description() { return t('vfo_config.upper_sideband_single_sideband', { defaultValue: 'Upper Sideband - Single Sideband' }); },
         defaultBandwidth: 3000, // 3 kHz
         minBandwidth: 500,
         maxBandwidth: 10000,
@@ -103,7 +121,7 @@ export const DEMODULATORS = {
     LSB: {
         internalName: 'LSB',
         displayName: 'LSB',
-        description: 'Lower Sideband - Single Sideband',
+        get description() { return t('vfo_config.lower_sideband_single_sideband', { defaultValue: 'Lower Sideband - Single Sideband' }); },
         defaultBandwidth: 3000, // 3 kHz
         minBandwidth: 500,
         maxBandwidth: 10000,
@@ -117,7 +135,7 @@ export const DEMODULATORS = {
     CW: {
         internalName: 'CW',
         displayName: 'CW',
-        description: 'Continuous Wave (Morse) - Single Sideband',
+        get description() { return t('vfo_config.continuous_wave_morse_single_sideband', { defaultValue: 'Continuous Wave (Morse) - Single Sideband' }); },
         defaultBandwidth: 1000, // 1 kHz narrow filter
         minBandwidth: 200,
         maxBandwidth: 3000,
@@ -138,7 +156,7 @@ export const DECODERS = {
     none: {
         internalName: 'none',
         displayName: 'none',
-        description: 'No decoder',
+        get description() { return t('vfo_config.no_decoder', { defaultValue: 'No decoder' }); },
         hasStatusDisplay: false,
         hasProgressDisplay: false,
         hasTextOutput: false,
@@ -147,7 +165,7 @@ export const DECODERS = {
     sstv: {
         internalName: 'sstv',
         displayName: 'SSTV',
-        description: 'Slow Scan Television decoder',
+        get description() { return t('vfo_config.slow_scan_television_decoder', { defaultValue: 'Slow Scan Television decoder' }); },
         hasStatusDisplay: true, // shows decoder status (e.g., "detecting", "decoding")
         hasProgressDisplay: true, // shows percentage progress
         hasTextOutput: false, // no text output, outputs images
@@ -160,10 +178,26 @@ export const DECODERS = {
         bandwidthLabel: (bw) => `±${(bw / 2000).toFixed(1)}kHz`,
         lockedBandwidth: false, // allows demodulator's lock setting to apply
     },
+    geoscanimage: {
+        internalName: 'geoscanimage',
+        displayName: 'Geoscan Image',
+        get description() { return t('vfo_config.geoscan_alferov_packetised_jpeg_image_decoder_fs', { defaultValue: 'Geoscan/Alferov packetised JPEG image decoder (FSK)' }); },
+        hasStatusDisplay: true,
+        hasProgressDisplay: false,
+        hasTextOutput: false,
+        hasModeDisplay: true,
+        defaultBandwidth: 20000,
+        bandwidthType: 'double-sided',
+        showBothEdges: true,
+        allowLeftEdgeDrag: true,
+        allowRightEdgeDrag: true,
+        bandwidthLabel: (bw) => `±${(bw / 2000).toFixed(1)}kHz`,
+        lockedBandwidth: false,
+    },
     morse: {
         internalName: 'morse',
         displayName: 'Morse',
-        description: 'Morse code (CW) decoder',
+        get description() { return t('vfo_config.morse_code_cw_decoder', { defaultValue: 'Morse code (CW) decoder' }); },
         hasStatusDisplay: false, // no status, always listening
         hasProgressDisplay: false, // no progress bar
         hasTextOutput: true, // outputs decoded text
@@ -180,42 +214,69 @@ export const DECODERS = {
         allowRightEdgeDrag: true,
         bandwidthLabel: (bw) => `${(bw / 1000).toFixed(1)}kHz`,
     },
-    apt: {
-        internalName: 'apt',
-        displayName: 'APT',
-        description: 'Automatic Picture Transmission (NOAA weather satellites)',
+    lora: {
+        internalName: 'lora',
+        displayName: 'LoRa',
+        get description() { return t('vfo_config.lora_decoder_processes_raw_iq_no_demodulator', { defaultValue: 'LoRa decoder (processes raw IQ, no demodulator)' }); },
         hasStatusDisplay: true,
-        hasProgressDisplay: true,
+        hasProgressDisplay: false,
         hasTextOutput: false,
-        hasModeDisplay: false,
-        defaultBandwidth: 40000, // 40 kHz for APT (NOAA APT signal bandwidth)
+        hasModeDisplay: true, // shows LoRa parameters (SF, BW, CR)
+        defaultBandwidth: 125000, // Actual receiver bandwidth comes from LoRa parameters
+        bandwidthType: 'double-sided',
+        showBothEdges: true,
+        allowLeftEdgeDrag: false,
+        allowRightEdgeDrag: false,
+        bandwidthLabel: (bw) => `BW${bw / 1000}kHz`,
+        lockedBandwidth: true, // bandwidth is determined by LoRa parameters, not user-adjustable
+    },
+    adsb: {
+        internalName: 'adsb', displayName: 'ADS-B',
+        get description() { return t('vfo_config.adsb', {defaultValue: '1090 MHz aircraft decoder (readsb)'}); },
+        hasStatusDisplay: true, hasProgressDisplay: false, hasTextOutput: false, hasModeDisplay: false,
+        defaultBandwidth: 2000000, minBandwidth: 2000000, maxBandwidth: 2000000,
+        bandwidthType: 'double-sided', showBothEdges: true,
+        allowLeftEdgeDrag: false, allowRightEdgeDrag: false,
+        bandwidthLabel: () => '2 MHz', lockedBandwidth: true,
+    },
+    radiosonde: {
+        internalName: 'radiosonde',
+        displayName: 'Radiosonde',
+        get description() { return t('vfo_config.radiosonde', { defaultValue: 'Automatic RS41, DFM and M10/M20 radiosonde decoder' }); },
+        hasStatusDisplay: true,
+        hasProgressDisplay: false,
+        hasTextOutput: false,
+        hasModeDisplay: true,
+        defaultBandwidth: 20000,
+        minBandwidth: 8000,
+        maxBandwidth: 30000,
         bandwidthType: 'double-sided',
         showBothEdges: true,
         allowLeftEdgeDrag: true,
         allowRightEdgeDrag: true,
         bandwidthLabel: (bw) => `±${(bw / 2000).toFixed(1)}kHz`,
-        lockedBandwidth: false, // allows demodulator's lock setting to apply
+        lockedBandwidth: false,
     },
-    lora: {
-        internalName: 'lora',
-        displayName: 'LoRa',
-        description: 'LoRa decoder (processes raw IQ, no demodulator)',
+    gnss: {
+        internalName: 'gnss',
+        displayName: 'GNSS',
+        get description() { return t('vfo_config.gnss_sdr_decoder_wideband_raw_iq_no_demodulator', { defaultValue: 'GNSS-SDR decoder (wideband raw IQ, no demodulator)' }); },
         hasStatusDisplay: true,
         hasProgressDisplay: false,
         hasTextOutput: false,
-        hasModeDisplay: true, // shows LoRa parameters (SF, BW, CR)
-        defaultBandwidth: 500000, // 500 kHz for LoRa (auto-detects 125/250/500 kHz signals)
-        bandwidthType: 'center-only', // only show center line for raw IQ
-        showBothEdges: false,
+        hasModeDisplay: false,
+        defaultBandwidth: 2000000, // 2 MHz default for initial L1 acquisition window
+        bandwidthType: 'double-sided',
+        showBothEdges: true,
         allowLeftEdgeDrag: false,
         allowRightEdgeDrag: false,
-        bandwidthLabel: (bw) => '',
-        lockedBandwidth: true, // bandwidth is determined by LoRa parameters, not user-adjustable
+        bandwidthLabel: (bw) => `±${(bw / 2000000).toFixed(2)}MHz`,
+        lockedBandwidth: true, // keep wide marker stable for the GNSS path
     },
     gmsk: {
         internalName: 'gmsk',
         displayName: 'GMSK',
-        description: 'GMSK decoder (Gaussian MSK, processes raw IQ, no demodulator)',
+        get description() { return t('vfo_config.gmsk_decoder_gaussian_msk_processes_raw_iq_no_de', { defaultValue: 'GMSK decoder (Gaussian MSK, processes raw IQ, no demodulator)' }); },
         hasStatusDisplay: true,
         hasProgressDisplay: false,
         hasTextOutput: false,
@@ -239,7 +300,7 @@ export const DECODERS = {
     gfsk: {
         internalName: 'gfsk',
         displayName: 'GFSK',
-        description: 'GFSK decoder (Gaussian FSK, processes raw IQ, no demodulator)',
+        get description() { return t('vfo_config.gfsk_decoder_gaussian_fsk_processes_raw_iq_no_de', { defaultValue: 'GFSK decoder (Gaussian FSK, processes raw IQ, no demodulator)' }); },
         hasStatusDisplay: true,
         hasProgressDisplay: false,
         hasTextOutput: false,
@@ -263,7 +324,7 @@ export const DECODERS = {
     fsk: {
         internalName: 'fsk',
         displayName: 'FSK',
-        description: 'FSK decoder (Frequency Shift Keying, processes raw IQ, no demodulator)',
+        get description() { return t('vfo_config.fsk_decoder_frequency_shift_keying_processes_raw', { defaultValue: 'FSK decoder (Frequency Shift Keying, processes raw IQ, no demodulator)' }); },
         hasStatusDisplay: true,
         hasProgressDisplay: false,
         hasTextOutput: false,
@@ -287,7 +348,7 @@ export const DECODERS = {
     bpsk: {
         internalName: 'bpsk',
         displayName: 'BPSK',
-        description: 'BPSK decoder with AX.25 support (processes raw IQ, no demodulator)',
+        get description() { return t('vfo_config.bpsk_decoder_with_ax_25_support_processes_raw_iq', { defaultValue: 'BPSK decoder with AX.25 support (processes raw IQ, no demodulator)' }); },
         hasStatusDisplay: true,
         hasProgressDisplay: false,
         hasTextOutput: false,
@@ -308,21 +369,21 @@ export const DECODERS = {
             return 30000; // fallback to default
         },
     },
-    afsk: {
-        internalName: 'afsk',
-        displayName: 'AFSK',
-        description: 'Audio FSK decoder (APRS, packet radio - requires FM demodulator)',
+    aprs: {
+        internalName: 'aprs',
+        displayName: 'APRS',
+        get description() { return t('vfo_config.aprs_bell_202_decoder_processes_raw_iq_with_inte', { defaultValue: 'APRS Bell 202 decoder (processes raw IQ with integrated FM demodulation)' }); },
         hasStatusDisplay: true,
         hasProgressDisplay: false,
         hasTextOutput: false,
         hasModeDisplay: false,
-        defaultBandwidth: 12500, // 12.5 kHz for AFSK (typical FM channel bandwidth)
+        defaultBandwidth: 12500,
         bandwidthType: 'double-sided',
         showBothEdges: true,
-        allowLeftEdgeDrag: true,
-        allowRightEdgeDrag: true,
+        allowLeftEdgeDrag: false,
+        allowRightEdgeDrag: false,
         bandwidthLabel: (bw) => `±${(bw / 2000).toFixed(1)}kHz`,
-        lockedBandwidth: false, // allows user adjustment (FM carrier bandwidth)
+        lockedBandwidth: true,
     },
 };
 
@@ -645,7 +706,7 @@ export const normalizeTransmitterMode = (mode) => {
  * Import them here for backwards compatibility
  */
 export {
-    DECODER_PARAMETERS,
+    getDecoderParameterDefinitions,
     getDecoderParameters,
     getDecoderDefaultParameters,
     mapParametersToBackend
@@ -670,16 +731,22 @@ export const getDefaultVFOConfig = () => {
         stepSize: 1000,
         transcriptionEnabled: false,
         transcriptionLanguage: 'auto',
+        transcriptionTranslateTo: 'none',
+        transcriptionTranslationBackend: 'none',
 
         // Decoder-specific parameters (flat object, prefixed by decoder type)
         parameters: {
-            // LoRa parameters (defaults from TinyGS)
+            // LoRa parameters; select the satellite-specific PHY settings
             lora_sf: 7,                    // Spreading Factor (7-12)
             lora_bw: 125000,               // Bandwidth in Hz
             lora_cr: 1,                    // Coding Rate (1=4/5, 2=4/6, 3=4/7, 4=4/8)
-            lora_sync_word: [0x08, 0x10],  // Sync word (TinyGS default)
+            lora_sync_word: [0x12],        // Network byte (satellite-specific)
             lora_preamble_len: 8,          // Preamble length
-            lora_fldro: false,             // Low Data Rate Optimization
+            lora_ldro_mode: 2,            // Automatic low data rate optimization
+            lora_implicit_header: false,
+            lora_payload_length: 255,
+            lora_has_crc: true,
+            lora_invert_iq: false,
 
             // FSK/GMSK/GFSK parameters (future - TODO)
             // fsk_baudrate: 9600,
@@ -691,6 +758,16 @@ export const getDefaultVFOConfig = () => {
             // bpsk_differential: false,
             // bpsk_framing: 'ax25',
 
+            // GNSS-SDR parameters
+            gnss_sample_rate: 4000000,
+            gnss_total_channels: 24,
+            gnss_output_rate_ms: 500,
+            gnss_doppler_max: 6000,
+            gnss_enable_gps: true,
+            gnss_enable_galileo: false,
+            gnss_enable_glonass: false,
+            gnss_enable_beidou: false,
+            gnss_enable_qzss: false,
         }
     };
 };

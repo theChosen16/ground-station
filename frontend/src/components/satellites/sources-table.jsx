@@ -22,6 +22,7 @@
 import * as React from 'react';
 import {useMemo} from 'react';
 import {DataGrid, gridClasses} from '@mui/x-data-grid';
+import { tabsClasses } from '@mui/material/Tabs';
 import {
     Box,
     Button,
@@ -36,40 +37,264 @@ import {
     Accordion,
     AccordionSummary,
     AccordionDetails,
+    Chip,
+    Tooltip,
 } from "@mui/material";
 import { alpha } from '@mui/material/styles';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined';
 import EditOutlinedIcon from '@mui/icons-material/EditOutlined';
+import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutline';
+import CancelOutlinedIcon from '@mui/icons-material/CancelOutlined';
 import { useTranslation } from 'react-i18next';
+import CapsButton from '../common/capsbutton.jsx';
 import {useDispatch, useSelector} from 'react-redux';
 import {
+    clearSourceSession,
+    fetchOrbitalSources,
     submitOrEditOrbitalSource,
     deleteOrbitalSources,
+    setFormValues,
+    setOpenAddDialog,
+    setOpenDeleteConfirm,
+    setPageSize,
+    setSelected,
 } from './sources-slice.jsx';
 import {betterDateTimes} from "../common/common.jsx";
 import { toast } from '../../utils/toast-with-timestamp.jsx';
 import {useSocket} from "../common/socket.jsx";
-import {setFormValues, setOpenAddDialog, setOpenDeleteConfirm, setSelected} from "./sources-slice.jsx"
 import SynchronizeOrbitalDataCard from "./synchronize-orbital-data-card.jsx";
 import {toRowSelectionModel, toSelectedIds} from '../../utils/datagrid-selection.js';
+import { AntTab, AntTabs } from '../common/common.jsx';
+import PageTabsLayout from '../common/page-tabs.jsx';
 
-const paginationModel = {page: 0, pageSize: 10};
-
-const PROVIDER_OPTIONS = ['generic_http', 'space_track'];
+const PROVIDER_OPTIONS = ['celestrak', 'generic_http', 'space_track'];
 const ADAPTER_OPTIONS = ['http_3le', 'http_omm', 'space_track_gp'];
 const FORMAT_OPTIONS = ['3le', 'omm'];
-const CENTRAL_BODY_OPTIONS = ['earth', 'moon', 'mars'];
 const AUTH_TYPE_OPTIONS = ['none', 'basic', 'token'];
 const SPACE_TRACK_GP_BASE_URL = 'https://www.space-track.org/basicspacedata/query/class/gp';
+const CELESTRAK_SYNC_INTERVAL_MS = 2 * 60 * 60 * 1000;
+// CelesTrak API group slugs, kept label-free so validation and URL parsing can
+// run outside of React (no i18n `t` available at module scope).
+const CELESTRAK_GROUP_VALUES = [
+    'amateur',
+    'active',
+    'analyst',
+    'argos',
+    'beidou',
+    'cosmos-2251-debris',
+    'cubesat',
+    'dmc',
+    'education',
+    'engineering',
+    'eutelsat',
+    'fengyun-1c-debris',
+    'galileo',
+    'geodetic',
+    'geo',
+    'globalstar',
+    'glo-ops',
+    'gnss',
+    'gps-ops',
+    'hulianwang',
+    'intelsat',
+    'iridium-33-debris',
+    'iridium-next',
+    'kuiper',
+    'last-30-days',
+    'military',
+    'oneweb',
+    'orbcomm',
+    'other-comm',
+    'planet',
+    'qianfan',
+    'radar',
+    'resource',
+    'sar',
+    'satnogs',
+    'sarsat',
+    'sbas',
+    'science',
+    'ses',
+    'spire',
+    'starlink',
+    'stations',
+    'tdrss',
+    'telesat',
+    'visual',
+    'weather',
+    'x-comm',
+];
 
-const normalizeProvider = (provider) => {
-    const normalized = String(provider || 'generic_http').toLowerCase();
-    return normalized === 'celestrak' ? 'generic_http' : normalized;
+// `[value, label]` pairs built per render so labels follow the active language.
+// The first element must stay byte-identical to CELESTRAK_GROUP_VALUES: it is the
+// slug sent to CelesTrak.
+const getCelestrakGroupOptions = (t) => [
+    ['amateur', t('sources_table.amateur_radio', { defaultValue: 'Amateur radio' })],
+    ['active', t('sources_table.active_satellites', { defaultValue: 'Active satellites' })],
+    ['analyst', t('sources_table.analyst_satellites', { defaultValue: 'Analyst satellites' })],
+    ['argos', t('sources_table.argos_data_collection_system', { defaultValue: 'ARGOS Data Collection System' })],
+    ['beidou', 'BeiDou'],
+    ['cosmos-2251-debris', t('sources_table.cosmos_2251_debris', { defaultValue: 'COSMOS 2251 debris' })],
+    ['cubesat', 'CubeSats'],
+    ['dmc', t('sources_table.disaster_monitoring', { defaultValue: 'Disaster Monitoring' })],
+    ['education', 'Education'],
+    ['engineering', 'Engineering'],
+    ['eutelsat', 'Eutelsat'],
+    ['fengyun-1c-debris', t('sources_table.chinese_asat_test_debris_fengyun_1c', { defaultValue: 'Chinese ASAT Test Debris (FENGYUN 1C)' })],
+    ['galileo', 'Galileo'],
+    ['geodetic', 'Geodetic'],
+    ['geo', t('sources_table.active_geosynchronous', { defaultValue: 'Active geosynchronous' })],
+    ['globalstar', 'Globalstar'],
+    ['glo-ops', t('sources_table.glonass_operational', { defaultValue: 'GLONASS operational' })],
+    ['gnss', 'GNSS'],
+    ['gps-ops', t('sources_table.gps_operational', { defaultValue: 'GPS operational' })],
+    ['hulianwang', t('sources_table.hulianwang_digui', { defaultValue: 'Hulianwang Digui' })],
+    ['intelsat', 'Intelsat'],
+    ['iridium-33-debris', t('sources_table.iridium_33_debris', { defaultValue: 'IRIDIUM 33 debris' })],
+    ['iridium-next', t('sources_table.iridium_next', { defaultValue: 'Iridium NEXT' })],
+    ['kuiper', 'Kuiper'],
+    ['last-30-days', t('sources_table.last_30_days_launches', { defaultValue: 'Last 30 Days\' Launches' })],
+    ['military', t('sources_table.miscellaneous_military', { defaultValue: 'Miscellaneous military' })],
+    ['oneweb', 'OneWeb'],
+    ['orbcomm', 'ORBCOMM'],
+    ['other-comm', t('sources_table.other_communications', { defaultValue: 'Other communications' })],
+    ['planet', 'Planet'],
+    ['qianfan', 'Qianfan'],
+    ['radar', t('sources_table.radar_calibration', { defaultValue: 'Radar calibration' })],
+    ['resource', t('sources_table.earth_resources', { defaultValue: 'Earth resources' })],
+    ['sar', t('sources_table.synthetic_aperture_radar', { defaultValue: 'Synthetic aperture radar' })],
+    ['satnogs', 'SatNOGS'],
+    ['sarsat', t('sources_table.search_rescue_sarsat', { defaultValue: 'Search & Rescue (SARSAT)' })],
+    ['sbas', t('sources_table.satellite_based_augmentation_system_sbas', { defaultValue: 'Satellite-based augmentation system (SBAS)' })],
+    ['science', t('sources_table.space_earth_science', { defaultValue: 'Space & Earth science' })],
+    ['ses', 'SES'],
+    ['spire', 'Spire'],
+    ['starlink', 'Starlink'],
+    ['stations', t('sources_table.space_stations', { defaultValue: 'Space stations' })],
+    ['tdrss', t('sources_table.tracking_and_data_relay_satellite_system_tdrss', { defaultValue: 'Tracking and Data Relay Satellite System (TDRSS)' })],
+    ['telesat', 'Telesat'],
+    ['visual', '100 (or so) Brightest'],
+    ['weather', 'Weather'],
+    ['x-comm', t('sources_table.experimental_communications', { defaultValue: 'Experimental communications' })],
+];
+
+const buildCelestrakUrl = (group) =>
+    `https://celestrak.org/NORAD/elements/gp.php?GROUP=${encodeURIComponent(group)}&FORMAT=CSV`;
+
+const isCelestrakSource = (url) => {
+    try {
+        return ['celestrak.org', 'www.celestrak.org', 'celestrak.com', 'www.celestrak.com']
+            .includes(new URL(url).hostname.toLowerCase());
+    } catch {
+        return false;
+    }
 };
 
-const getProviderLabel = (provider, t) => {
-    const normalizedProvider = normalizeProvider(provider);
+const getCelestrakGroupFromUrl = (url) => {
+    try {
+        const group = new URL(url).searchParams.get('GROUP')?.toLowerCase();
+        return CELESTRAK_GROUP_VALUES.includes(group) ? group : '';
+    } catch {
+        return '';
+    }
+};
+
+export const getSourceSyncPresentation = (source, t, now = Date.now()) => {
+    const state = source?.sync_state;
+    if (state?.suspended_at) {
+        return {
+            color: 'error',
+            label: t('orbital_sources.sync_status_attention'),
+            description: state.suspension_reason || t('orbital_sources.suspended_reason'),
+        };
+    }
+    if (!source?.enabled) {
+        return {
+            color: 'default',
+            label: t('orbital_sources.sync_status_disabled'),
+            description: t('orbital_sources.sync_status_disabled_detail'),
+        };
+    }
+    if (state?.last_error) {
+        return {
+            color: 'error',
+            label: t('orbital_sources.sync_status_attention'),
+            description: state.last_error,
+        };
+    }
+    if (state?.last_success_at) {
+        const nextEligibleAt = new Date(state.last_success_at).getTime() + CELESTRAK_SYNC_INTERVAL_MS;
+        const isCelestrakRequestDeferred = isCelestrakSource(source?.url)
+            && Number.isFinite(nextEligibleAt)
+            && nextEligibleAt > now;
+        return {
+            color: 'success',
+            label: t('orbital_sources.sync_status_healthy'),
+            description: t(
+                isCelestrakRequestDeferred
+                    ? 'orbital_sources.sync_status_healthy_deferred_detail'
+                    : 'orbital_sources.sync_status_healthy_detail'
+            ),
+        };
+    }
+    if (state?.last_attempt_at) {
+        return {
+            color: 'warning',
+            label: t('orbital_sources.sync_status_attempted'),
+            description: t('orbital_sources.sync_status_attempted_detail'),
+        };
+    }
+    return {
+        color: 'default',
+        label: t('orbital_sources.sync_status_not_synced'),
+        description: t('orbital_sources.sync_status_not_synced_detail'),
+    };
+};
+
+const getOrbitalSourcesTabsSx = (theme) => {
+    const isDark = theme.palette.mode === 'dark';
+    const fallbackDetailRow = isDark
+        ? { background: '#24292f', selected: '#323942' }
+        : { background: '#edf2f8', selected: '#ffffff' };
+
+    const detailRow = theme.palette.settingsTabs?.detailRow || {};
+    const borderColor = theme.palette.settingsTabs?.border
+        || (isDark ? '#50565f' : '#c5cfdd');
+
+    return {
+        backgroundColor: detailRow.background || fallbackDetailRow.background,
+        borderBottom: `1px solid ${borderColor}`,
+        '& .MuiTabs-indicator': {
+            display: 'none',
+        },
+        '& .MuiTab-root': {
+            color: theme.palette.text.secondary,
+            minHeight: 48,
+            padding: '12px 16px',
+            transition: 'background-color 140ms ease, color 140ms ease',
+        },
+        '& .MuiTab-root.Mui-selected': {
+            backgroundColor: detailRow.selected || fallbackDetailRow.selected,
+            color: theme.palette.text.primary,
+        },
+        [`& .${tabsClasses.scrollButtons}`]: {
+            '&.Mui-disabled': { opacity: 0.3 },
+        },
+    };
+};
+
+const normalizeProvider = (provider) => String(provider || 'generic_http').toLowerCase();
+
+const inferProviderForExistingSource = (provider, url = '') => {
+    const normalized = normalizeProvider(provider);
+    // Existing legacy rows with a CelesTrak URL must be edited through the
+    // constrained source type. In-progress form selections stay explicit.
+    return normalized === 'celestrak' || isCelestrakSource(url) ? 'celestrak' : normalized;
+};
+
+const getProviderLabel = (provider, t, url = '') => {
+    const normalizedProvider = inferProviderForExistingSource(provider, url);
     return t(`orbital_sources.providers.${normalizedProvider}`, {defaultValue: normalizedProvider});
 };
 
@@ -81,7 +306,12 @@ const getProviderOptionLabel = (provider, t) => {
 };
 
 const buildSuggestedSourceName = (formValues, t) => {
-    const provider = normalizeProvider(formValues.provider);
+    const provider = normalizeProvider(formValues.provider, formValues.url);
+    if (provider === 'celestrak') {
+        return t('orbital_sources.default_names.celestrak', {
+            defaultValue: 'CelesTrak Source',
+        });
+    }
     if (provider === 'space_track') {
         return t('orbital_sources.default_names.space_track_norad', {
             defaultValue: 'Space-Track - NORAD IDs',
@@ -146,6 +376,7 @@ const defaultFormValues = {
     id: null,
     name: '',
     url: '',
+    celestrak_group: 'stations',
     format: '3le',
     query_mode: 'url',
     group_id: '',
@@ -153,6 +384,7 @@ const defaultFormValues = {
     provider: 'generic_http',
     adapter: 'http_3le',
     enabled: true,
+    show_on_earth_view: true,
     priority: '100',
     central_body: 'earth',
     auth_type: 'none',
@@ -160,7 +392,7 @@ const defaultFormValues = {
     password: '',
 };
 
-export function toFormValues(source) {
+export function toFormValues(source, inferLegacyCelestrakProvider = false) {
     if (!source) {
         return {...defaultFormValues};
     }
@@ -170,16 +402,21 @@ export function toFormValues(source) {
         name: source.name ?? '',
         url: source.url ?? '',
         format: String(source.format ?? defaultFormValues.format).toLowerCase(),
+        celestrak_group: getCelestrakGroupFromUrl(source.url),
         query_mode: String(source.query_mode ?? defaultFormValues.query_mode).toLowerCase(),
         group_id: source.group_id ?? '',
         norad_ids: Array.isArray(source.norad_ids)
             ? source.norad_ids.join(', ')
             : (typeof source.norad_ids === 'string' ? source.norad_ids : ''),
-        provider: normalizeProvider(source.provider ?? defaultFormValues.provider),
+        provider: inferLegacyCelestrakProvider
+            ? inferProviderForExistingSource(source.provider ?? defaultFormValues.provider, source.url)
+            : normalizeProvider(source.provider ?? defaultFormValues.provider),
         adapter: String(source.adapter ?? defaultFormValues.adapter).toLowerCase(),
         enabled: source.enabled === undefined ? true : Boolean(source.enabled),
+        show_on_earth_view: source.show_on_earth_view ?? true,
         priority: String(source.priority ?? '100'),
-        central_body: String(source.central_body ?? defaultFormValues.central_body).toLowerCase(),
+        // Orbital sources are Earth-only until a non-Earth propagation path exists.
+        central_body: 'earth',
         auth_type: String(source.auth_type ?? defaultFormValues.auth_type).toLowerCase(),
         username: source.username ?? '',
         password: source.password ?? '',
@@ -194,12 +431,18 @@ export function validateSourceForm(formValues, t) {
     const queryMode = 'url';
     const name = String(formValues.name || '').trim();
     const rawUrl = String(formValues.url || '').trim();
-    const url = provider === 'space_track' ? SPACE_TRACK_GP_BASE_URL : rawUrl;
+    const celestrakGroup = String(formValues.celestrak_group || '').trim().toLowerCase();
+    const isAllowedCelestrakGroup = CELESTRAK_GROUP_VALUES.includes(celestrakGroup);
+    const url = provider === 'space_track'
+        ? SPACE_TRACK_GP_BASE_URL
+        : provider === 'celestrak' && isAllowedCelestrakGroup
+            ? buildCelestrakUrl(celestrakGroup)
+            : rawUrl;
     const requestedAdapter = String(formValues.adapter || '').trim().toLowerCase();
     const adapter = provider === 'space_track' || requestedAdapter === 'space_track_gp'
         ? getAdapterForProviderAndFormat(provider, format)
         : requestedAdapter || getAdapterForProviderAndFormat(provider, format);
-    const centralBody = String(formValues.central_body || '').trim().toLowerCase();
+    const centralBody = 'earth';
     const authType = provider === 'space_track'
         ? 'basic'
         : String(formValues.auth_type || '').trim().toLowerCase();
@@ -212,7 +455,9 @@ export function validateSourceForm(formValues, t) {
         errors.name = t('orbital_sources.validation.required');
     }
 
-    if (provider !== 'space_track' && !url) {
+    if (provider === 'celestrak' && !isAllowedCelestrakGroup) {
+        errors.celestrak_group = t('orbital_sources.validation.celestrak_group_required');
+    } else if (provider !== 'space_track' && !url) {
         errors.url = t('orbital_sources.validation.required');
     } else if (provider !== 'space_track') {
         try {
@@ -233,9 +478,6 @@ export function validateSourceForm(formValues, t) {
     }
     if (!FORMAT_OPTIONS.includes(format)) {
         errors.format = t('orbital_sources.validation.invalid_option');
-    }
-    if (!CENTRAL_BODY_OPTIONS.includes(centralBody)) {
-        errors.central_body = t('orbital_sources.validation.invalid_option');
     }
     if (!AUTH_TYPE_OPTIONS.includes(authType)) {
         errors.auth_type = t('orbital_sources.validation.invalid_option');
@@ -262,6 +504,10 @@ export function validateSourceForm(formValues, t) {
         errors.norad_ids = t('orbital_sources.validation.norad_ids_required');
     }
 
+    if (provider === 'celestrak' && (format !== 'omm' || adapter !== 'http_omm')) {
+        errors.format = t('orbital_sources.validation.invalid_option');
+    }
+
     if (adapter === 'space_track_gp') {
         if (provider !== 'space_track') {
             errors.provider = t('orbital_sources.validation.space_track_provider');
@@ -281,6 +527,7 @@ export function validateSourceForm(formValues, t) {
             id: formValues.id ?? null,
             name,
             url,
+            celestrak_group: provider === 'celestrak' ? celestrakGroup : null,
             format,
             query_mode: queryMode,
             group_id: null,
@@ -288,6 +535,7 @@ export function validateSourceForm(formValues, t) {
             provider,
             adapter,
             enabled: Boolean(formValues.enabled),
+            show_on_earth_view: formValues.show_on_earth_view ?? true,
             priority,
             central_body: centralBody,
             auth_type: authType,
@@ -297,12 +545,47 @@ export function validateSourceForm(formValues, t) {
     };
 }
 
-export default function SourcesTable() {
+export function useAdminOrbitalSources(socket) {
+    const dispatch = useDispatch();
+    const isAdmin = useSelector((state) => state.auth?.authenticated && state.auth?.user?.role === 'admin');
+    const connected = useSelector((state) => state.dashboard?.connected);
+
+    React.useEffect(() => {
+        if (!isAdmin || !connected || !socket?.connected) return;
+
+        let request;
+        const refresh = () => {
+            // Abort an older read so a late reply cannot replace newer source state.
+            request?.abort();
+            request = dispatch(fetchOrbitalSources({socket}));
+        };
+        const handleSync = (data) => {
+            // The worker persists source status before announcing completion.
+            if (data?.status === 'complete' && socket.connected) refresh();
+        };
+
+        socket.on('sat-sync-events', handleSync);
+        refresh();
+        return () => {
+            socket.off('sat-sync-events', handleSync);
+            request?.abort();
+            // Source credentials are needed only while this admin page is active.
+            dispatch(clearSourceSession());
+        };
+    }, [dispatch, isAdmin, connected, socket]);
+}
+
+export default function SourcesTable({ showTabs = true }) {
     const dispatch = useDispatch();
     const {socket} = useSocket();
+    useAdminOrbitalSources(socket);
     const { t } = useTranslation('satellites');
-    const {tleSources, loading, formValues, openDeleteConfirm, openAddDialog, selected} = useSelector((state) => state.tleSources);
+    const {tleSources, loading, formValues, openDeleteConfirm, openAddDialog, pageSize, selected} = useSelector((state) => state.tleSources);
     const rowSelectionModel = useMemo(() => toRowSelectionModel(selected), [selected]);
+    const [activeTab, setActiveTab] = React.useState(showTabs ? 'sync_now' : 'sources');
+    const [sourcePage, setSourcePage] = React.useState(0);
+    const [syncStatusSource, setSyncStatusSource] = React.useState(null);
+    const [submitError, setSubmitError] = React.useState(null);
 
     // Get timezone preference
     const timezone = useSelector((state) => {
@@ -317,15 +600,60 @@ export default function SourcesTable() {
             field: 'provider',
             headerName: t('orbital_sources.provider'),
             width: 150,
-            renderCell: (params) => getProviderLabel(params.value, t),
+            renderCell: (params) => getProviderLabel(params.value, t, params.row.url),
         },
         {field: 'format', headerName: t('orbital_sources.format'), width: 90},
+        {
+            field: 'sync_state',
+            headerName: t('orbital_sources.sync_status', { defaultValue: 'Sync Status' }),
+            width: 145,
+            sortable: false,
+            renderCell: (params) => {
+                const presentation = getSourceSyncPresentation(params.row, t);
+                return (
+                    <Tooltip title={presentation.description}>
+                        <Chip
+                            size="small"
+                            color={presentation.color}
+                            label={presentation.label}
+                            onClick={(event) => {
+                                event.stopPropagation();
+                                setSyncStatusSource(params.row);
+                            }}
+                            sx={{ cursor: 'pointer' }}
+                        />
+                    </Tooltip>
+                );
+            },
+        },
+        {
+            field: 'last_sync',
+            headerName: t('orbital_sources.last_sync'),
+            width: 120,
+            valueGetter: (_value, row) => row.sync_state?.last_success_at || null,
+            renderCell: (params) => betterDateTimes(params.value, timezone),
+        },
         {field: 'auth_type', headerName: t('orbital_sources.auth_type'), width: 110},
         {
             field: 'enabled',
             headerName: t('orbital_sources.enabled'),
-            width: 90,
-            renderCell: (params) => (params.value ? t('orbital_sources.enabled_yes') : t('orbital_sources.enabled_no')),
+            width: 85,
+            align: 'center',
+            headerAlign: 'center',
+            renderCell: (params) => {
+                const label = params.value
+                    ? t('orbital_sources.enabled_yes')
+                    : t('orbital_sources.enabled_no');
+                return (
+                    <Tooltip title={label}>
+                        <span aria-label={label}>
+                            {params.value
+                                ? <CheckCircleOutlineIcon color="success" fontSize="small" />
+                                : <CancelOutlinedIcon color="disabled" fontSize="small" />}
+                        </span>
+                    </Tooltip>
+                );
+            },
         },
         {
             field: 'added',
@@ -364,7 +692,8 @@ export default function SourcesTable() {
                     aria-label={t('orbital_sources.edit')}
                     onClick={(event) => {
                         event.stopPropagation();
-                        dispatch(setFormValues(toFormValues(params.row)));
+                        setSubmitError(null);
+                        dispatch(setFormValues(toFormValues(params.row, true)));
                         dispatch(setOpenAddDialog(true));
                     }}
                 >
@@ -375,15 +704,18 @@ export default function SourcesTable() {
     ];
 
     const handleAddClick = () => {
+        setSubmitError(null);
         dispatch(setFormValues(defaultFormValues));
         dispatch(setOpenAddDialog(true));
     };
 
     const handleClose = () => {
+        setSubmitError(null);
         dispatch(setOpenAddDialog(false));
     };
 
     const handleInputChange = (e) => {
+        setSubmitError(null);
         const {name, value, type, checked} = e.target;
         const nextValue = type === 'checkbox' ? checked : value;
         const nextValues = {...formValues, [name]: nextValue};
@@ -394,6 +726,17 @@ export default function SourcesTable() {
             nextValues.format = 'omm';
             nextValues.auth_type = 'basic';
             nextValues.url = SPACE_TRACK_GP_BASE_URL;
+        }
+        if (name === 'provider' && value === 'celestrak') {
+            const group = nextValues.celestrak_group || defaultFormValues.celestrak_group;
+            nextValues.celestrak_group = group;
+            nextValues.url = buildCelestrakUrl(group);
+            nextValues.format = 'omm';
+            nextValues.adapter = 'http_omm';
+            nextValues.auth_type = 'none';
+            nextValues.username = '';
+            nextValues.password = '';
+            nextValues.norad_ids = '';
         }
         if (name === 'provider' && value !== 'space_track') {
             nextValues.query_mode = 'url';
@@ -406,8 +749,18 @@ export default function SourcesTable() {
                 nextValues.url = '';
             }
         }
+        if (name === 'provider' && value === 'generic_http' && isCelestrakSource(nextValues.url)) {
+            // A generic source may not retain a CelesTrak URL: the backend
+            // treats it as the constrained provider. Require a new URL.
+            nextValues.url = '';
+        }
         if (name === 'format' && nextValues.provider !== 'space_track') {
             nextValues.adapter = getAdapterForProviderAndFormat(nextValues.provider, value);
+        }
+        if (name === 'celestrak_group' && nextValues.provider === 'celestrak') {
+            nextValues.url = buildCelestrakUrl(value);
+            nextValues.format = 'omm';
+            nextValues.adapter = 'http_omm';
         }
         // Keep Space-Track defaults coherent when selecting the dedicated adapter.
         if (name === 'adapter' && value === 'space_track_gp') {
@@ -426,9 +779,10 @@ export default function SourcesTable() {
     };
 
     const handleEditClick = () => {
+        setSubmitError(null);
         const singleRowId = selected[0];
         const selectedSource = tleSources.find(r => r.id === singleRowId);
-        dispatch(setFormValues(toFormValues(selectedSource)));
+        dispatch(setFormValues(toFormValues(selectedSource, true)));
         dispatch(setOpenAddDialog(true));
     };
 
@@ -452,58 +806,79 @@ export default function SourcesTable() {
         if (hasValidationErrors) {
             return;
         }
+        setSubmitError(null);
         const submitPayload = validationResult.payload;
-        if (formValues.id === null) {
-            dispatch(submitOrEditOrbitalSource({socket, formValues: submitPayload}))
-                .unwrap()
-                .then(() => {
-                    toast.success(t('orbital_sources.added_success'), {
-                        autoClose: 4000,
-                    })
-                })
-                .catch((error) => {
-                    toast.error(t('orbital_sources.failed_add') + ": " + error)
+        const isEditing = formValues.id !== null;
+        dispatch(submitOrEditOrbitalSource({socket, formValues: submitPayload}))
+            .unwrap()
+            .then(() => {
+                toast.success(t(isEditing ? 'orbital_sources.updated_success' : 'orbital_sources.added_success'), {
+                    autoClose: 4000,
                 });
-        } else {
-            dispatch(submitOrEditOrbitalSource({socket, formValues: submitPayload}))
-                .unwrap()
-                .then(() => {
-                    toast.success(t('orbital_sources.updated_success'), {
-                        autoClose: 4000,
-                    })
-                })
-                .catch((error) => {
-                    toast.error(t('orbital_sources.failed_update') + ": " + error)
-                });
-        }
-        dispatch(setOpenAddDialog(false));
+                dispatch(setOpenAddDialog(false));
+            })
+            .catch((error) => {
+                // Server validation can be more specific than browser-side URL
+                // checks (for example, CelesTrak's canonical HTTPS requirement).
+                setSubmitError(String(error));
+            });
     };
 
     const normalizedFormValues = toFormValues(formValues);
     const isSpaceTrackSource = normalizedFormValues.provider === 'space_track';
+    const isCelestrakConfiguredSource = normalizedFormValues.provider === 'celestrak';
     const validationResult = validateSourceForm(normalizedFormValues, t);
     const validationErrors = validationResult.errors;
     const hasValidationErrors = Object.keys(validationErrors).length > 0;
 
     return (
-        <Box sx={{width: '100%', marginTop: 0}}>
-            <SynchronizeOrbitalDataCard/>
+        <PageTabsLayout sx={{width: '100%', marginTop: 0}} tabs={
+            showTabs && <AntTabs
+                value={activeTab}
+                onChange={(_event, nextTab) => setActiveTab(nextTab)}
+                variant="scrollable"
+                scrollButtons
+                allowScrollButtonsMobile
+                data-testid="orbital-data-tabs"
+                aria-label={t('orbital_sources.tabs.aria', { defaultValue: 'orbital source tabs' })}
+                sx={getOrbitalSourcesTabsSx}
+            >
+                <AntTab
+                    value="sync_now"
+                    data-testid="orbital-data-tab-sync-now"
+                    label={t('orbital_sources.tabs.sync_now', { defaultValue: 'Sync Now' })}
+                />
+                <AntTab
+                    value="sources"
+                    data-testid="orbital-data-tab-sources"
+                    label={t('orbital_sources.tabs.sources', { defaultValue: 'Sources' })}
+                />
+            </AntTabs>
+        }>
+
+            {activeTab === 'sources' ? (
+            <Box sx={{ pt: 2, px: 2 }}>
             <Box>
                 <DataGrid
                     loading={loading}
                     rows={tleSources}
                     columns={columns}
-                    initialState={{pagination: {paginationModel}}}
+                    paginationModel={{page: sourcePage, pageSize}}
+                    onPaginationModelChange={(model) => {
+                        setSourcePage(model.page);
+                        if (model.pageSize !== pageSize) {
+                            dispatch(setPageSize(model.pageSize));
+                        }
+                    }}
                     pageSizeOptions={[5, 10, 25, 50, 100]}
                     checkboxSelection={true}
-                    disableRowSelectionOnClick
                     onRowSelectionModelChange={(selected) => {
                         dispatch(setSelected(toSelectedIds(selected)));
                     }}
                     rowSelectionModel={rowSelectionModel}
                     sx={{
                         border: 0,
-                        marginTop: 2,
+                        marginTop: 0,
                         [`& .${gridClasses.cell}:focus, & .${gridClasses.cell}:focus-within`]: {
                             outline: 'none',
                         },
@@ -516,7 +891,9 @@ export default function SourcesTable() {
                                 theme.palette.primary.main,
                                 theme.palette.mode === 'dark' ? 0.18 : 0.10
                             ),
-                            borderBottom: (theme) => `2px solid ${alpha(theme.palette.primary.main, 0.45)}`,
+                            // Keep the separator inside MUI's measured header height to avoid wheel-catching overflow.
+                            borderBottom: 0,
+                            boxShadow: (theme) => `inset 0 -2px 0 ${alpha(theme.palette.primary.main, 0.45)}`,
                         },
                         '& .MuiDataGrid-columnHeader': {
                             backgroundColor: 'transparent',
@@ -534,16 +911,62 @@ export default function SourcesTable() {
                     }}
                 />
                 <Stack direction="row" spacing={2} sx={{marginTop: 2}}>
-                    <Button variant="contained" onClick={handleAddClick}>
+                    <CapsButton variant="contained" onClick={handleAddClick}>
                         {t('orbital_sources.add')}
-                    </Button>
-                    <Button variant="contained" disabled={selected.length !== 1} onClick={handleEditClick}>
+                    </CapsButton>
+                    <CapsButton variant="contained" disabled={selected.length !== 1} onClick={handleEditClick}>
                         {t('orbital_sources.edit')}
-                    </Button>
-                    <Button variant="contained" color="error" disabled={selected.length < 1}
+                    </CapsButton>
+                    <CapsButton variant="contained" color="error" disabled={selected.length < 1}
                             onClick={() => dispatch(setOpenDeleteConfirm(true))}>
                         {t('orbital_sources.delete')}
-                    </Button>
+                    </CapsButton>
+                    <Dialog
+                        open={Boolean(syncStatusSource)}
+                        onClose={() => setSyncStatusSource(null)}
+                        fullWidth
+                        maxWidth="sm"
+                    >
+                        <DialogTitle>
+                            {t('orbital_sources.sync_status_dialog_title', {
+                                name: syncStatusSource?.name,
+                            })}
+                        </DialogTitle>
+                        <DialogContent dividers>
+                            {syncStatusSource && (() => {
+                                const syncState = syncStatusSource.sync_state;
+                                const presentation = getSourceSyncPresentation(syncStatusSource, t);
+                                return (
+                                    <Stack spacing={2}>
+                                        <Chip size="small" color={presentation.color} label={presentation.label} sx={{ alignSelf: 'flex-start' }} />
+                                        <Typography variant="body2" color="text.secondary">
+                                            {presentation.description}
+                                        </Typography>
+                                        <Box sx={{ display: 'grid', gridTemplateColumns: 'auto minmax(0, 1fr)', gap: 1, columnGap: 2 }}>
+                                            <Typography variant="body2" color="text.secondary">{t('orbital_sources.url')}</Typography>
+                                            <Typography variant="body2" sx={{ wordBreak: 'break-all' }}>{syncStatusSource.url}</Typography>
+                                            <Typography variant="body2" color="text.secondary">{t('orbital_sources.last_success')}</Typography>
+                                            <Typography variant="body2">{betterDateTimes(syncState?.last_success_at, timezone)}</Typography>
+                                            <Typography variant="body2" color="text.secondary">{t('orbital_sources.last_attempt')}</Typography>
+                                            <Typography variant="body2">{betterDateTimes(syncState?.last_attempt_at, timezone)}</Typography>
+                                            <Typography variant="body2" color="text.secondary">{t('orbital_sources.http_status')}</Typography>
+                                            <Typography variant="body2">{syncState?.last_http_status ?? '-'}</Typography>
+                                        </Box>
+                                        {(syncState?.last_error || syncState?.suspension_reason) && (
+                                            <Box sx={{ p: 1.5, borderRadius: 1, bgcolor: 'error.light', color: 'error.contrastText' }}>
+                                                <Typography variant="body2" sx={{ wordBreak: 'break-word' }}>
+                                                    {syncState.last_error || syncState.suspension_reason}
+                                                </Typography>
+                                            </Box>
+                                        )}
+                                    </Stack>
+                                );
+                            })()}
+                        </DialogContent>
+                        <DialogActions>
+                            <CapsButton onClick={() => setSyncStatusSource(null)}>{t('orbital_sources.close')}</CapsButton>
+                        </DialogActions>
+                    </Dialog>
                     <Dialog
                         open={openDeleteConfirm}
                         onClose={() => dispatch(setOpenDeleteConfirm(false))}
@@ -617,28 +1040,28 @@ export default function SourcesTable() {
                                             </Typography>
                                             <Box sx={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: 1, columnGap: 2 }}>
                                                 <Typography variant="body2" sx={{ fontSize: '0.813rem', color: 'text.secondary', fontWeight: 500 }}>
-                                                    URL:
+                                                    {t('sources_table.url', { defaultValue: 'URL:' })}
                                                 </Typography>
                                                 <Typography variant="body2" sx={{ fontSize: '0.813rem', color: 'text.primary', wordBreak: 'break-all' }}>
                                                     {source.url}
                                                 </Typography>
 
                                                 <Typography variant="body2" sx={{ fontSize: '0.813rem', color: 'text.secondary', fontWeight: 500 }}>
-                                                    Format:
+                                                    {t('sources_table.format', { defaultValue: 'Format:' })}
                                                 </Typography>
                                                 <Typography variant="body2" sx={{ fontSize: '0.813rem', color: 'text.primary' }}>
                                                     {source.format}
                                                 </Typography>
 
                                                 <Typography variant="body2" sx={{ fontSize: '0.813rem', color: 'text.secondary', fontWeight: 500 }}>
-                                                    Provider:
+                                                    {t('sources_table.provider', { defaultValue: 'Provider:' })}
                                                 </Typography>
                                                 <Typography variant="body2" sx={{ fontSize: '0.813rem', color: 'text.primary' }}>
                                                     {getProviderLabel(source.provider, t)}
                                                 </Typography>
 
                                                 <Typography variant="body2" sx={{ fontSize: '0.813rem', color: 'text.secondary', fontWeight: 500 }}>
-                                                    Added:
+                                                    {t('sources_table.added', { defaultValue: 'Added:' })}
                                                 </Typography>
                                                 <Typography variant="body2" sx={{ fontSize: '0.813rem', color: 'text.primary' }}>
                                                     {betterDateTimes(source.added, timezone)}
@@ -670,30 +1093,30 @@ export default function SourcesTable() {
                                 gap: 1.5,
                             }}
                         >
-                            <Button
+                            <CapsButton
                                 onClick={() => dispatch(setOpenDeleteConfirm(false))}
                                 variant="outlined"
                                 color="inherit"
                                 sx={{
                                     minWidth: 100,
-                                    textTransform: 'none',
+
                                     fontWeight: 500,
                                 }}
                             >
                                 {t('orbital_sources.cancel')}
-                            </Button>
-                            <Button
+                            </CapsButton>
+                            <CapsButton
                                 variant="contained"
                                 color="error"
                                 onClick={handleDeleteClick}
                                 sx={{
                                     minWidth: 100,
-                                    textTransform: 'none',
+
                                     fontWeight: 600,
                                 }}
                             >
                                 {t('orbital_sources.delete')}
-                            </Button>
+                            </CapsButton>
                         </DialogActions>
                     </Dialog>
                 </Stack>
@@ -721,8 +1144,45 @@ export default function SourcesTable() {
                     >
                         {formValues.id ? t('orbital_sources.dialog_title_edit') : t('orbital_sources.dialog_title_add')}
                     </DialogTitle>
-                    <DialogContent sx={{ bgcolor: 'background.paper', px: 3, py: 3 }}>
+                    <DialogContent sx={{ px: 3, py: 3 }}>
                         <Stack spacing={2} sx={{ mt: 3 }}>
+                            <Stack>
+                                <FormControlLabel
+                                    control={
+                                        <Switch
+                                            name="enabled"
+                                            checked={normalizedFormValues.enabled}
+                                            onChange={handleInputChange}
+                                        />
+                                    }
+                                    label={t('orbital_sources.enabled')}
+                                />
+                                <FormControlLabel
+                                    control={
+                                        <Switch
+                                            name="show_on_earth_view"
+                                            checked={normalizedFormValues.show_on_earth_view}
+                                            onChange={handleInputChange}
+                                        />
+                                    }
+                                    label={t('groups.show_on_earth_view')}
+                                />
+                            </Stack>
+                            {submitError && (
+                                <Box
+                                    role="alert"
+                                    sx={{
+                                        p: 1.5,
+                                        borderRadius: 1,
+                                        bgcolor: 'error.light',
+                                        color: 'error.contrastText',
+                                    }}
+                                >
+                                    <Typography variant="body2" sx={{ wordBreak: 'break-word' }}>
+                                        {submitError}
+                                    </Typography>
+                                </Box>
+                            )}
                             <FormControl fullWidth size="small" error={Boolean(validationErrors.provider)}>
                                 <InputLabel id="provider-label">{t('orbital_sources.provider')}</InputLabel>
                                 <Select
@@ -773,7 +1233,7 @@ export default function SourcesTable() {
                                 </Typography>
                             </Box>
 
-                            {!isSpaceTrackSource && (
+                            {!isSpaceTrackSource && !isCelestrakConfiguredSource && (
                                 <TextField
                                     label={t('orbital_sources.url')}
                                     name="url"
@@ -784,6 +1244,32 @@ export default function SourcesTable() {
                                     error={Boolean(validationErrors.url)}
                                     helperText={validationErrors.url || ' '}
                                 />
+                            )}
+
+                            {isCelestrakConfiguredSource && (
+                                <FormControl fullWidth size="small" error={Boolean(validationErrors.celestrak_group)}>
+                                    <InputLabel id="celestrak-group-label">
+                                        {t('orbital_sources.celestrak_group')}
+                                    </InputLabel>
+                                    <Select
+                                        label={t('orbital_sources.celestrak_group')}
+                                        name="celestrak_group"
+                                        value={normalizedFormValues.celestrak_group}
+                                        onChange={handleInputChange}
+                                        size="small"
+                                    >
+                                        <MenuItem value="" disabled>
+                                            {t('orbital_sources.select_celestrak_group')}
+                                        </MenuItem>
+                                        {getCelestrakGroupOptions(t).map(([value, label]) => (
+                                            <MenuItem key={value} value={value}>{label}</MenuItem>
+                                        ))}
+                                    </Select>
+                                    <FormHelperText>
+                                        {validationErrors.celestrak_group
+                                            || t('orbital_sources.celestrak_group_hint')}
+                                    </FormHelperText>
+                                </FormControl>
                             )}
 
                             {isSpaceTrackSource && (
@@ -802,7 +1288,7 @@ export default function SourcesTable() {
                                 />
                             )}
 
-                            {!isSpaceTrackSource && (
+                            {!isSpaceTrackSource && !isCelestrakConfiguredSource && (
                                 <FormControl fullWidth size="small" error={Boolean(validationErrors.format)}>
                                     <InputLabel id="format-label">{t('orbital_sources.format')}</InputLabel>
                                     <Select
@@ -823,6 +1309,21 @@ export default function SourcesTable() {
                                     )}
                                     <FormHelperText>{t('orbital_sources.format_hint')}</FormHelperText>
                                 </FormControl>
+                            )}
+
+                            {isCelestrakConfiguredSource && (
+                                <Box
+                                    sx={(theme) => ({
+                                        px: 1.25,
+                                        py: 1,
+                                        borderRadius: 1,
+                                        bgcolor: alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.14 : 0.06),
+                                    })}
+                                >
+                                    <Typography variant="caption" color="text.secondary">
+                                        {t('orbital_sources.celestrak_transport_hint')}
+                                    </Typography>
+                                </Box>
                             )}
 
                             {isSpaceTrackSource && (
@@ -851,136 +1352,102 @@ export default function SourcesTable() {
                                 </>
                             )}
 
-                            <Stack
-                                direction={{ xs: 'column', sm: 'row' }}
-                                spacing={2}
-                                alignItems={{ xs: 'stretch', sm: 'flex-start' }}
-                            >
-                                <TextField
-                                    label={t('orbital_sources.priority')}
-                                    name="priority"
-                                    type="number"
-                                    value={normalizedFormValues.priority}
-                                    onChange={handleInputChange}
-                                    size="small"
-                                    fullWidth
-                                    error={Boolean(validationErrors.priority)}
-                                    helperText={
-                                        validationErrors.priority || t('orbital_sources.priority_hint')
-                                    }
-                                    inputProps={{min: 0, step: 1}}
-                                />
-                                <FormControlLabel
-                                    sx={{ minHeight: 40, alignItems: 'center' }}
-                                    control={
-                                        <Switch
-                                            name="enabled"
-                                            checked={Boolean(normalizedFormValues.enabled)}
-                                            onChange={handleInputChange}
-                                        />
-                                    }
-                                    label={t('orbital_sources.enabled')}
-                                />
-                            </Stack>
+                            <TextField
+                                label={t('orbital_sources.priority')}
+                                name="priority"
+                                type="number"
+                                value={normalizedFormValues.priority}
+                                onChange={handleInputChange}
+                                size="small"
+                                fullWidth
+                                error={Boolean(validationErrors.priority)}
+                                helperText={
+                                    validationErrors.priority || t('orbital_sources.priority_hint')
+                                }
+                                inputProps={{min: 0, step: 1}}
+                            />
 
-                            <Accordion disableGutters>
-                                <AccordionSummary expandIcon={<ExpandMoreIcon />}>
-                                    <Typography variant="subtitle2">
-                                        {t('orbital_sources.advanced_settings')}
-                                    </Typography>
-                                </AccordionSummary>
-                                <AccordionDetails>
-                                    <Stack spacing={2}>
-                                        {isSpaceTrackSource && (
-                                            <FormControl fullWidth size="small" error={Boolean(validationErrors.format)}>
-                                                <InputLabel id="format-label-advanced">{t('orbital_sources.format')}</InputLabel>
-                                                <Select
-                                                    label={t('orbital_sources.format')}
-                                                    name="format"
-                                                    value={normalizedFormValues.format}
-                                                    onChange={handleInputChange}
-                                                    size="small"
-                                                >
-                                                    {FORMAT_OPTIONS.map((format) => (
-                                                        <MenuItem key={format} value={format}>
-                                                            {getFormatOptionLabel(format, normalizedFormValues.provider)}
-                                                        </MenuItem>
-                                                    ))}
-                                                </Select>
-                                                {validationErrors.format && (
-                                                    <FormHelperText>{validationErrors.format}</FormHelperText>
-                                                )}
-                                                <FormHelperText>{t('orbital_sources.format_hint')}</FormHelperText>
-                                            </FormControl>
-                                        )}
-                                        <FormControl fullWidth size="small" error={Boolean(validationErrors.central_body)}>
-                                            <InputLabel id="central-body-label">{t('orbital_sources.central_body')}</InputLabel>
-                                            <Select
-                                                label={t('orbital_sources.central_body')}
-                                                name="central_body"
-                                                value={normalizedFormValues.central_body}
-                                                onChange={handleInputChange}
-                                                size="small"
-                                            >
-                                                {CENTRAL_BODY_OPTIONS.map((body) => (
-                                                    <MenuItem key={body} value={body}>
-                                                        {body}
-                                                    </MenuItem>
-                                                ))}
-                                            </Select>
-                                            {validationErrors.central_body && (
-                                                <FormHelperText>{validationErrors.central_body}</FormHelperText>
+                            {!isCelestrakConfiguredSource && (
+                                <Accordion disableGutters>
+                                    <AccordionSummary expandIcon={<ExpandMoreIcon />}>
+                                        <Typography variant="subtitle2">
+                                            {t('orbital_sources.advanced_settings')}
+                                        </Typography>
+                                    </AccordionSummary>
+                                    <AccordionDetails>
+                                        <Stack spacing={2}>
+                                            {isSpaceTrackSource && (
+                                                <FormControl fullWidth size="small" error={Boolean(validationErrors.format)}>
+                                                    <InputLabel id="format-label-advanced">{t('orbital_sources.format')}</InputLabel>
+                                                    <Select
+                                                        label={t('orbital_sources.format')}
+                                                        name="format"
+                                                        value={normalizedFormValues.format}
+                                                        onChange={handleInputChange}
+                                                        size="small"
+                                                    >
+                                                        {FORMAT_OPTIONS.map((format) => (
+                                                            <MenuItem key={format} value={format}>
+                                                                {getFormatOptionLabel(format, normalizedFormValues.provider)}
+                                                            </MenuItem>
+                                                        ))}
+                                                    </Select>
+                                                    {validationErrors.format && (
+                                                        <FormHelperText>{validationErrors.format}</FormHelperText>
+                                                    )}
+                                                    <FormHelperText>{t('orbital_sources.format_hint')}</FormHelperText>
+                                                </FormControl>
                                             )}
-                                        </FormControl>
-                                        {!isSpaceTrackSource && (
-                                            <FormControl fullWidth size="small" error={Boolean(validationErrors.auth_type)}>
-                                                <InputLabel id="auth-type-label">{t('orbital_sources.auth_type')}</InputLabel>
-                                                <Select
-                                                    label={t('orbital_sources.auth_type')}
-                                                    name="auth_type"
-                                                    value={normalizedFormValues.auth_type}
-                                                    onChange={handleInputChange}
-                                                    size="small"
-                                                >
-                                                    {AUTH_TYPE_OPTIONS.map((authType) => (
-                                                        <MenuItem key={authType} value={authType}>
-                                                            {authType}
-                                                        </MenuItem>
-                                                    ))}
-                                                </Select>
-                                                {validationErrors.auth_type && (
-                                                    <FormHelperText>{validationErrors.auth_type}</FormHelperText>
-                                                )}
-                                            </FormControl>
-                                        )}
-                                        {!isSpaceTrackSource && normalizedFormValues.auth_type !== 'none' && (
-                                            <>
-                                                <TextField
-                                                    label={t('orbital_sources.username')}
-                                                    name="username"
-                                                    value={normalizedFormValues.username}
-                                                    onChange={handleInputChange}
-                                                    size="small"
-                                                    fullWidth
-                                                    error={Boolean(validationErrors.username)}
-                                                    helperText={validationErrors.username || ' '}
-                                                />
-                                                <TextField
-                                                    label={t('orbital_sources.password')}
-                                                    name="password"
-                                                    type="password"
-                                                    value={normalizedFormValues.password}
-                                                    onChange={handleInputChange}
-                                                    size="small"
-                                                    fullWidth
-                                                    error={Boolean(validationErrors.password)}
-                                                    helperText={validationErrors.password || ' '}
-                                                />
-                                            </>
-                                        )}
-                                    </Stack>
-                                </AccordionDetails>
-                            </Accordion>
+                                            {!isSpaceTrackSource && (
+                                                <FormControl fullWidth size="small" error={Boolean(validationErrors.auth_type)}>
+                                                    <InputLabel id="auth-type-label">{t('orbital_sources.auth_type')}</InputLabel>
+                                                    <Select
+                                                        label={t('orbital_sources.auth_type')}
+                                                        name="auth_type"
+                                                        value={normalizedFormValues.auth_type}
+                                                        onChange={handleInputChange}
+                                                        size="small"
+                                                    >
+                                                        {AUTH_TYPE_OPTIONS.map((authType) => (
+                                                            <MenuItem key={authType} value={authType}>
+                                                                {authType}
+                                                            </MenuItem>
+                                                        ))}
+                                                    </Select>
+                                                    {validationErrors.auth_type && (
+                                                        <FormHelperText>{validationErrors.auth_type}</FormHelperText>
+                                                    )}
+                                                </FormControl>
+                                            )}
+                                            {!isSpaceTrackSource && normalizedFormValues.auth_type !== 'none' && (
+                                                <>
+                                                    <TextField
+                                                        label={t('orbital_sources.username')}
+                                                        name="username"
+                                                        value={normalizedFormValues.username}
+                                                        onChange={handleInputChange}
+                                                        size="small"
+                                                        fullWidth
+                                                        error={Boolean(validationErrors.username)}
+                                                        helperText={validationErrors.username || ' '}
+                                                    />
+                                                    <TextField
+                                                        label={t('orbital_sources.password')}
+                                                        name="password"
+                                                        type="password"
+                                                        value={normalizedFormValues.password}
+                                                        onChange={handleInputChange}
+                                                        size="small"
+                                                        fullWidth
+                                                        error={Boolean(validationErrors.password)}
+                                                        helperText={validationErrors.password || ' '}
+                                                    />
+                                                </>
+                                            )}
+                                        </Stack>
+                                    </AccordionDetails>
+                                </Accordion>
+                            )}
                         </Stack>
                     </DialogContent>
                     <DialogActions
@@ -992,7 +1459,7 @@ export default function SourcesTable() {
                             gap: 2,
                         }}
                     >
-                        <Button
+                        <CapsButton
                             onClick={handleClose}
                             variant="outlined"
                             sx={{
@@ -1004,15 +1471,23 @@ export default function SourcesTable() {
                             }}
                         >
                             {t('orbital_sources.cancel')}
-                        </Button>
-                        <Button
+                        </CapsButton>
+                        <CapsButton
                             variant="contained"
                             onClick={handleSubmit}
                             disabled={hasValidationErrors}
-                                color="success">{formValues.id ? t('orbital_sources.edit') : t('orbital_sources.submit')}</Button>
+                                color="success">{formValues.id ? t('orbital_sources.edit') : t('orbital_sources.submit')}</CapsButton>
                     </DialogActions>
                 </Dialog>
             </Box>
-        </Box>
+            </Box>
+            ) : null}
+
+            {activeTab === 'sync_now' ? (
+                <Box sx={{ pt: 2, px: 2 }}>
+                    <SynchronizeOrbitalDataCard/>
+                </Box>
+            ) : null}
+        </PageTabsLayout>
     );
 }

@@ -125,8 +125,22 @@ const filterUIOnlyFields = (vfoState) => {
 };
 
 const backendSyncMiddleware = (store) => (next) => (action) => {
+    if (action.type === 'waterfallState/setContinuousObservation'
+        || action.type === 'vfo/restoreReceivingSession'
+        || (action.type === 'waterfallState/setIsStreaming' && !action.payload)) {
+        // Old debounced edits must never land in a newly adopted observation.
+        Object.values(debounceTimers).forEach(clearTimeout);
+        Object.keys(debounceTimers).forEach((key) => delete debounceTimers[key]);
+    }
     // Get state BEFORE action is processed for VFO activation checks
     const stateBefore = store.getState();
+
+    // Continuous viewers never synchronize local VFO controls to the owner.
+    if (stateBefore.waterfall.continuousObservation) {
+        if (['vfo/setVFOProperty', 'vfo/setVfoActive', 'vfo/setVfoInactive',
+            'vfo/syncDraggedVFOToBackend'].includes(action.type)) return action;
+        return next(action);
+    }
 
     // Use the socket from the module variable instead of state
     const socket = socketInstance;
@@ -158,7 +172,7 @@ const backendSyncMiddleware = (store) => (next) => (action) => {
             // VFO is outside bandwidth or uninitialized - reset to visible center and unlock
             // Use the visible center frequency if zoom/pan is active
             let targetFrequency = centerFrequency;
-            if (typeof window !== 'undefined' && window.getWaterfallTransform) {
+            if (!stateBefore.waterfall.joinedSdrId && typeof window !== 'undefined' && window.getWaterfallTransform) {
                 const transform = window.getWaterfallTransform();
                 targetFrequency = (transform.startFreq + transform.endFreq) / 2;
             }
@@ -188,9 +202,42 @@ const backendSyncMiddleware = (store) => (next) => (action) => {
         return result;
     }
 
+    // Drag values are already rendered from a canvas-local ref. Merge the
+    // transient update only for this backend call so Redux can stay untouched
+    // until the drag ends.
+    if (action.type === 'vfo/syncDraggedVFOToBackend') {
+        const { vfoNumber, updates } = action.payload;
+        const currentVfoState = state.vfo.vfoMarkers[vfoNumber];
+        if (!currentVfoState) {
+            return result;
+        }
+
+        const backendVfoState = filterUIOnlyFields({
+            ...currentVfoState,
+            ...updates,
+        });
+        const currentVfoActiveState = state.vfo.vfoActive[vfoNumber];
+        const currentIsSelected = state.vfo.selectedVFO === vfoNumber;
+
+        store.dispatch(backendUpdateVFOParameters({
+            socket,
+            vfoNumber,
+            updates: {
+                vfoNumber,
+                ...backendVfoState,
+                active: currentVfoActiveState,
+                selected: currentIsSelected,
+            },
+        }));
+        return result;
+    }
+
     // Handle VFO property changes
     if (action.type === 'vfo/setVFOProperty') {
-        const { vfoNumber, updates } = action.payload;
+        const { vfoNumber, updates, skipBackendSync = false } = action.payload;
+        if (skipBackendSync) {
+            return result;
+        }
 
         // Handle frequencyOffset changes for locked VFOs
         const updateKeys = Object.keys(updates);
@@ -233,6 +280,7 @@ const backendSyncMiddleware = (store) => (next) => (action) => {
         // Re-read state at fire time to avoid sending stale active/selected values.
         debouncedBackendUpdate(store, vfoNumber, () => {
             const currentState = store.getState();
+            if (!currentState.waterfall.isStreaming) return;
             const currentVfoState = currentState.vfo.vfoMarkers[vfoNumber];
             if (!currentVfoState) {
                 return;
@@ -270,18 +318,14 @@ const backendSyncMiddleware = (store) => (next) => (action) => {
                 }
             }));
         } else {
-            // Send complete VFO state when selecting to ensure backend has all parameters
-            const vfoState = state.vfo.vfoMarkers[selectedVFO];
-            const vfoActiveState = state.vfo.vfoActive[selectedVFO];
-            const backendVfoState = filterUIOnlyFields(vfoState);
-            
+            // Selection updates should only carry selection intent.
+            // Sending full VFO payload here can race with activation updates and
+            // accidentally apply stale `active:false` / decoder fields on backend.
             store.dispatch(backendUpdateVFOParameters({
                 socket,
                 vfoNumber: selectedVFO,
                 updates: {
                     vfoNumber: selectedVFO,
-                    ...backendVfoState,
-                    active: vfoActiveState,
                     selected: true
                 }
             }));
@@ -337,7 +381,8 @@ const backendSyncMiddleware = (store) => (next) => (action) => {
     }
 
     // Handle streaming start - send all VFO data to backend
-    if (action.type === 'waterfallState/setIsStreaming' && action.payload === true) {
+    if (action.type === 'waterfallState/setIsStreaming' && action.payload === true
+        && !stateBefore.waterfall.isStreaming && !action.meta?.preserveVfos) {
         const vfoMarkers = state.vfo.vfoMarkers;
         const vfoActive = state.vfo.vfoActive;
         const selectedVFO = state.vfo.selectedVFO;
@@ -352,6 +397,26 @@ const backendSyncMiddleware = (store) => (next) => (action) => {
             // Only send VFO data if the VFO has been initialized (frequency is not null)
             // and the VFO is active
             if (vfoState.frequency !== null && isActive) {
+                if (state.waterfall.joinedSdrId) {
+                    const center = Number(state.waterfall.centerFrequency);
+                    const sampleRate = Number(state.waterfall.sampleRate);
+                    const frequency = Number(vfoState.frequency);
+                    if (Number.isFinite(center) && Number.isFinite(sampleRate)
+                        && (!Number.isFinite(frequency) || Math.abs(frequency - center) > sampleRate / 2)) {
+                        // A previous session's VFO may be outside this live SDR.
+                        // Recenter it locally before creating a passive consumer.
+                        store.dispatch(setVFOProperty({
+                            vfoNumber: vfoNum,
+                            updates: {
+                                frequency: center,
+                                lockedTransmitterId: 'none',
+                                lockedTransmitterTrackerId: null,
+                                frequencyOffset: 0,
+                            },
+                        }));
+                        return;
+                    }
+                }
                 // Filter out UI-only fields before sending to backend
                 const backendVfoState = filterUIOnlyFields(vfoState);
 

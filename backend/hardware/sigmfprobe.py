@@ -17,9 +17,24 @@
 import json
 import logging
 import os
-from pathlib import Path
+
+from common.pathguard import (
+    get_sigmf_allowed_roots,
+    resolve_sigmf_data_path,
+    resolve_sigmf_meta_path,
+)
 
 logger = logging.getLogger("sigmf-probe")
+
+BYTES_PER_SAMPLE = {
+    "cf32_le": 8,
+    "ci16_le": 4,
+    "ci16": 4,
+    "ci8": 2,
+    "ci8_le": 2,
+    "cu8": 2,
+    "cu8_le": 2,
+}
 
 
 def probe_sigmf_recording(sdr_details):
@@ -46,21 +61,8 @@ def probe_sigmf_recording(sdr_details):
 
     try:
         recording_path = sdr_details.get("recording_path", "")
-        if not recording_path:
-            raise ValueError("No recording_path provided")
-
-        # If recording_path is just a filename, resolve it to the recordings directory
-        if not recording_path.startswith("/") and not recording_path.startswith("."):
-            # Relative path - resolve to backend/data/recordings
-            backend_dir = Path(__file__).parent.parent  # Go up to backend/
-            recordings_dir = backend_dir / "data" / "recordings"
-            recording_path = str(recordings_dir / recording_path)
-
-        # Handle path with or without .sigmf-meta extension
-        if recording_path.endswith(".sigmf-meta"):
-            meta_path = Path(recording_path)
-        else:
-            meta_path = Path(f"{recording_path}.sigmf-meta")
+        allowed_roots = get_sigmf_allowed_roots()
+        meta_path = resolve_sigmf_meta_path(recording_path, allowed_roots=allowed_roots)
 
         if not meta_path.exists():
             raise FileNotFoundError(f"SigMF metadata file not found: {meta_path}")
@@ -78,15 +80,15 @@ def probe_sigmf_recording(sdr_details):
         sample_rate = global_meta.get("core:sample_rate", 0)
         datatype = global_meta.get("core:datatype", "cf32_le")
 
-        # Validate datatype
-        if datatype != "cf32_le":
+        bytes_per_sample = BYTES_PER_SAMPLE.get(str(datatype).lower())
+        if bytes_per_sample is None:
             reply["log"].append(
-                f"WARNING: Datatype {datatype} may not be fully supported. Expected cf32_le."
+                f"WARNING: Datatype {datatype} is not supported for playback duration calculation."
             )
+            bytes_per_sample = 8
 
         # Check if data file exists
-        base_name = str(meta_path).replace(".sigmf-meta", "")
-        data_path = Path(f"{base_name}.sigmf-data")
+        data_path = resolve_sigmf_data_path(meta_path, allowed_roots=allowed_roots)
 
         if not data_path.exists():
             raise FileNotFoundError(f"SigMF data file not found: {data_path}")
@@ -94,8 +96,7 @@ def probe_sigmf_recording(sdr_details):
         data_file_size = os.path.getsize(data_path)
         reply["log"].append(f"INFO: Data file size: {data_file_size / (1024**2):.2f} MB")
 
-        # Calculate total samples (cf32_le = 8 bytes per sample: 4 bytes I + 4 bytes Q)
-        bytes_per_sample = 8  # complex64
+        # Datatype determines the size of one complex I/Q sample.
         total_samples = data_file_size // bytes_per_sample
 
         # Calculate duration

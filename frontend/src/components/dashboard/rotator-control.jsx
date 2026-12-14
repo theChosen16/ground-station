@@ -24,34 +24,99 @@ import {
     setRotator,
     setTrackingStateInBackend,
     swapTargetRotatorsInBackend,
-    setRotatorConnecting,
-    setRotatorDisconnecting,
-    sendNudgeCommand,
+    moveRotatorToPosition,
+    stopRotator,
 } from "../target/target-slice.jsx";
-import { toast } from "../../utils/toast-with-timestamp.jsx";
 import {getClassNamesBasedOnGridEditing, TitleBar} from "../common/common.jsx";
 import { useTranslation } from 'react-i18next';
 import Grid from "@mui/material/Grid";
 import {Box, Button, Chip, FormControl, IconButton, InputLabel, MenuItem, Select, Tooltip} from "@mui/material";
 import Paper from "@mui/material/Paper";
 import Typography from "@mui/material/Typography";
+import CapsButton from '../common/capsbutton.jsx';
 import SettingsIcon from '@mui/icons-material/Settings';
-import CheckCircleOutlineIcon from "@mui/icons-material/CheckCircleOutline";
-import ErrorOutlineIcon from "@mui/icons-material/ErrorOutline";
-import AutorenewIcon from '@mui/icons-material/Autorenew';
-import MoreHorizIcon from '@mui/icons-material/MoreHoriz';
 import { GaugeAz, GaugeEl } from '../target/rotator-gauges.jsx';
 import {
-    getCurrentStatusofRotator,
-    createTrackingState,
-    canControlRotator,
     canStartTracking,
     canStopTracking,
     canConnectRotator,
     isRotatorSelectionDisabled
 } from '../target/rotator-utils.js';
-import { ROTATOR_STATES, TRACKER_COMMAND_SCOPES, TRACKER_COMMAND_STATUS } from '../target/tracking-constants.js';
+import { ROTATOR_STATES } from '../target/tracking-constants.js';
 import RotatorQuickEditDialog from "./rotator-quick-edit-dialog.jsx";
+import ManualRotatorDialog from "./manual-rotator-dialog.jsx";
+import {
+    buildTargetKeyFromTrackingState,
+} from '../target/celestial-target-utils.js';
+
+import {useHardwareCommand} from '../target/use-hardware-command.js';
+import {canStopManualRotator, getManualRotatorState} from '../target/manual-rotator-state.js';
+import HardwareStatusIndicator from '../common/hardware-status-indicator.jsx';
+import {hardwareControlActionsSx, operationalButtonSx} from '../common/hardware-status-presentation.jsx';
+import {resolveHardwareStatus, resolveHardwareConnectionStatus} from '../common/hardware-status.js';
+import LinkIcon from '@mui/icons-material/Link';
+import LinkOffIcon from '@mui/icons-material/LinkOff';
+import GpsFixedIcon from '@mui/icons-material/GpsFixed';
+import StopIcon from '@mui/icons-material/Stop';
+import LocalParkingIcon from '@mui/icons-material/LocalParking';
+import OpenWithIcon from '@mui/icons-material/OpenWith';
+import HardwareControlHeader from './hardware-control-header.jsx';
+import ErrorDialog from '../common/error-dialog.jsx';
+
+const finiteOrNull = (value) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+};
+
+const signedAzimuthDifference = (targetAzimuth, rotatorAzimuth) => {
+    // Use the shortest turn across north so the error stays within ±180°.
+    const difference = targetAzimuth - rotatorAzimuth;
+    return ((difference % 360) + 540) % 360 - 180;
+};
+
+const formatPointingError = (value) => `${value >= 0 ? '+' : ''}${value.toFixed(1)}°`;
+
+const passTimeMs = (value) => {
+    const parsed = new Date(value || '').getTime();
+    return Number.isFinite(parsed) ? parsed : null;
+};
+
+const buildSatellitePassKey = (noradId) => {
+    const normalized = String(noradId ?? '').trim();
+    return normalized ? `satellite:${normalized}` : '';
+};
+
+const resolvePassTargetKey = (pass = {}) => {
+    const explicitKey = String(pass?.target_key || '').trim();
+    if (explicitKey) return explicitKey;
+    return buildSatellitePassKey(pass?.norad_id);
+};
+
+const selectCurrentOrNextPass = ({ passes = [], nowMs = Date.now(), targetKey = '', windowHours = null }) => {
+    const normalizedTargetKey = String(targetKey || '').trim();
+    const windowHoursNumber = Number(windowHours);
+    const windowEndMs = Number.isFinite(windowHoursNumber) && windowHoursNumber > 0
+        ? nowMs + (windowHoursNumber * 3600 * 1000)
+        : null;
+    const scopedPasses = (Array.isArray(passes) ? passes : [])
+        .filter((pass) => {
+            if (!normalizedTargetKey) return false;
+            return resolvePassTargetKey(pass) === normalizedTargetKey;
+        })
+        .filter((pass) => {
+            const startMs = passTimeMs(pass?.event_start);
+            const endMs = passTimeMs(pass?.event_end);
+            if (startMs == null || endMs == null || endMs < nowMs) return false;
+            return windowEndMs == null || startMs <= windowEndMs;
+        })
+        .sort((left, right) => (passTimeMs(left?.event_start) ?? 0) - (passTimeMs(right?.event_start) ?? 0));
+
+    return scopedPasses.find((pass) => {
+        const startMs = passTimeMs(pass?.event_start);
+        const endMs = passTimeMs(pass?.event_end);
+        return startMs != null && endMs != null && startMs <= nowMs && nowMs <= endMs;
+    }) || scopedPasses[0] || null;
+};
 
 
 const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerIdOverride = "" }) {
@@ -59,38 +124,27 @@ const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerId
     const dispatch = useDispatch();
     const { t } = useTranslation('target');
     const {
-        satGroups,
         groupId,
-        loading,
-        error,
-        satelliteSelectOpen,
-        satelliteGroupSelectOpen,
-        groupOfSats,
         trackingState,
         satelliteId,
-        uiTrackerDisabled,
-        starting,
         selectedRadioRig,
         selectedRotator,
         selectedTransmitter,
-        availableTransmitters,
         rotatorData,
         gridEditable,
         satelliteData,
-        lastRotatorEvent,
         satellitePasses,
-        activePass,
-        rotatorConnecting,
-        rotatorDisconnecting,
+        nextPassesHours,
         trackerCommandsById,
         trackerViews,
         trackerId: activeTrackerId,
     } = useSelector((state) => state.targetSatTrack);
     const trackerInstances = useSelector((state) => state.trackerInstances?.instances || []);
     const hasTargets = trackerInstances.length > 0;
+    const celestialState = useSelector((state) => state.celestial || {});
 
-    const { rigs } = useSelector((state) => state.rigs);
     const { rotators } = useSelector((state) => state.rotators);
+    const connectedAt = useSelector((state) => state.dashboard?.connectedAt || 0);
     const scopedTrackerId = trackerIdOverride || activeTrackerId || "";
     const scopedTrackerView = React.useMemo(
         () => (scopedTrackerId ? trackerViews?.[scopedTrackerId] || null : null),
@@ -104,67 +158,33 @@ const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerId
     const effectiveSelectedTransmitter = scopedTrackerView?.selectedTransmitter ?? selectedTransmitter;
     const effectiveRotatorData = scopedTrackerView?.rotatorData || rotatorData;
     const effectiveSatelliteData = scopedTrackerView?.satelliteData || satelliteData;
-    const effectiveLastRotatorEvent = scopedTrackerView?.lastRotatorEvent ?? lastRotatorEvent;
-    const scopedTrackerCommand = (scopedTrackerId && trackerCommandsById?.[scopedTrackerId]) || null;
-    const isRotatorCommandBusy = Boolean(
-        scopedTrackerCommand &&
-        [TRACKER_COMMAND_SCOPES.ROTATOR, TRACKER_COMMAND_SCOPES.TRACKING].includes(scopedTrackerCommand.scope) &&
-        scopedTrackerCommand?.requestedState?.rotatorState &&
-        [TRACKER_COMMAND_STATUS.SUBMITTED, TRACKER_COMMAND_STATUS.STARTED].includes(scopedTrackerCommand.status)
-    );
-    const inFlightRotatorState = scopedTrackerCommand?.requestedState?.rotatorState;
-    const isConnectActionPending = isRotatorCommandBusy && inFlightRotatorState === ROTATOR_STATES.CONNECTED;
-    const isDisconnectActionPending = isRotatorCommandBusy && inFlightRotatorState === ROTATOR_STATES.DISCONNECTED;
-    const isTrackActionPending = isRotatorCommandBusy && inFlightRotatorState === ROTATOR_STATES.TRACKING;
-    const isStopActionPending = isRotatorCommandBusy && inFlightRotatorState === ROTATOR_STATES.STOPPED;
-    const isParkActionPending = isRotatorCommandBusy && inFlightRotatorState === ROTATOR_STATES.PARKED;
-    const [isSocketConnected, setIsSocketConnected] = React.useState(Boolean(socket?.connected));
-    const [lastRotatorUpdateAt, setLastRotatorUpdateAt] = React.useState(Date.now());
-    const [now, setNow] = React.useState(Date.now());
+    const {command: activeRotatorCommand, busy: isRotatorCommandBusy, isPending,
+        connected: isSocketConnected, ready: hardwareReady, now, lastUpdateAge} = useHardwareCommand({
+        socket, view: scopedTrackerView, commands: trackerCommandsById, trackerId: scopedTrackerId,
+        scope: 'rotator', deviceId: effectiveSelectedRotator, connectedAt,
+    });
+    const isConnectActionPending = isPending(ROTATOR_STATES.CONNECTED);
+    const isDisconnectActionPending = isPending(ROTATOR_STATES.DISCONNECTED);
+    const isTrackActionPending = isPending(ROTATOR_STATES.TRACKING);
+    const isStopActionPending = isPending(ROTATOR_STATES.STOPPED);
+    const isParkActionPending = isPending(ROTATOR_STATES.PARKED);
+    const motionUnconfirmed = Boolean(effectiveRotatorData?.motion_unconfirmed);
     const [openQuickEditDialog, setOpenQuickEditDialog] = React.useState(false);
+    const [openManualControlDialog, setOpenManualControlDialog] = React.useState(false);
+    const [rotatorErrorMessage, setRotatorErrorMessage] = React.useState('');
+    const confirmedTrackingState = scopedTrackerView?.confirmedTrackingState || {};
 
-    const activeRotatorCommand = React.useMemo(() => {
-        if (!scopedTrackerCommand) return null;
-        const supportsScope = [TRACKER_COMMAND_SCOPES.ROTATOR, TRACKER_COMMAND_SCOPES.TRACKING].includes(scopedTrackerCommand.scope);
-        return supportsScope && scopedTrackerCommand?.requestedState?.rotatorState ? scopedTrackerCommand : null;
-    }, [scopedTrackerCommand]);
-
-    React.useEffect(() => {
-        if (!socket) return;
-        setIsSocketConnected(Boolean(socket.connected));
-        const handleConnect = () => setIsSocketConnected(true);
-        const handleDisconnect = () => setIsSocketConnected(false);
-        socket.on('connect', handleConnect);
-        socket.on('disconnect', handleDisconnect);
-        return () => {
-            socket.off('connect', handleConnect);
-            socket.off('disconnect', handleDisconnect);
-        };
-    }, [socket]);
-
-    React.useEffect(() => {
-        const timer = window.setInterval(() => setNow(Date.now()), 1000);
-        return () => window.clearInterval(timer);
+    const showRotatorError = React.useCallback((error, fallbackMessage) => {
+        const errorText = typeof error === 'string' ? error : error?.message || error?.error;
+        const message = String(errorText || fallbackMessage).trim();
+        setRotatorErrorMessage(message || fallbackMessage);
     }, []);
-
-    React.useEffect(() => {
-        setLastRotatorUpdateAt(Date.now());
-    }, [
-        effectiveRotatorData?.connected,
-        effectiveRotatorData?.tracking,
-        effectiveRotatorData?.slewing,
-        effectiveRotatorData?.parked,
-        effectiveRotatorData?.stopped,
-        effectiveRotatorData?.az,
-        effectiveRotatorData?.el,
-    ]);
 
     const effectiveSelectedRotatorValue = hasTargets ? effectiveSelectedRotator : "none";
     const selectedRotatorDevice = React.useMemo(
         () => rotators.find((rotator) => rotator.id === effectiveSelectedRotatorValue),
         [rotators, effectiveSelectedRotatorValue]
     );
-
     const rotatorUsageById = React.useMemo(() => {
         const usage = {};
         trackerInstances.forEach((instance, index) => {
@@ -183,56 +203,55 @@ const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerId
         return usage;
     }, [trackerInstances]);
 
-    const rotatorStatusChip = React.useMemo(() => {
-        if (!isSocketConnected) return { label: 'Offline', color: 'default' };
-        if (!effectiveRotatorData?.connected) {
-            return {
-                label: t('common.disconnected', { ns: 'common', defaultValue: 'Disconnected' }),
-                color: 'default'
-            };
-        }
-        if (effectiveRotatorData?.tracking) return { label: 'Tracking', color: 'success' };
-        if (effectiveRotatorData?.slewing) return { label: 'Slewing', color: 'warning' };
-        if (effectiveRotatorData?.parked) return { label: 'Parked', color: 'warning' };
-        if (effectiveRotatorData?.stopped) return { label: 'Stopped', color: 'warning' };
-        return { label: 'Connected', color: 'success' };
-    }, [isSocketConnected, effectiveRotatorData?.connected, effectiveRotatorData?.tracking, effectiveRotatorData?.slewing, effectiveRotatorData?.parked, effectiveRotatorData?.stopped, t]);
-    const rotatorStatusLedColor = React.useMemo(() => {
-        if (!isSocketConnected) return 'action.disabled';
-        if (!effectiveRotatorData?.connected) return 'action.disabled';
-        if (effectiveRotatorData?.tracking) return 'success.main';
-        if (effectiveRotatorData?.slewing) return 'warning.main';
-        if (effectiveRotatorData?.parked) return 'warning.main';
-        if (effectiveRotatorData?.stopped) return 'info.main';
-        return 'success.main';
-    }, [isSocketConnected, effectiveRotatorData?.connected, effectiveRotatorData?.tracking, effectiveRotatorData?.slewing, effectiveRotatorData?.parked, effectiveRotatorData?.stopped]);
+    const hardwareStatus = resolveHardwareStatus({
+        kind: 'rotator', deviceId: effectiveSelectedRotatorValue, data: effectiveRotatorData,
+        trackingState: scopedTrackerView?.confirmedTrackingState || {}, available: hardwareReady,
+    });
+    const connectionStatus = resolveHardwareConnectionStatus({
+        deviceId: effectiveSelectedRotatorValue, data: effectiveRotatorData, available: hardwareReady,
+    });
 
-    const commandStateLabel = React.useMemo(() => {
-        if (!activeRotatorCommand) return t('common.not_available', { ns: 'common', defaultValue: 'N/A' });
-        if (activeRotatorCommand.status === TRACKER_COMMAND_STATUS.SUBMITTED) return t('common.pending', { ns: 'common', defaultValue: 'Pending' });
-        if (activeRotatorCommand.status === TRACKER_COMMAND_STATUS.STARTED) return t('common.in_progress', { ns: 'common', defaultValue: 'In progress' });
-        if (activeRotatorCommand.status === TRACKER_COMMAND_STATUS.SUCCEEDED) return t('common.success', { ns: 'common', defaultValue: 'Success' });
-        if (activeRotatorCommand.status === TRACKER_COMMAND_STATUS.FAILED) return t('common.failed', { ns: 'common', defaultValue: 'Failed' });
-        return t('common.unknown', { ns: 'common', defaultValue: 'Unknown' });
-    }, [activeRotatorCommand, t]);
-
-    const commandStatusIcon = React.useMemo(() => {
-        if (!activeRotatorCommand) return { Icon: MoreHorizIcon, color: 'text.disabled' };
-        if (activeRotatorCommand.status === TRACKER_COMMAND_STATUS.SUCCEEDED) {
-            return { Icon: CheckCircleOutlineIcon, color: 'success.main' };
+    const effectiveTargetPassKey = React.useMemo(
+        () => buildTargetKeyFromTrackingState(effectiveTrackingState) || buildSatellitePassKey(effectiveSatelliteId),
+        [effectiveSatelliteId, effectiveTrackingState]
+    );
+    const targetCurrentPosition = React.useMemo(() => ({
+        az: finiteOrNull(effectiveSatelliteData?.position?.az),
+        el: finiteOrNull(effectiveSatelliteData?.position?.el),
+    }), [effectiveSatelliteData?.position?.az, effectiveSatelliteData?.position?.el]);
+    const pointingError = React.useMemo(() => {
+        const rotatorAz = finiteOrNull(effectiveRotatorData?.az);
+        const rotatorEl = finiteOrNull(effectiveRotatorData?.el);
+        if (targetCurrentPosition.az === null || targetCurrentPosition.el === null || rotatorAz === null || rotatorEl === null) {
+            return null;
         }
-        if (activeRotatorCommand.status === TRACKER_COMMAND_STATUS.FAILED) {
-            return { Icon: ErrorOutlineIcon, color: 'error.main' };
-        }
-        if ([TRACKER_COMMAND_STATUS.SUBMITTED, TRACKER_COMMAND_STATUS.STARTED].includes(activeRotatorCommand.status)) {
-            return { Icon: AutorenewIcon, color: 'info.main' };
-        }
-        return { Icon: MoreHorizIcon, color: 'text.disabled' };
-    }, [activeRotatorCommand]);
+        return {
+            az: signedAzimuthDifference(targetCurrentPosition.az, rotatorAz),
+            el: targetCurrentPosition.el - rotatorEl,
+        };
+    }, [effectiveRotatorData?.az, effectiveRotatorData?.el, targetCurrentPosition]);
+    const gaugePass = React.useMemo(() => {
+        const combinedPasses = [
+            ...(Array.isArray(satellitePasses) ? satellitePasses : []),
+            ...(Array.isArray(celestialState?.celestialTracks?.celestial_passes)
+                ? celestialState.celestialTracks.celestial_passes
+                : []),
+        ];
+        return selectCurrentOrNextPass({
+            passes: combinedPasses,
+            nowMs: now,
+            targetKey: effectiveTargetPassKey,
+            windowHours: nextPassesHours,
+        });
+    }, [
+        celestialState?.celestialTracks?.celestial_passes,
+        effectiveTargetPassKey,
+        nextPassesHours,
+        now,
+        satellitePasses,
+    ]);
 
-    const lastUpdateAge = Math.max(0, Math.floor((now - lastRotatorUpdateAt) / 1000));
-
-    const connectDisabled = !hasTargets || isRotatorCommandBusy || !canConnectRotator(effectiveRotatorData, effectiveSelectedRotatorValue);
+    const connectDisabled = !hasTargets || !hardwareReady || isRotatorCommandBusy || !canConnectRotator(effectiveRotatorData, effectiveSelectedRotatorValue);
     const connectDisabledReason = !hasTargets
         ? 'No targets configured'
         : isRotatorCommandBusy
@@ -241,7 +260,7 @@ const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerId
             ? 'Select a rotator first'
             : null;
 
-    const disconnectDisabled = !hasTargets || isRotatorCommandBusy || [ROTATOR_STATES.DISCONNECTED].includes(effectiveTrackingState['rotator_state']);
+    const disconnectDisabled = !hasTargets || !hardwareReady || isRotatorCommandBusy || !effectiveRotatorData.connected;
     const disconnectDisabledReason = !hasTargets
         ? 'No targets configured'
         : isRotatorCommandBusy
@@ -250,8 +269,8 @@ const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerId
             ? 'Rotator is already disconnected'
             : null;
 
-    const parkDisabled = !hasTargets || isRotatorCommandBusy || [ROTATOR_STATES.DISCONNECTED].includes(effectiveTrackingState['rotator_state']);
-    const parkDisabledReason = !hasTargets
+    const parkDisabled = !hasTargets || !hardwareReady || isRotatorCommandBusy || motionUnconfirmed || !effectiveRotatorData.connected || effectiveRotatorData.parked;
+    const parkDisabledReason = motionUnconfirmed ? 'Waiting for stationary position readings' : !hasTargets
         ? 'No targets configured'
         : isRotatorCommandBusy
         ? 'Command in progress'
@@ -259,8 +278,8 @@ const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerId
             ? 'Connect the rotator first'
             : null;
 
-    const trackDisabled = !hasTargets || isRotatorCommandBusy || !canStartTracking(effectiveTrackingState, effectiveSatelliteId, effectiveSelectedRotatorValue);
-    const trackDisabledReason = !hasTargets
+    const trackDisabled = !hasTargets || !hardwareReady || motionUnconfirmed || !effectiveRotatorData.connected || isRotatorCommandBusy || !canStartTracking(confirmedTrackingState, effectiveSatelliteId, effectiveSelectedRotatorValue);
+    const trackDisabledReason = motionUnconfirmed ? 'Waiting for stationary position readings' : !hasTargets
         ? 'No targets configured'
         : isRotatorCommandBusy
         ? 'Command in progress'
@@ -268,7 +287,10 @@ const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerId
             ? 'Select a target and rotator, then connect first'
             : null;
 
-    const stopDisabled = !hasTargets || isRotatorCommandBusy || !canStopTracking(effectiveTrackingState, effectiveSatelliteId, effectiveSelectedRotatorValue);
+    const stopDisabled = !canStopManualRotator({
+        hasTargets, connected: isSocketConnected, command: activeRotatorCommand,
+        busy: isRotatorCommandBusy, isStopPending: isStopActionPending, rotatorData: effectiveRotatorData,
+    });
     const stopDisabledReason = !hasTargets
         ? 'No targets configured'
         : isRotatorCommandBusy
@@ -277,96 +299,24 @@ const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerId
             ? 'Rotator is not currently tracking'
             : null;
 
-    const handleTrackingStop = () => {
-        const newTrackingState = {
-            ...effectiveTrackingState,
-            tracker_id: scopedTrackerId,
-            'rotator_state': ROTATOR_STATES.STOPPED,
-        };
-        dispatch(setTrackingStateInBackend({socket, data: newTrackingState}));
+    const manualControl = getManualRotatorState({
+        rotator: selectedRotatorDevice,
+        rotatorData: effectiveRotatorData,
+        trackingState: effectiveTrackingState,
+        confirmedTrackingState,
+        hardwareReady,
+    });
+
+    const submitRotatorState = (rotatorState) => {
+        const changes = {rotator_state: rotatorState};
+        if (effectiveSelectedRotator !== effectiveTrackingState.rotator_id) changes.rotator_id = effectiveSelectedRotator;
+        return dispatch(setTrackingStateInBackend({socket, data: {...effectiveTrackingState, tracker_id: scopedTrackerId}, changes}));
     };
-
-    const handleTrackingStart = () => {
-        const newTrackingState = createTrackingState({
-            satelliteId: effectiveSatelliteId,
-            groupId: effectiveGroupId,
-            rotatorState: ROTATOR_STATES.TRACKING,
-            rigState: effectiveTrackingState['rig_state'],
-            selectedRadioRig: effectiveSelectedRadioRig,
-            selectedRotator: effectiveSelectedRotator,
-            selectedTransmitter: effectiveSelectedTransmitter
-        });
-        newTrackingState.tracker_id = scopedTrackerId;
-
-        dispatch(setTrackingStateInBackend({socket, data: newTrackingState}))
-            .unwrap()
-            .then((response) => {
-
-            })
-            .catch((error) => {
-                toast.error(`${t('rotator_control.failed_start_tracking')}: ${error.message}`);
-            });
-    };
-
-    function parkRotator() {
-        const newTrackingState = createTrackingState({
-            satelliteId: effectiveSatelliteId,
-            groupId: effectiveGroupId,
-            rotatorState: ROTATOR_STATES.PARKED,
-            rigState: effectiveTrackingState['rig_state'],
-            selectedRadioRig: effectiveSelectedRadioRig,
-            selectedRotator: effectiveSelectedRotator,
-            selectedTransmitter: effectiveSelectedTransmitter
-        });
-        newTrackingState.tracker_id = scopedTrackerId;
-        dispatch(setTrackingStateInBackend({socket, data: newTrackingState}))
-            .unwrap()
-            .then((response) => {
-
-            });
-    }
-
-    function connectRotator() {
-        const newTrackingState = createTrackingState({
-            satelliteId: effectiveSatelliteId,
-            groupId: effectiveGroupId,
-            rotatorState: ROTATOR_STATES.CONNECTED,
-            rigState: effectiveTrackingState['rig_state'],
-            selectedRadioRig: effectiveSelectedRadioRig,
-            selectedRotator: effectiveSelectedRotator,
-            selectedTransmitter: effectiveSelectedTransmitter
-        });
-        newTrackingState.tracker_id = scopedTrackerId;
-        dispatch(setTrackingStateInBackend({socket, data: newTrackingState}))
-            .unwrap()
-            .then((response) => {
-                //console.info("Response on setTrackingStateInBackend (connect): ", response);
-            })
-        .catch((error) => {
-            dispatch(setRotatorConnecting(false));
-        });
-    }
-
-    function disconnectRotator() {
-        const newTrackingState = createTrackingState({
-            satelliteId: effectiveSatelliteId,
-            groupId: effectiveGroupId,
-            rotatorState: ROTATOR_STATES.DISCONNECTED,
-            rigState: effectiveTrackingState['rig_state'],
-            selectedRadioRig: effectiveSelectedRadioRig,
-            selectedRotator: effectiveSelectedRotator,
-            selectedTransmitter: effectiveSelectedTransmitter
-        });
-        newTrackingState.tracker_id = scopedTrackerId;
-        dispatch(setTrackingStateInBackend({socket, data: newTrackingState}))
-            .unwrap()
-            .then((response) => {
-                console.info("Response on setTrackingStateInBackend (disconnect): ", response);
-            })
-        .catch((error) => {
-            dispatch(setRotatorDisconnecting(false));
-        });
-    }
+    const handleTrackingStop = () => { void handleManualStop().catch(() => {}); };
+    const handleTrackingStart = () => submitRotatorState(ROTATOR_STATES.TRACKING);
+    const parkRotator = () => submitRotatorState(ROTATOR_STATES.PARKED);
+    const connectRotator = () => submitRotatorState(ROTATOR_STATES.CONNECTED);
+    const disconnectRotator = () => submitRotatorState(ROTATOR_STATES.DISCONNECTED);
 
     function handleRotatorChange(event) {
         const newRotatorId = event.target.value;
@@ -374,18 +324,8 @@ const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerId
         const ownerUsage = rotatorUsageRows.find((row) => row.trackerId !== scopedTrackerId);
         if (ownerUsage) {
             const ownerTrackerId = String(ownerUsage.trackerId || '');
-            const ownerTrackerInstance = trackerInstances.find(
-                (instance) => String(instance?.tracker_id || '') === ownerTrackerId
-            );
-            const ownerRotatorState = ownerTrackerInstance?.tracking_state?.rotator_state;
-            const requesterRotatorState = effectiveTrackingState?.rotator_state;
-            const ownerDisconnected = ownerRotatorState === ROTATOR_STATES.DISCONNECTED;
-            const requesterDisconnected = requesterRotatorState === ROTATOR_STATES.DISCONNECTED;
-            if (!ownerDisconnected || !requesterDisconnected) {
-                toast.error('Swap requires both targets to have rotators disconnected');
-                return;
-            }
-
+            // Instance snapshots can lag a failed observation handoff. Let the
+            // backend validate both targets against their current state.
             dispatch(
                 swapTargetRotatorsInBackend({
                     socket,
@@ -398,7 +338,7 @@ const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerId
                     dispatch(setRotator({ value: newRotatorId, trackerId: scopedTrackerId }));
                 })
                 .catch((error) => {
-                    toast.error(error?.message || 'Failed swapping rotators');
+                    showRotatorError(error, 'Failed swapping rotators');
                 });
             return;
         }
@@ -414,11 +354,22 @@ const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerId
             rotator_id: newRotatorId,
             transmitter_id: effectiveSelectedTransmitter,
         };
-        dispatch(setTrackingStateInBackend({socket, data: newTrackingState}));
+        dispatch(setTrackingStateInBackend({socket, data: newTrackingState, changes: {rotator_id: newRotatorId}}))
+            .unwrap()
+            .catch((error) => {
+                dispatch(setRotator({value: effectiveSelectedRotator, trackerId: scopedTrackerId}));
+                showRotatorError(error, 'Failed selecting rotator');
+            });
     }
 
-    function handleNudgeCommand(cmd) {
-        dispatch(sendNudgeCommand({socket: socket, cmd: {'cmd': cmd, tracker_id: scopedTrackerId}}));
+    function handleManualMove(az, el) {
+        return dispatch(moveRotatorToPosition({socket, trackerId: scopedTrackerId,
+            rotatorId: effectiveSelectedRotator, az, el})).unwrap();
+    }
+
+    function handleManualStop() {
+        return dispatch(stopRotator({socket, trackerId: scopedTrackerId,
+            rotatorId: effectiveSelectedRotator})).unwrap();
     }
 
     return (
@@ -426,81 +377,16 @@ const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerId
             <TitleBar className={getClassNamesBasedOnGridEditing(gridEditable, ["window-title-bar"])}>
                 {t('rotator_control.title', { defaultValue: 'Rotator Control' })}
             </TitleBar>
-            <Grid container spacing={{ xs: 0, md: 0 }} columns={{ xs: 12, sm: 12, md: 12 }}>
-                <Grid
-                    size={{ xs: 12, sm: 12, md: 12 }}
-                    sx={{
-                        px: 1.5,
-                        py: 1.05,
-                        background: (() => {
-                            if (!isSocketConnected) {
-                                return (theme) => `linear-gradient(135deg, ${theme.palette.overlay.light} 0%, ${theme.palette.overlay.main} 100%)`;
-                            }
-                            if (effectiveRotatorData?.tracking) {
-                                return (theme) => `linear-gradient(135deg, ${theme.palette.success.main}26 0%, ${theme.palette.success.main}0D 100%)`;
-                            }
-                            if (effectiveRotatorData?.slewing || effectiveRotatorData?.parked) {
-                                return (theme) => `linear-gradient(135deg, ${theme.palette.warning.main}26 0%, ${theme.palette.warning.main}0D 100%)`;
-                            }
-                            if (effectiveRotatorData?.connected) {
-                                return (theme) => `linear-gradient(135deg, ${theme.palette.info.main}26 0%, ${theme.palette.info.main}0D 100%)`;
-                            }
-                            return (theme) => `linear-gradient(135deg, ${theme.palette.action.disabledBackground} 0%, ${theme.palette.action.hover} 100%)`;
-                        })(),
-                        borderBottom: '1px solid',
-                        borderColor: 'divider'
-                    }}
-                >
-                    <Box
-                        title={
-                            `${selectedRotatorDevice ? `${selectedRotatorDevice.name} (${selectedRotatorDevice.host}:${selectedRotatorDevice.port})` : 'No rotator selected'} | ` +
-                            `Socket ${isSocketConnected ? 'Online' : 'Offline'} | ` +
-                            `Updated ${lastUpdateAge}s | ` +
-                            `Cmd ${commandStateLabel}` +
-                            (activeRotatorCommand?.status === TRACKER_COMMAND_STATUS.FAILED && activeRotatorCommand?.reason ? ` | ${activeRotatorCommand.reason}` : '')
-                        }
-                        sx={{
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: 0.45,
-                            minWidth: 0,
-                        }}
-                    >
-                        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', minWidth: 0, gap: 0.7 }}>
-                            <Box sx={{ display: 'inline-flex', alignItems: 'center', minWidth: 0 }}>
-                                <Box
-                                    sx={{
-                                        width: 9,
-                                        height: 9,
-                                        borderRadius: '50%',
-                                        mr: 0.8,
-                                        flexShrink: 0,
-                                        bgcolor: rotatorStatusLedColor,
-                                    }}
-                                />
-                                <Box sx={{ minWidth: 0 }}>
-                                    <Typography variant="caption" noWrap sx={{ display: 'block', fontWeight: 800, fontSize: '0.72rem', lineHeight: 1.1 }}>
-                                        {selectedRotatorDevice ? selectedRotatorDevice.name : 'No rotator selected'}
-                                    </Typography>
-                                    <Typography variant="caption" noWrap sx={{ display: 'block', color: 'text.secondary', fontSize: '0.62rem', lineHeight: 1.1 }}>
-                                        {rotatorStatusChip.label}
-                                    </Typography>
-                                </Box>
-                            </Box>
-                            <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.4, flexShrink: 0 }}>
-                                <commandStatusIcon.Icon sx={{ fontSize: '0.8rem', color: commandStatusIcon.color }} />
-                                <Typography variant="caption" sx={{ fontSize: '0.62rem', color: 'text.secondary' }}>
-                                    {`${lastUpdateAge}s`}
-                                </Typography>
-                            </Box>
-                        </Box>
-                    </Box>
-                </Grid>
+            <Grid container spacing={{ xs: 0, md: 0 }} columns={{ xs: 12, sm: 12, md: 12 }} sx={hardwareControlActionsSx}>
+                <HardwareControlHeader kind="rotator" device={selectedRotatorDevice}
+                    emptyLabel={t('hardware_status.no_rotator', {ns: 'common', defaultValue: 'No rotator selected'})}
+                    status={hardwareStatus} connectionStatus={connectionStatus} command={activeRotatorCommand}
+                    lastUpdateAge={lastUpdateAge} />
 
                 <Grid size={{ xs: 12, sm: 12, md: 12 }} style={{padding: '0.5rem 0.5rem 0rem 0.5rem'}}>
                     <Grid container direction="row" spacing={1} sx={{ alignItems: 'flex-end' }}>
                         <Grid size="grow">
-                            <FormControl disabled={!hasTargets || isRotatorSelectionDisabled(effectiveTrackingState)}
+                            <FormControl disabled={!hasTargets || isRotatorCommandBusy || isRotatorSelectionDisabled(confirmedTrackingState)}
                                          sx={{minWidth: 200, marginTop: 0, marginBottom: 1}} fullWidth variant="outlined" size="small">
                                 <InputLabel htmlFor="rotator-select">{t('rotator_control_labels.rotator_label')}</InputLabel>
                                 <Select
@@ -556,7 +442,7 @@ const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerId
                                                 {t('rotator_control_labels.no_rotator_control')}
                                             </Typography>
                                             <Chip
-                                                label="None"
+                                                label={t('rotator_control.none', { defaultValue: 'None' })}
                                                 size="small"
                                                 variant="outlined"
                                                 sx={{ ml: 'auto', height: 18, fontSize: '0.62rem' }}
@@ -599,7 +485,7 @@ const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerId
                         <Grid>
                             <IconButton
                                 onClick={() => setOpenQuickEditDialog(true)}
-                                disabled={!hasTargets || !effectiveSelectedRotatorValue || effectiveSelectedRotatorValue === 'none'}
+                                disabled={!hasTargets || isRotatorCommandBusy || !effectiveSelectedRotatorValue || effectiveSelectedRotatorValue === 'none'}
                                 sx={{
                                     height: '100%',
                                     marginBottom: 1,
@@ -626,43 +512,37 @@ const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerId
                 </Grid>
 
                 <Grid size={{ xs: 12, sm: 12, md: 12 }} style={{padding: '0rem 0.5rem 0rem 0.5rem'}}>
-
-                    <Grid container direction="row" sx={{
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                    }}>
-
-                    </Grid>
-
                     <Grid container direction="row" sx={{
                         justifyContent: "space-between",
                         alignItems: "center",
                     }}>
                         <Grid size="grow" style={{textAlign: 'center'}}>
                             <GaugeAz
+                                size={150}
                                 az={effectiveRotatorData['az']}
-                                limits={[activePass?.['start_azimuth'], activePass?.['end_azimuth']]}
-                                peakAz={activePass?.['peak_azimuth']}
-                                targetCurrentAz={effectiveSatelliteData?.['position']['az']}
-                                isGeoStationary={activePass?.['is_geostationary']}
-                                isGeoSynchronous={activePass?.['is_geosynchronous']}
+                                limits={[gaugePass?.start_azimuth, gaugePass?.end_azimuth]}
+                                peakAz={gaugePass?.peak_azimuth}
+                                targetCurrentAz={targetCurrentPosition.az}
+                                isGeoStationary={gaugePass?.is_geostationary}
+                                isGeoSynchronous={gaugePass?.is_geosynchronous}
                                 hardwareLimits={[effectiveRotatorData['minaz'], effectiveRotatorData['maxaz']]}
                             />
                         </Grid>
                         <Grid size="grow" style={{textAlign: 'center'}}>
                             <GaugeEl
+                                size={150}
                                 el={effectiveRotatorData['el']}
-                                maxElevation={activePass?.['peak_altitude']}
-                                targetCurrentEl={effectiveSatelliteData?.['position']['el']}
+                                maxElevation={gaugePass?.peak_altitude}
+                                targetCurrentEl={targetCurrentPosition.el}
                                 hardwareLimits={[effectiveRotatorData['minel'], effectiveRotatorData['maxel']]}
                             />
                         </Grid>
-
                     </Grid>
 
                     <Grid container direction="row" sx={{
                         justifyContent: "space-between",
                         alignItems: "stretch",
+                        mb: 1,
                     }}>
                         <Grid size="grow" style={{textAlign: 'center'}}>
                             {t('rotator_control.az')} <Typography
@@ -700,110 +580,41 @@ const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerId
                         justifyContent: "space-between",
                         alignItems: "stretch",
                     }}>
-                        <Grid size="grow"
-                              style={{paddingRight: '0.5rem', flex: 1, paddingBottom: '0.5rem', paddingTop: '0.2rem'}}
-                              container spacing={1} justifyContent="center">
-                            <Grid>
-                                <Button
-                                    size="small"
-                                    disabled={!hasTargets || !canControlRotator(effectiveRotatorData, effectiveTrackingState)}
-                                    fullWidth={true}
-                                    variant="contained"
-                                    color="primary"
-                                    style={{height: '30px', fontSize: '0.9rem', padding: 0}}
-                                    onClick={() => {
-                                        handleNudgeCommand("nudge_counter_clockwise");
-                                    }}>
-                                    {t('rotator_control.ccw')}
-                                </Button>
-                            </Grid>
-                            <Grid>
-                                <Button
-                                    size="small"
-                                    disabled={!hasTargets || !canControlRotator(effectiveRotatorData, effectiveTrackingState)}
-                                    fullWidth={true}
-                                    variant="contained"
-                                    color="primary"
-                                    sx={{}}
-                                    style={{height: '30px', fontSize: '0.9rem', padding: 0}}
-                                    onClick={() => {
-                                        handleNudgeCommand("nudge_clockwise");
-                                    }}>
-                                    {t('rotator_control.cw')}
-                                </Button>
-                            </Grid>
-                        </Grid>
-                        <Grid size="grow"
-                              style={{paddingRight: '0rem', flex: 1, paddingBottom: '0.5rem', paddingTop: '0.2rem'}}
-                              container
-                              spacing={1} justifyContent="center">
-                            <Grid>
-                                <Button
-                                    size="small"
-                                    disabled={!hasTargets || !canControlRotator(effectiveRotatorData, effectiveTrackingState)}
-                                    fullWidth={true}
-                                    variant="contained"
-                                    color="primary"
-                                    style={{height: '30px', fontSize: '0.9rem', padding: 0}}
-                                    onClick={() => {
-                                        handleNudgeCommand("nudge_up");
-                                    }}>
-                                    {t('rotator_control.up')}
-                                </Button>
-                            </Grid>
-                            <Grid>
-                                <Button
-                                    size="small"
-                                    disabled={!hasTargets || !canControlRotator(effectiveRotatorData, effectiveTrackingState)}
-                                    fullWidth={true}
-                                    variant="contained"
-                                    color="primary"
-                                    style={{height: '30px', fontSize: '0.9rem', padding: 0}}
-                                    onClick={() => {
-                                        handleNudgeCommand("nudge_down");
-                                    }}>
-                                    {t('rotator_control.down')}
-                                </Button>
-                            </Grid>
-                        </Grid>
-                    </Grid>
-
-                    <Grid container direction="row" sx={{
-                        justifyContent: "space-between",
-                        alignItems: "stretch",
-                    }}>
                         <Grid size="grow" style={{textAlign: 'center'}}>
                             <Paper
                                 elevation={1}
                                 sx={{
-                                    height: '30px',
+                                    height: '24px',
                                     padding: '2px 0px',
-                                    backgroundColor: theme => {
-                                        const rotatorStatus = getCurrentStatusofRotator(effectiveRotatorData, effectiveLastRotatorEvent);
-                                        return rotatorStatus.bgColor
-                                    },
+                                    marginBottom: '4px',
                                     display: 'inline-flex',
                                     alignItems: 'center',
                                     justifyContent: 'center',
                                     borderRadius: '4px',
                                     minWidth: '180px',
                                     width: '100%',
+                                    gap: 2,
                                 }}
                             >
                                 <Typography
-                                    variant="body2"
+                                    variant="caption"
                                     sx={{
-                                        fontFamily: "Monospace, monospace",
                                         fontWeight: "bold",
-                                        color: theme => {
-                                            const rotatorStatus = getCurrentStatusofRotator(effectiveRotatorData, effectiveLastRotatorEvent);
-                                            return rotatorStatus.fgColor;
-                                        }
                                     }}
                                 >
-                                    {getCurrentStatusofRotator(effectiveRotatorData, effectiveLastRotatorEvent).value}
+                                    {t('rotator_control.target_offset', {defaultValue: 'Target offset'})}
                                 </Typography>
+                                {pointingError ? <>
+                                    <Typography variant="body2" sx={{fontFamily: "Monospace, monospace"}}>
+                                        {t('rotator_control.az', { defaultValue: 'ΔAZ' })} {formatPointingError(pointingError.az)}
+                                    </Typography>
+                                    <Typography variant="body2" sx={{fontFamily: "Monospace, monospace"}}>
+                                        {t('rotator_control.el', { defaultValue: 'ΔEL' })} {formatPointingError(pointingError.el)}
+                                    </Typography>
+                                </> : <Typography variant="body2" sx={{fontFamily: "Monospace, monospace"}}>—</Typography>}
                             </Paper>
+                            <HardwareStatusIndicator kind="rotator" status={hardwareStatus}
+                                sx={{width: '100%', height: 30, fontFamily: 'monospace'}} />
                         </Grid>
 
                     </Grid>
@@ -817,57 +628,57 @@ const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerId
                         <Grid size="grow" style={{paddingRight: '0.5rem', flex: 1}}>
                             <Tooltip title={connectDisabled ? connectDisabledReason : ''}>
                                 <span style={{ display: 'block' }}>
-                                    <Button
-                                        loading={isConnectActionPending || rotatorConnecting}
+                                    <CapsButton
+                                        loading={isConnectActionPending}
                                         disabled={connectDisabled}
                                         fullWidth={true}
-                                        variant="contained"
-                                        color="success"
-                                        style={{height: '52px'}}
+                                        variant="outlined"
+                                        color="primary" startIcon={<LinkIcon />}
+                                        style={{height: '47px'}}
                                         onClick={() => {
                                             connectRotator()
                                         }}
                                     >
                                         {t('rotator_control.connect')}
-                                    </Button>
+                                    </CapsButton>
                                 </span>
                             </Tooltip>
                         </Grid>
                         <Grid size="grow" style={{paddingRight: '0.5rem', flex: 1.5}}>
                             <Tooltip title={disconnectDisabled ? disconnectDisabledReason : ''}>
                                 <span style={{ display: 'block' }}>
-                                    <Button
-                                        loading={isDisconnectActionPending || rotatorDisconnecting}
+                                    <CapsButton
+                                        loading={isDisconnectActionPending}
                                         disabled={disconnectDisabled}
                                         fullWidth={true}
-                                        variant="contained"
-                                        color="error"
-                                        style={{height: '52px'}}
+                                        variant="outlined"
+                                        color="inherit" startIcon={<LinkOffIcon />}
+                                        style={{height: '47px'}}
                                         onClick={() => {
                                              disconnectRotator()
                                         }}
                                     >
                                         {t('rotator_control.disconnect')}
-                                    </Button>
+                                    </CapsButton>
                                 </span>
                             </Tooltip>
                         </Grid>
                         <Grid size="grow" style={{paddingRight: '0rem', flex: 1}}>
                             <Tooltip title={parkDisabled ? parkDisabledReason : ''}>
                                 <span style={{ display: 'block' }}>
-                                    <Button
+                                    <CapsButton
                                         loading={isParkActionPending}
                                         disabled={parkDisabled}
                                         fullWidth={true}
-                                        variant="contained"
-                                        color="warning"
-                                        style={{height: '52px'}}
+                                        variant="outlined"
+                                        color="inherit" startIcon={<LocalParkingIcon />}
+                                        style={{height: '47px'}}
                                         onClick={() => {
                                             parkRotator()
                                         }}
                                     >
                                         {t('rotator_control.park')}
-                                    </Button>
+                                    </CapsButton>
                                 </span>
                             </Tooltip>
                         </Grid>
@@ -882,34 +693,50 @@ const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerId
                         <Grid size="grow" style={{paddingRight: '0.5rem'}}>
                             <Tooltip title={trackDisabled ? trackDisabledReason : ''}>
                                 <span style={{ display: 'block' }}>
-                                    <Button
+                                    <CapsButton
                                         fullWidth={true}
                                         loading={isTrackActionPending}
                                         disabled={trackDisabled}
                                         variant="contained"
-                                        color="success"
+                                        color="success" startIcon={<GpsFixedIcon />} sx={operationalButtonSx('active')}
                                         style={{height: '60px'}}
                                         onClick={()=>{handleTrackingStart()}}
                                     >
                                         {t('rotator_control.track')}
-                                    </Button>
+                                    </CapsButton>
                                 </span>
                             </Tooltip>
                         </Grid>
                         <Grid size="grow">
                             <Tooltip title={stopDisabled ? stopDisabledReason : ''}>
                                 <span style={{ display: 'block' }}>
-                                    <Button
+                                    <CapsButton
                                         fullWidth={true}
                                         loading={isStopActionPending}
                                         disabled={stopDisabled}
                                         variant="contained"
-                                        color="error"
+                                        color="error" startIcon={<StopIcon />} sx={operationalButtonSx('fault')}
                                         style={{height: '60px'}}
                                         onClick={() => {handleTrackingStop()}}
                                     >
                                         {t('rotator_control.stop')}
-                                    </Button>
+                                    </CapsButton>
+                                </span>
+                            </Tooltip>
+                        </Grid>
+                        <Grid size="grow" style={{paddingLeft: '0.5rem'}}>
+                            <Tooltip title={manualControl.disabled ? manualControl.disabledReason : ''}>
+                                <span style={{ display: 'block' }}>
+                                    <CapsButton
+                                        disabled={manualControl.disabled}
+                                        fullWidth={true}
+                                        variant="contained" startIcon={<OpenWithIcon />}
+                                        style={{height: '60px'}}
+                                        sx={{fontWeight: 700}}
+                                        onClick={() => setOpenManualControlDialog(true)}
+                                    >
+                                        {t('rotator_control.manual_control')}
+                                    </CapsButton>
                                 </span>
                             </Tooltip>
                         </Grid>
@@ -920,6 +747,24 @@ const RotatorControl = React.memo(function RotatorControl({ trackerId: trackerId
                 open={openQuickEditDialog}
                 onClose={() => setOpenQuickEditDialog(false)}
                 rotator={selectedRotatorDevice || null}
+            />
+            <ManualRotatorDialog
+                open={openManualControlDialog}
+                onClose={() => setOpenManualControlDialog(false)}
+                onMove={handleManualMove}
+                onStop={handleManualStop}
+                onPark={() => parkRotator().unwrap()}
+                rotator={selectedRotatorDevice || null}
+                {...manualControl}
+                rotatorStatus={{key: hardwareStatus}}
+                command={activeRotatorCommand}
+                canStop={!stopDisabled}
+                canPark={!parkDisabled}
+            />
+            <ErrorDialog
+                open={Boolean(rotatorErrorMessage)}
+                message={rotatorErrorMessage}
+                onClose={() => setRotatorErrorMessage('')}
             />
         </>
     );

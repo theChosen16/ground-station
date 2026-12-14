@@ -22,28 +22,11 @@ import { useSelector, useDispatch } from 'react-redux';
 import { updatePreferences, setPreference } from './preferences-slice.jsx';
 import { tz } from 'moment-timezone';
 import { useTranslation } from 'react-i18next';
-import {
-    Accordion,
-    AccordionDetails,
-    AccordionSummary,
-    Backdrop,
-    Box,
-    Button,
-    Chip,
-    CircularProgress,
-    FormControl,
-    FormHelperText,
-    IconButton,
-    InputAdornment,
-    InputLabel,
-    MenuItem,
-    Select,
-    Stack,
-    TextField,
-    Typography,
-} from '@mui/material';
+import { languageOptions } from '../../i18n/languages.js';
+import {Accordion,AccordionDetails,AccordionSummary,Backdrop,Box,Chip,CircularProgress,FormControl,FormHelperText,IconButton,InputAdornment,InputLabel,MenuItem,Select,Stack,TextField,Typography,} from '@mui/material';
 import Grid from '@mui/material/Grid';
 import { alpha } from '@mui/material/styles';
+import CapsButton from '../common/capsbutton.jsx';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import VisibilityIcon from '@mui/icons-material/Visibility';
 import VisibilityOffIcon from '@mui/icons-material/VisibilityOff';
@@ -59,34 +42,27 @@ import {
     SettingsSurfaceHeader,
 } from './shared/index.js';
 
-const EDITABLE_KEYS = [
+const USER_EDITABLE_KEYS = [
     'timezone',
     'locale',
     'language',
     'theme',
-    'celestial_enabled',
     'toast_position',
+];
+
+const SYSTEM_EDITABLE_KEYS = [
     'stadia_maps_api_key',
+    'carto_maps_api_key',
     'gemini_api_key',
     'deepgram_api_key',
     'google_translate_api_key',
-];
-
-const languageOptions = [
-    { name: 'English', value: 'en_US' },
-    { name: 'Eλληνικά', value: 'el_GR' },
-    { name: 'Français', value: 'fr_FR' },
-    { name: 'Español', value: 'es_ES' },
-    { name: 'Deutsch', value: 'de_DE' },
-    { name: 'Italiano', value: 'it_IT' },
-    { name: 'Nederlands', value: 'nl_NL' },
 ];
 
 const localeOptions = [
     { name: 'Browser Default', value: 'browser' },
     { name: 'English (United States)', value: 'en-US' },
     { name: 'English (United Kingdom)', value: 'en-GB' },
-    { name: 'Eλληνικά (Greek)', value: 'el-GR' },
+    { name: 'Ελληνικά (Greek)', value: 'el-GR' },
     { name: 'Deutsch (German)', value: 'de-DE' },
     { name: 'Français (French)', value: 'fr-FR' },
     { name: 'Español (Spanish)', value: 'es-ES' },
@@ -149,17 +125,22 @@ const PreferenceFieldHeading = ({ title, subtitle }) => (
     </Typography>
 );
 
-const normalizePreferences = (preferences) => {
-    const result = Object.fromEntries(EDITABLE_KEYS.map((key) => [key, '']));
+const normalizePreferences = (preferences, editableKeys) => {
+    const result = Object.fromEntries(editableKeys.map((key) => [key, '']));
 
     preferences.forEach((pref) => {
-        if (EDITABLE_KEYS.includes(pref.name)) {
+        if (editableKeys.includes(pref.name)) {
             result[pref.name] = pref.value ?? '';
         }
     });
 
     if (!result.locale) {
         result.locale = 'browser';
+    }
+
+    // Match the theme renderer's fallback when a saved preset has been removed.
+    if (result.theme && !getAvailableThemesWithMetadata().some((theme) => theme.id === result.theme)) {
+        result.theme = 'dark';
     }
 
     return result;
@@ -229,23 +210,33 @@ const SecretsField = ({
 const PreferencesForm = ({ mode = 'preferences' }) => {
     const { socket } = useSocket();
     const dispatch = useDispatch();
-    const { preferences, status } = useSelector((state) => state.preferences);
-    const isLoading = status === 'loading';
+    const { userPreferences, status } = useSelector(
+        (state) => state.preferences
+    );
     const { t, i18n } = useTranslation('settings');
+    const isIntegrationsMode = mode === 'integrations';
+    const activePreferences = userPreferences;
+    const activeKeys = useMemo(
+        () => (isIntegrationsMode ? SYSTEM_EDITABLE_KEYS : [...USER_EDITABLE_KEYS, ...SYSTEM_EDITABLE_KEYS]),
+        [isIntegrationsMode]
+    );
+    const isLoading = status === 'loading';
 
-    const [draft, setDraft] = useState(() => normalizePreferences(preferences));
-    const [savedSnapshot, setSavedSnapshot] = useState(() => normalizePreferences(preferences));
+    const [draft, setDraft] = useState(() => normalizePreferences(activePreferences, activeKeys));
+    const [savedSnapshot, setSavedSnapshot] = useState(() =>
+        normalizePreferences(activePreferences, activeKeys)
+    );
     const [initialized, setInitialized] = useState(false);
     const [reloading, setReloading] = useState(false);
     const [isSaving, setIsSaving] = useState(false);
 
     const [visibleSecrets, setVisibleSecrets] = useState({
         stadia_maps_api_key: false,
+        carto_maps_api_key: false,
         gemini_api_key: false,
         deepgram_api_key: false,
         google_translate_api_key: false,
     });
-    const isIntegrationsMode = mode === 'integrations';
 
     const timezoneOptions = useMemo(
         () => tz.names().map((zone) => ({ name: zone.replace('_', ' '), value: zone })),
@@ -267,13 +258,21 @@ const PreferencesForm = ({ mode = 'preferences' }) => {
     );
 
     const isDirty = useMemo(() => {
-        return EDITABLE_KEYS.some((key) => (draft[key] ?? '') !== (savedSnapshot[key] ?? ''));
-    }, [draft, savedSnapshot]);
+        return activeKeys.some((key) => (draft[key] ?? '') !== (savedSnapshot[key] ?? ''));
+    }, [activeKeys, draft, savedSnapshot]);
 
-    const themeChanged = (draft.theme ?? '') !== (savedSnapshot.theme ?? '');
+    const themeChanged =
+        !isIntegrationsMode && (draft.theme ?? '') !== (savedSnapshot.theme ?? '');
 
     useEffect(() => {
-        const normalized = normalizePreferences(preferences);
+        // Normalize stale persisted theme values that are no longer available.
+        if (!isIntegrationsMode && draft.theme && !themesOptions.some((option) => option.id === draft.theme)) {
+            setDraft((prev) => ({ ...prev, theme: 'auto' }));
+        }
+    }, [draft.theme, isIntegrationsMode, themesOptions]);
+
+    useEffect(() => {
+        const normalized = normalizePreferences(activePreferences, activeKeys);
 
         if (!initialized) {
             setDraft(normalized);
@@ -286,7 +285,7 @@ const PreferencesForm = ({ mode = 'preferences' }) => {
             setDraft(normalized);
             setSavedSnapshot(normalized);
         }
-    }, [preferences, initialized, isDirty, isSaving]);
+    }, [activeKeys, activePreferences, initialized, isDirty, isSaving]);
 
     const handleDraftChange = (name, value) => {
         setDraft((prev) => ({ ...prev, [name]: value }));
@@ -300,6 +299,7 @@ const PreferencesForm = ({ mode = 'preferences' }) => {
         setDraft(savedSnapshot);
         setVisibleSecrets({
             stadia_maps_api_key: false,
+            carto_maps_api_key: false,
             gemini_api_key: false,
             deepgram_api_key: false,
             google_translate_api_key: false,
@@ -312,16 +312,18 @@ const PreferencesForm = ({ mode = 'preferences' }) => {
         setIsSaving(true);
 
         try {
-            EDITABLE_KEYS.forEach((key) => {
+            activeKeys.forEach((key) => {
                 dispatch(setPreference({ name: key, value: draft[key] ?? '' }));
             });
 
             await dispatch(updatePreferences({ socket })).unwrap();
             setSavedSnapshot(draft);
 
-            const languageCode = (draft.language || 'en_US').split('_')[0];
-            if (i18n.language !== languageCode) {
-                await i18n.changeLanguage(languageCode);
+            if (!isIntegrationsMode) {
+                const languageCode = (draft.language || 'en_US').split('_')[0];
+                if (i18n.language !== languageCode) {
+                    await i18n.changeLanguage(languageCode);
+                }
             }
 
             toast.success(t('preferences.save_success'));
@@ -526,42 +528,10 @@ const PreferencesForm = ({ mode = 'preferences' }) => {
                             </Grid>
                                 </SettingsSection>
 
-                                <SettingsSection
-                                    title={t('preferences.group_experimental', { defaultValue: 'Experimental' })}
-                                    description={t('preferences.group_experimental_help', {
-                                        defaultValue: 'Feature flags for pages and flows that are still under active development.',
-                                    })}
-                                >
-                            <Grid container spacing={2} columns={12}>
-                                <Grid size={{ xs: 12, md: 6 }}>
-                                    <Box sx={preferenceCardSx}>
-                                        <PreferenceFieldHeading
-                                            title={t('preferences.celestial_page')}
-                                            subtitle={t('preferences.celestial_page_help', { defaultValue: 'Show or hide the Celestial page while it is under development.' })}
-                                        />
-                                        <FormControl fullWidth size="small" disabled={isSaving || isLoading}>
-                                            <InputLabel>{t('preferences.celestial_page')}</InputLabel>
-                                            <Select
-                                                value={draft.celestial_enabled || 'false'}
-                                                label={t('preferences.celestial_page')}
-                                                onChange={(event) => handleDraftChange('celestial_enabled', event.target.value)}
-                                            >
-                                                <MenuItem value="false">
-                                                    {t('preferences.celestial_hidden', { defaultValue: 'Hidden (default)' })}
-                                                </MenuItem>
-                                                <MenuItem value="true">
-                                                    {t('preferences.celestial_visible', { defaultValue: 'Visible' })}
-                                                </MenuItem>
-                                            </Select>
-                                        </FormControl>
-                                    </Box>
-                                </Grid>
-                            </Grid>
-                                </SettingsSection>
                             </>
                         ) : null}
 
-                        {isIntegrationsMode ? (
+                        {
                             <SettingsSection
                                 title={t('preferences.integration_section_title', { defaultValue: 'Integration' })}
                                 description={t('preferences.integration_section_help', {
@@ -583,6 +553,24 @@ const PreferencesForm = ({ mode = 'preferences' }) => {
                                                 visible={visibleSecrets.stadia_maps_api_key}
                                                 onToggleVisibility={() => toggleSecretVisibility('stadia_maps_api_key')}
                                                 onChange={(value) => handleDraftChange('stadia_maps_api_key', value)}
+                                                disabled={isSaving || isLoading}
+                                            />
+                                        </Box>
+                                    </Grid>
+                                    <Grid size={{ xs: 12, md: 6 }}>
+                                        <Box sx={preferenceCardSx}>
+                                            <SecretsField
+                                                fieldKey="carto_maps_api_key"
+                                                label={t('preferences.carto_maps_api_key', { defaultValue: 'CARTO Maps API Key' })}
+                                                value={draft.carto_maps_api_key || ''}
+                                                placeholder={t('preferences.api_key_placeholder', { defaultValue: 'Paste API key' })}
+                                                helperText={t('preferences.carto_api_help', { defaultValue: 'Used for CARTO map layers when an API key is set.' })}
+                                                statusLabel={draft.carto_maps_api_key
+                                                    ? t('preferences.configured', { defaultValue: 'Configured' })
+                                                    : t('preferences.not_configured', { defaultValue: 'Not configured' })}
+                                                visible={visibleSecrets.carto_maps_api_key}
+                                                onToggleVisibility={() => toggleSecretVisibility('carto_maps_api_key')}
+                                                onChange={(value) => handleDraftChange('carto_maps_api_key', value)}
                                                 disabled={isSaving || isLoading}
                                             />
                                         </Box>
@@ -619,7 +607,7 @@ const PreferencesForm = ({ mode = 'preferences' }) => {
                                                         fieldKey="gemini_api_key"
                                                         label={t('preferences.gemini_api_key', { defaultValue: 'Gemini API Key' })}
                                                         value={draft.gemini_api_key || ''}
-                                                        placeholder="AIza..."
+                                                        placeholder={t('preferences_form.aiza', { defaultValue: 'AIza...' })}
                                                         helperText={t('preferences.gemini_api_key_help', { defaultValue: 'Google Gemini API key for audio transcription. Get yours at ai.google.dev.' })}
                                                         statusLabel={draft.gemini_api_key
                                                             ? t('preferences.configured', { defaultValue: 'Configured' })
@@ -749,7 +737,7 @@ const PreferencesForm = ({ mode = 'preferences' }) => {
                                                         fieldKey="google_translate_api_key"
                                                         label={t('preferences.google_translate_api_key', { defaultValue: 'Google Translate API Key' })}
                                                         value={draft.google_translate_api_key || ''}
-                                                        placeholder="AIza..."
+                                                        placeholder={t('preferences_form.aiza', { defaultValue: 'AIza...' })}
                                                         helperText={t('preferences.google_translate_api_key_help', { defaultValue: 'Google Cloud Translation API key for translating Deepgram transcriptions.' })}
                                                         statusLabel={draft.google_translate_api_key
                                                             ? t('preferences.configured', { defaultValue: 'Configured' })
@@ -779,7 +767,7 @@ const PreferencesForm = ({ mode = 'preferences' }) => {
                                     </Grid>
                                 </Grid>
                             </SettingsSection>
-                        ) : null}
+                        }
 
                         <SettingsActionFooter
                             statusText={saveStatusText}
@@ -787,18 +775,17 @@ const PreferencesForm = ({ mode = 'preferences' }) => {
                             mobileInline
                             sx={{
                                 mt: 1,
-                                backgroundColor: (theme) => getPreferenceCardBackground(theme),
                             }}
                         >
-                            <Button
+                            <CapsButton
                                 variant="outlined"
                                 color="inherit"
                                 disabled={!isDirty || isSaving || isLoading}
                                 onClick={handleReset}
                             >
                                 {t('preferences.reset_changes', { defaultValue: 'Reset' })}
-                            </Button>
-                            <Button
+                            </CapsButton>
+                            <CapsButton
                                 variant="contained"
                                 color="primary"
                                 disabled={!isDirty || isSaving || isLoading}
@@ -808,7 +795,7 @@ const PreferencesForm = ({ mode = 'preferences' }) => {
                                 {isSaving || isLoading
                                     ? t('preferences.saving_button', { defaultValue: 'Saving...' })
                                     : t('preferences.save_preferences')}
-                            </Button>
+                            </CapsButton>
                         </SettingsActionFooter>
                     </Stack>
                 </Box>

@@ -19,26 +19,42 @@ import asyncio
 import re
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, TypedDict, Union
 
 import crud
+from celestial.bodycatalog import get_celestial_body
 from common.arguments import arguments
-from common.constants import (
-    RigStates,
-    RotatorStates,
-    SocketEvents,
-    TrackerCommandScopes,
-    TrackerCommandStatus,
-)
+from common.constants import RigStates, RotatorStates, SocketEvents, TrackerCommandScopes
+from common.events import public_events
+from common.targetkey import build_target_key, normalize_target_key
 from db import AsyncSessionLocal
+from hardware.service import hardware
 from session.tracker import session_tracker
-from tracker.contracts import InvalidTrackerIdError, get_tracking_state_name, require_tracker_id
+from tracker.context import (
+    CONTEXT_FIELDS,
+    OBSERVER_SKY_UPDATE,
+    apply_context,
+    context_key,
+    forget_context,
+    latest_context,
+    live_satellite_data,
+    next_revision,
+)
+from tracker.contracts import (
+    InvalidTrackerIdError,
+    get_tracking_state_name,
+    is_target_slot_id,
+    require_tracker_id,
+)
 from tracker.data import compiled_satellite_data, get_ui_tracker_state
 from tracker.instances import emit_tracker_instances
+from tracker.messages import get_live_observer_bodies
+from tracker.operations import operations, validate_external_request
 from tracker.runner import (
     get_assigned_rotator_for_tracker,
+    get_existing_tracker_manager,
     get_tracker_instances_payload,
-    get_tracker_manager,
+    get_tracker_supervisor,
     remove_tracker_instance,
     swap_rotators_between_trackers,
 )
@@ -87,12 +103,49 @@ def _infer_target_type_from_value(value: Dict[str, Any]) -> str:
     explicit_target_type = str(value.get("target_type") or "").strip().lower()
     if explicit_target_type:
         return explicit_target_type
+    if str(value.get("mission_id") or "").strip():
+        return "mission"
     if str(value.get("command") or "").strip():
         return "mission"
     if str(value.get("body_id") or "").strip():
         return "body"
     if value.get("norad_id") not in (None, "", 0):
         return "satellite"
+    return ""
+
+
+def _resolve_body_display_name(body_id: Any) -> str:
+    normalized_body_id = str(body_id or "").strip().lower()
+    if not normalized_body_id:
+        return ""
+    body = get_celestial_body(normalized_body_id) or {}
+    display_name = str(body.get("name") or "").strip()
+    return display_name or normalized_body_id
+
+
+def _resolve_non_satellite_target_name(tracking_value: Dict[str, Any], target_type: str) -> str:
+    explicit_name = str(tracking_value.get("target_name") or "").strip()
+    if explicit_name:
+        if target_type == "body":
+            normalized_body_id = str(tracking_value.get("body_id") or "").strip().lower()
+            if normalized_body_id and explicit_name.lower() == normalized_body_id:
+                return _resolve_body_display_name(normalized_body_id) or explicit_name
+        return explicit_name
+    if target_type == "mission":
+        command = str(tracking_value.get("command") or "").strip()
+        return command or "mission"
+    if target_type == "body":
+        return _resolve_body_display_name(tracking_value.get("body_id")) or "body"
+    return str(target_type or "").strip() or "target"
+
+
+def _build_non_satellite_transmitter_target_key(
+    tracking_value: Dict[str, Any],
+    target_type: str,
+) -> str:
+    explicit_key = normalize_target_key(tracking_value.get("target_key"))
+    if explicit_key and explicit_key.startswith(f"{target_type}:"):
+        return str(explicit_key)
     return ""
 
 
@@ -110,7 +163,7 @@ def _normalize_target_update_payload(value: Dict[str, Any]) -> Dict[str, Any]:
 
     payload["target_type"] = target_type
 
-    # Mission and body targets are rotator-only today. Keep rig control disabled.
+    # Normalize mission/body identity fields while preserving rig control fields.
     if target_type == "mission":
         command = str(payload.get("command") or "").strip()
         if not command:
@@ -120,11 +173,29 @@ def _normalize_target_update_payload(value: Dict[str, Any]) -> Dict[str, Any]:
                 "message": "command is required for mission targets",
             }
         payload["command"] = command
+        mission_id = str(payload.get("mission_id") or "").strip().lower()
+        payload["mission_id"] = mission_id or None
+        payload_target_name = str(payload.get("target_name") or "").strip()
+        payload["target_name"] = payload_target_name or command
+        target_key = normalize_target_key(payload.get("target_key"))
+        if payload.get("target_key") and not target_key:
+            return {
+                "success": False,
+                "error": "invalid_target_key",
+                "message": "target_key must be a canonical mission key",
+            }
+        if target_key and not target_key.startswith("mission:"):
+            return {
+                "success": False,
+                "error": "target_key_type_mismatch",
+                "message": "target_key namespace must match target_type",
+            }
+        payload["target_key"] = target_key or build_target_key(
+            target_type="mission", command=command
+        )
         payload["body_id"] = None
         payload["norad_id"] = None
         payload["group_id"] = None
-        payload["transmitter_id"] = "none"
-        payload["rig_state"] = RigStates.STOPPED
     elif target_type == "body":
         body_id = str(payload.get("body_id") or "").strip().lower()
         if not body_id:
@@ -134,11 +205,35 @@ def _normalize_target_update_payload(value: Dict[str, Any]) -> Dict[str, Any]:
                 "message": "body_id is required for body targets",
             }
         payload["body_id"] = body_id
+        payload_target_name = str(payload.get("target_name") or "").strip()
+        canonical_body_name = _resolve_body_display_name(body_id)
+        # Normalize identifier-only names (e.g. "rhea") to canonical display
+        # names so mount-time and live tracker emissions stay visually stable.
+        if not payload_target_name or payload_target_name.lower() == body_id:
+            payload["target_name"] = canonical_body_name or body_id
+        else:
+            payload["target_name"] = payload_target_name
+        target_key = normalize_target_key(payload.get("target_key"))
+        if payload.get("target_key") and not target_key:
+            return {
+                "success": False,
+                "error": "invalid_target_key",
+                "message": "target_key must be a canonical body key",
+            }
+        if target_key and not target_key.startswith("body:"):
+            return {
+                "success": False,
+                "error": "target_key_type_mismatch",
+                "message": "target_key namespace must match target_type",
+            }
+        payload["target_key"] = target_key or build_target_key(target_type="body", body_id=body_id)
         payload["command"] = None
+        payload["mission_id"] = None
         payload["norad_id"] = None
         payload["group_id"] = None
-        payload["transmitter_id"] = "none"
-        payload["rig_state"] = RigStates.STOPPED
+    else:
+        payload["target_key"] = None
+        payload["mission_id"] = None
 
     return {"success": True, "value": payload}
 
@@ -163,87 +258,176 @@ def _resolve_max_target_slots() -> int:
     return max(1, configured_limit)
 
 
-async def emit_tracker_data(dbsession, sio, logger, tracker_id: str):
-    """
-    Emits satellite tracking data to the provided Socket.IO instance. This function retrieves the
-    current state of satellite tracking from the database, processes the relevant satellite data,
-    fetches the UI tracker state, and emits the resulting combined data to a specific event on
-    the Socket.IO instance. Errors during data retrieval, processing, or emitting are logged.
-
-    :param dbsession: Database session object used to access and query the database.
-    :type dbsession: Any
-    :param sio: Socket.IO server instance for emitting events.
-    :type sio: AsyncServer
-    :param logger: Logger object for logging errors or exceptions.
-    :type logger: Any
-    :return: This function does not return any value as it emits data asynchronously.
-    :rtype: None
-    """
+async def _load_tracker_data(
+    dbsession, tracker_id: str, *, include_context: bool = True
+) -> Optional[Dict[str, Any]]:
+    """Build a tracker snapshot, loading paths and transmitters only on demand."""
     tracker_id = require_tracker_id(tracker_id)
     state_name = get_tracking_state_name(tracker_id)
-    try:
-        logger.debug("Sending tracker data to clients...")
+    tracking_state_reply = await crud.trackingstate.get_tracking_state(dbsession, name=state_name)
+    if not tracking_state_reply.get("success") or tracking_state_reply.get("data") is None:
+        return None
+    tracking_value = tracking_state_reply["data"].get("value")
+    if tracking_value is None:
+        return None
 
-        tracking_state_reply = await crud.trackingstate.get_tracking_state(
-            dbsession, name=state_name
+    target_type = _infer_target_type_from_value(tracking_value) or "satellite"
+    if target_type == "satellite":
+        norad_id = tracking_value.get("norad_id", None)
+        satellite_data = await compiled_satellite_data(
+            dbsession, norad_id, include_context=include_context
         )
-
-        # Check if tracking state exists (not None for first-time users)
-        if not tracking_state_reply.get("success") or tracking_state_reply.get("data") is None:
-            logger.debug("No tracking state found, skipping tracker data emission")
-            return
-
-        tracking_value = tracking_state_reply["data"].get("value")
-        if tracking_value is None:
-            logger.debug("Tracking state has no value, skipping tracker data emission")
-            return
-
-        target_type = _infer_target_type_from_value(tracking_value) or "satellite"
-        if target_type == "satellite":
-            norad_id = tracking_value.get("norad_id", None)
-            satellite_data = await compiled_satellite_data(dbsession, norad_id)
-        else:
-            target_name = str(
-                tracking_value.get("target_name")
-                or tracking_value.get("command")
-                or tracking_value.get("body_id")
-                or target_type
-            ).strip()
-            satellite_data = {
-                "details": {
-                    "name": target_name,
-                    "target_type": target_type,
-                    "command": tracking_value.get("command"),
-                    "body_id": tracking_value.get("body_id"),
-                    "norad_id": None,
-                    "is_geostationary": False,
-                },
-                "position": {},
-                "paths": {"past": [], "future": []},
-                "coverage": [],
-                "transmitters": [],
-                "error": False,
-            }
-        data = {
-            "tracker_id": tracker_id,
-            "satellite_data": satellite_data,
-            "tracking_state": tracking_value,
+    else:
+        target_name = _resolve_non_satellite_target_name(tracking_value, target_type)
+        non_satellite_target_key = _build_non_satellite_transmitter_target_key(
+            tracking_value, target_type
+        )
+        non_satellite_transmitters: List[Dict[str, Any]] = []
+        if include_context and non_satellite_target_key:
+            transmitters_reply = await crud.transmitters.fetch_transmitters_for_target_key(
+                dbsession, non_satellite_target_key
+            )
+            if transmitters_reply.get("success"):
+                non_satellite_transmitters = transmitters_reply.get("data", []) or []
+        satellite_data = {
+            "details": {
+                "name": target_name,
+                "target_key": non_satellite_target_key,
+                "target_type": target_type,
+                "mission_id": tracking_value.get("mission_id"),
+                "command": tracking_value.get("command"),
+                "body_id": tracking_value.get("body_id"),
+                "norad_id": None,
+                "is_geostationary": False,
+            },
+            "error": False,
         }
-        await sio.emit("satellite-tracking", data)
-        await sio.emit(SocketEvents.SATELLITE_TRACKING_V2, data)
+        if include_context:
+            # A blank position would clear valid az/el until the next worker tick.
+            satellite_data["paths"] = {"past": [], "future": []}
+            satellite_data["transmitters"] = non_satellite_transmitters
+    return {
+        "tracker_id": tracker_id,
+        "satellite_data": satellite_data,
+        "tracking_state": tracking_value,
+    }
+
+
+async def emit_tracker_data(
+    dbsession, sio, logger, tracker_id: str, recipient_sid: Optional[str] = None
+):
+    """Emit the small state snapshot; full geometry is requested by viewing pages."""
+    try:
+        data = await _load_tracker_data(dbsession, tracker_id, include_context=False)
+        if data is None:
+            return
+        key = context_key(data["tracking_state"], data["satellite_data"])
+        cached = latest_context(data["tracker_id"])
+        data["context_key"] = key
+        data["context_revision"] = (
+            cached["context_revision"] if cached and cached["context_key"] == key else 0
+        )
+        data["satellite_data"] = live_satellite_data(data["satellite_data"])
+        if recipient_sid is None:
+            await sio.emit(SocketEvents.SATELLITE_TRACKING, data)
+        else:
+            await sio.emit(SocketEvents.SATELLITE_TRACKING, data, to=recipient_sid)
 
     except Exception as e:
         logger.error(f"Error emitting tracker data: {e}")
         logger.exception(e)
 
 
-async def emit_ui_tracker_values(dbsession, sio, logger, tracker_id: str):
+async def get_tracker_context(
+    sio: Any, data: Optional[Dict], logger: Any, sid: str
+) -> Dict[str, Any]:
+    """Return complete current context to a map page, including after reconnect."""
+    try:
+        tracker_id = require_tracker_id((data or {}).get("tracker_id"))
+    except InvalidTrackerIdError:
+        return _tracker_id_required_response()
+    requested_fields = (data or {}).get("fields")
+    fields = (
+        tuple(field for field in requested_fields if field in CONTEXT_FIELDS)
+        if isinstance(requested_fields, list)
+        else CONTEXT_FIELDS
+    )
+    if not fields:
+        return {"success": False, "error": "context_fields_required"}
+
+    def for_request(snapshot: Dict[str, Any]) -> Dict[str, Any]:
+        payload = dict(snapshot)
+        payload["satellite_data"] = {
+            field: snapshot["satellite_data"][field]
+            for field in fields
+            if field in snapshot["satellite_data"]
+        }
+        if "paths" in fields and "position" in snapshot["satellite_data"]:
+            payload["satellite_data"]["position"] = snapshot["satellite_data"]["position"]
+        return payload
+
+    try:
+        async with AsyncSessionLocal() as dbsession:
+            state_reply = await crud.trackingstate.get_tracking_state(
+                dbsession, name=get_tracking_state_name(tracker_id)
+            )
+            tracking_state = (state_reply.get("data") or {}).get("value") or {}
+            if not tracking_state:
+                return {"success": False, "error": "tracking_state_missing"}
+            if "paths" in fields:
+                observer_bodies = await get_live_observer_bodies()
+                if observer_bodies:
+                    await sio.emit(
+                        OBSERVER_SKY_UPDATE, {"observer_bodies": observer_bodies}, to=sid
+                    )
+            key = context_key(tracking_state, {})
+            cached = latest_context(tracker_id)
+            runtime = get_tracker_supervisor().get_runtime(tracker_id)
+            if runtime and runtime.process.is_alive():
+                if (
+                    cached
+                    and cached["context_key"] == key
+                    and cached.get("worker_pid") == runtime.process.pid
+                ):
+                    return {"success": True, "data": for_request(cached)}
+                # The first worker context is on its way. A DB fallback could
+                # overtake it and appear newer despite containing older inputs.
+                return {"success": True, "pending": True, "data": None}
+
+            # A stopped worker cannot refresh cached target data after a catalog
+            # edit, so rebuild only when a viewing client explicitly asks.
+            snapshot = await _load_tracker_data(dbsession, tracker_id)
+            if snapshot is None:
+                return {"success": False, "error": "tracking_state_missing"}
+            refreshed = latest_context(tracker_id)
+            runtime = get_tracker_supervisor().get_runtime(tracker_id)
+            if runtime and runtime.process.is_alive():
+                return {"success": True, "pending": True, "data": None}
+            payload = {
+                "tracker_id": tracker_id,
+                "context_key": context_key(snapshot["tracking_state"], snapshot["satellite_data"]),
+                "context_revision": next_revision(
+                    refreshed["context_revision"] if refreshed else 0
+                ),
+                "satellite_data": snapshot["satellite_data"],
+            }
+            apply_context(payload)
+            return {"success": True, "data": for_request(payload)}
+    except Exception:
+        logger.exception("Failed loading tracker context for %s", tracker_id)
+        return {"success": False, "error": "tracker_context_unavailable"}
+
+
+async def emit_ui_tracker_values(
+    dbsession, sio, logger, tracker_id: str, recipient_sid: Optional[str] = None
+):
     """
     Call this when UI tracker values are updated
 
     :param dbsession:
     :param sio:
     :param logger:
+    :param recipient_sid: Send a requested snapshot only to this socket; broadcast changes otherwise.
     :return:
     """
 
@@ -273,23 +457,35 @@ async def emit_ui_tracker_values(dbsession, sio, logger, tracker_id: str):
             ui_tracker_state = await get_ui_tracker_state(group_id, norad_id, tracker_id)
             data = ui_tracker_state["data"]
         else:
+            target_key = _build_non_satellite_transmitter_target_key(tracking_value, target_type)
+            transmitters: List[Dict[str, Any]] = []
+            if target_key:
+                transmitters_reply = await crud.transmitters.fetch_transmitters_for_target_key(
+                    dbsession, target_key
+                )
+                if transmitters_reply.get("success"):
+                    transmitters = transmitters_reply.get("data", []) or []
             data = {
                 "groups": [],
                 "satellites": [],
-                "transmitters": [],
+                "transmitters": transmitters,
                 "group_id": None,
                 "norad_id": None,
                 "rig_id": tracking_value.get("rig_id", "none"),
                 "rotator_id": tracking_value.get("rotator_id", "none"),
-                "transmitter_id": "none",
+                "transmitter_id": tracking_value.get("transmitter_id", "none"),
                 "target_type": target_type,
+                "target_key": target_key,
+                "mission_id": tracking_value.get("mission_id"),
                 "command": tracking_value.get("command"),
                 "body_id": tracking_value.get("body_id"),
             }
         if isinstance(data, dict):
             data["tracker_id"] = tracker_id
-        await sio.emit("ui-tracker-state", data)
-        await sio.emit(SocketEvents.UI_TRACKER_STATE_V2, data)
+        if recipient_sid is None:
+            await sio.emit(SocketEvents.UI_TRACKER_STATE, data)
+        else:
+            await sio.emit(SocketEvents.UI_TRACKER_STATE, data, to=recipient_sid)
 
     except Exception as e:
         logger.error(f"Error emitting UI tracker values: {e}")
@@ -319,8 +515,11 @@ async def get_tracking_state(
     async with AsyncSessionLocal() as dbsession:
         logger.debug(f"Fetching tracking state, data: {data}")
         tracking_state = await crud.trackingstate.get_tracking_state(dbsession, name=state_name)
-        await emit_tracker_data(dbsession, sio, logger, requested_tracker_id)
-        await emit_ui_tracker_values(dbsession, sio, logger, requested_tracker_id)
+        # Initial state is private to the requester; subsequent changes still broadcast.
+        await emit_tracker_data(dbsession, sio, logger, requested_tracker_id, recipient_sid=sid)
+        await emit_ui_tracker_values(
+            dbsession, sio, logger, requested_tracker_id, recipient_sid=sid
+        )
         response = {"success": tracking_state["success"], "data": tracking_state.get("data", [])}
         response["tracker_id"] = requested_tracker_id
         return response
@@ -398,6 +597,15 @@ async def set_tracking_state(
                         "reason": reason,
                     },
                 }
+        else:
+            # Only target-N ids count against the slot limit, so any other new
+            # id would start a tracker process the limit never sees.
+            return {
+                "success": False,
+                "error": "invalid_tracker_id",
+                "message": f"Cannot create tracker '{tracker_id}': new trackers use a target-N id",
+                "data": {"tracker_id": tracker_id},
+            }
 
         missing_fields = _missing_new_tracker_fields(value)
         if missing_fields:
@@ -414,8 +622,16 @@ async def set_tracking_state(
                 },
             }
 
+    try:
+        validate_external_request((data or {}).get("operation"), operations.epoch)
+    except ValueError as exc:
+        return {"success": False, "message": str(exc)}
+
     update_reply: Dict[str, Any] = await update_tracking_state_with_ownership(
-        tracker_id=tracker_id, value=value, requester_sid=sid
+        tracker_id=tracker_id,
+        value=value,
+        requester_sid=sid,
+        operation=(data or {}).get("operation"),
     )
     if not update_reply.get("success"):
         if update_reply.get("error") == "rotator_in_use":
@@ -436,18 +652,6 @@ async def set_tracking_state(
         "rotator_state": value.get("rotator_state"),
         "rig_state": value.get("rig_state"),
     }
-    if command_id:
-        await sio.emit(
-            SocketEvents.TRACKER_COMMAND_STATUS,
-            {
-                "command_id": command_id,
-                "tracker_id": tracker_id,
-                "status": TrackerCommandStatus.SUBMITTED,
-                "scope": command_scope,
-                "requested_state": requested_state,
-            },
-        )
-
     # Track session's rig and VFO selection
     if value:
         rig_id = value.get("rig_id")
@@ -480,6 +684,7 @@ async def set_tracking_state(
             "tracker_id": tracker_id,
             "value": result.get("data", {}).get("value", value),
             "command_id": command_id,
+            "command": result.get("command"),
             "command_scope": command_scope,
             "requested_state": requested_state,
         },
@@ -518,8 +723,19 @@ async def swap_target_rotators(
             "message": "tracker_a_id and tracker_b_id must be different",
         }
 
-    manager_a = get_tracker_manager(tracker_a_id)
-    manager_b = get_tracker_manager(tracker_b_id)
+    # Swapping needs two running trackers; never start one for an unknown id.
+    manager_a = get_existing_tracker_manager(tracker_a_id)
+    manager_b = get_existing_tracker_manager(tracker_b_id)
+    if manager_a is None or manager_b is None:
+        return {
+            "success": False,
+            "error": "tracker_not_available",
+            "message": "Both trackers must exist before their rotators can be swapped",
+            "data": {
+                "tracker_a_id": tracker_a_id,
+                "tracker_b_id": tracker_b_id,
+            },
+        }
     state_a = await manager_a.get_tracking_state() or {}
     state_b = await manager_b.get_tracking_state() or {}
 
@@ -685,13 +901,19 @@ async def delete_tracker_instance(
             "message": f"Tracker '{tracker_id}' does not exist",
         }
 
-    # Stop/remove tracker runtime first so it cannot race DB writes during deletion.
-    # Run in a worker thread to avoid blocking the event loop if teardown stalls.
+    # Stop/remove the runtime without holding the operations lock. The tracker output
+    # consumer needs that lock to drain hardware snapshots while the worker flushes its
+    # multiprocessing queue during shutdown.
     try:
+        await hardware.release_tracker(tracker_id)
         remove_result = await asyncio.wait_for(
             asyncio.to_thread(remove_tracker_instance, tracker_id),
             timeout=6.0,
         )
+        if remove_result.get("success"):
+            async with operations.lock:
+                operations.forget_tracker(tracker_id)
+            forget_context(tracker_id)
     except TimeoutError:
         return {
             "success": False,
@@ -717,6 +939,8 @@ async def delete_tracker_instance(
             }
 
     await emit_tracker_instances(sio)
+    if is_target_slot_id(tracker_id):
+        public_events.target_slot_deleted(tracker_id)
     return {
         "success": True,
         "data": {
@@ -742,7 +966,9 @@ async def fetch_next_passes(
     Returns:
         Dictionary with success status and next passes
     """
-    norad_id = data.get("norad_id", None) if data else None
+    norad_id = _coerce_int(data.get("norad_id")) if data else None
+    if norad_id is None or norad_id <= 0:
+        return {"success": False, "data": []}
     hours = data.get("hours", 4.0) if data else 4.0
     min_elevation = data.get("min_elevation", 0) if data else 0
     force_recalculate = data.get("force_recalculate", False) if data else False
@@ -784,6 +1010,22 @@ def _coerce_int(value: Any) -> Optional[int]:
         return None
 
 
+def _normalize_tracker_target_type(value: Dict[str, Any]) -> str:
+    explicit_target_type = str(value.get("target_type") or "").strip().lower()
+    if explicit_target_type in ALLOWED_TRACKER_TARGET_TYPES:
+        return explicit_target_type
+    if str(value.get("mission_id") or "").strip():
+        return "mission"
+    if str(value.get("command") or "").strip():
+        return "mission"
+    if str(value.get("body_id") or "").strip():
+        return "body"
+    norad_id = _coerce_int(value.get("norad_id"))
+    if isinstance(norad_id, int) and norad_id > 0:
+        return "satellite"
+    return "satellite"
+
+
 def _parse_iso_to_ms(value: Any) -> Optional[int]:
     if not isinstance(value, str):
         return None
@@ -799,6 +1041,53 @@ def _parse_iso_to_ms(value: Any) -> Optional[int]:
         return None
 
 
+def _pick_active_or_upcoming_pass(
+    *,
+    candidate_passes: list[Dict[str, Any]],
+    now_ms: int,
+    min_elevation: float,
+) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    filtered_passes = [
+        p
+        for p in candidate_passes
+        if _coerce_float(p.get("peak_altitude", p.get("peak_elevation_deg")), 0.0) >= min_elevation
+    ]
+
+    active_pass: Optional[Dict[str, Any]] = None
+    next_pass: Optional[Dict[str, Any]] = None
+    next_start_ms: Optional[int] = None
+    for entry in filtered_passes:
+        start_ms = _parse_iso_to_ms(entry.get("event_start"))
+        end_ms = _parse_iso_to_ms(entry.get("event_end"))
+        if start_ms is None or end_ms is None:
+            continue
+        if start_ms <= now_ms < end_ms:
+            active_end_ms = (
+                _parse_iso_to_ms(active_pass["event_end"])
+                if active_pass is not None and "event_end" in active_pass
+                else None
+            )
+            if active_pass is None or active_end_ms is None or end_ms < active_end_ms:
+                active_pass = entry
+            continue
+        if start_ms > now_ms and (next_start_ms is None or start_ms < next_start_ms):
+            next_pass = entry
+            next_start_ms = start_ms
+
+    return active_pass, next_pass
+
+
+class NormalizedTracker(TypedDict):
+    tracker_id: str
+    target_type: str
+    norad_id: Optional[int]
+    mission_id: str
+    command: str
+    body_id: str
+    target_key: Optional[str]
+    min_elevation: float
+
+
 async def fetch_next_pass_summaries_for_trackers(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
 ) -> Dict[str, Union[bool, dict, str]]:
@@ -809,7 +1098,14 @@ async def fetch_next_pass_summaries_for_trackers(
       {
         "hours": 24.0,
         "trackers": [
-          {"tracker_id": "target-1", "norad_id": 25544, "min_elevation": 10},
+          {
+            "tracker_id": "target-1",
+            "target_type": "satellite|mission|body",
+            "norad_id": 25544,
+            "command": null,
+            "body_id": null,
+            "min_elevation": 10
+          },
           ...
         ]
       }
@@ -842,7 +1138,7 @@ async def fetch_next_pass_summaries_for_trackers(
             "message": "trackers must be a list",
         }
 
-    normalized_trackers = []
+    normalized_trackers: list[NormalizedTracker] = []
     for raw in tracker_requests:
         if not isinstance(raw, dict):
             continue
@@ -850,10 +1146,25 @@ async def fetch_next_pass_summaries_for_trackers(
             tracker_id = require_tracker_id(raw.get("tracker_id"))
         except InvalidTrackerIdError:
             continue
+        target_type = _normalize_tracker_target_type(raw)
+        mission_id = str(raw.get("mission_id") or "").strip().lower()
+        command = str(raw.get("command") or "").strip()
+        body_id = str(raw.get("body_id") or "").strip().lower()
+        target_key = normalize_target_key(raw.get("target_key"))
+        if target_key and not target_key.startswith(f"{target_type}:"):
+            target_key = None
+        norad_id = _coerce_int(raw.get("norad_id"))
+        if target_type != "satellite":
+            norad_id = None
         normalized_trackers.append(
             {
                 "tracker_id": tracker_id,
-                "norad_id": _coerce_int(raw.get("norad_id")),
+                "target_type": target_type,
+                "norad_id": norad_id,
+                "mission_id": mission_id if target_type == "mission" else "",
+                "command": command if target_type == "mission" else "",
+                "body_id": body_id if target_type == "body" else "",
+                "target_key": target_key,
                 "min_elevation": _coerce_float(raw.get("min_elevation"), 0.0),
             }
         )
@@ -869,13 +1180,12 @@ async def fetch_next_pass_summaries_for_trackers(
 
     now_ms = int(time.time() * 1000)
 
-    unique_norad_ids = sorted(
-        {
-            tracker["norad_id"]
-            for tracker in normalized_trackers
-            if isinstance(tracker.get("norad_id"), int) and tracker["norad_id"] > 0
-        }
-    )
+    norad_ids_set: set[int] = set()
+    for tracker in normalized_trackers:
+        candidate_norad_id = tracker.get("norad_id")
+        if isinstance(candidate_norad_id, int) and candidate_norad_id > 0:
+            norad_ids_set.add(candidate_norad_id)
+    unique_norad_ids = sorted(norad_ids_set)
 
     passes_by_norad: Dict[int, list[Dict[str, Any]]] = {}
     cache_by_norad: Dict[int, bool] = {}
@@ -899,14 +1209,164 @@ async def fetch_next_pass_summaries_for_trackers(
         passes_by_norad[norad_id] = passes_reply.get("data", []) or []
         cache_by_norad[norad_id] = bool(passes_reply.get("cached", False))
 
+    unique_non_satellite_targets = {
+        tracker["target_key"]: tracker
+        for tracker in normalized_trackers
+        if tracker["target_type"] in {"mission", "body"} and tracker.get("target_key")
+    }
+    passes_by_target_key: Dict[str, list[Dict[str, Any]]] = {}
+    cache_by_target_key: Dict[str, bool] = {}
+    if unique_non_satellite_targets:
+        celestial_payload = []
+        for target in unique_non_satellite_targets.values():
+            target_type = target["target_type"]
+            if target_type == "mission":
+                command = str(target.get("command") or "").strip()
+                if not command:
+                    continue
+                celestial_payload.append(
+                    {
+                        "target_type": "mission",
+                        "target_key": target["target_key"],
+                        "command": command,
+                        "name": command,
+                    }
+                )
+            elif target_type == "body":
+                body_id = str(target.get("body_id") or "").strip().lower()
+                if not body_id:
+                    continue
+                body_name = _resolve_body_display_name(body_id) or body_id
+                celestial_payload.append(
+                    {
+                        "target_type": "body",
+                        "target_key": target["target_key"],
+                        "body_id": body_id,
+                        "name": body_name,
+                    }
+                )
+
+        if celestial_payload:
+            try:
+                from celestial.scene import build_celestial_tracks
+
+                projection_payload = {
+                    "past_hours": 24,
+                    "future_hours": max(1, int(hours)),
+                    "step_minutes": 30,
+                }
+
+                def _store_celestial_passes(celestial_passes: list[Dict[str, Any]]) -> None:
+                    for item in celestial_passes:
+                        if not isinstance(item, dict):
+                            continue
+                        target_key = str(item.get("target_key") or "").strip()
+                        if not target_key:
+                            continue
+                        existing = passes_by_target_key.get(target_key, [])
+                        existing.append(item)
+                        passes_by_target_key[target_key] = existing
+
+                celestial_tracks_reply = await build_celestial_tracks(
+                    data={
+                        "celestial": celestial_payload,
+                        **projection_payload,
+                    },
+                    logger=logger,
+                    force_refresh=False,
+                    # Try cached vectors first for low latency and fewer Horizons calls.
+                    allow_network_fetch=False,
+                )
+                if celestial_tracks_reply.get("success"):
+                    tracks_data = celestial_tracks_reply.get("data", {}) or {}
+                    celestial_passes = tracks_data.get("celestial_passes", []) or []
+                    _store_celestial_passes(celestial_passes)
+
+                    unresolved_targets = [
+                        target
+                        for target_key, target in unique_non_satellite_targets.items()
+                        if target_key not in passes_by_target_key
+                    ]
+                    if unresolved_targets:
+                        retry_payload = []
+                        for target in unresolved_targets:
+                            target_type = target["target_type"]
+                            if target_type == "mission":
+                                command = str(target.get("command") or "").strip()
+                                if not command:
+                                    continue
+                                retry_payload.append(
+                                    {
+                                        "target_type": "mission",
+                                        "command": command,
+                                        "name": command,
+                                    }
+                                )
+                            elif target_type == "body":
+                                body_id = str(target.get("body_id") or "").strip().lower()
+                                if not body_id:
+                                    continue
+                                body_name = _resolve_body_display_name(body_id) or body_id
+                                retry_payload.append(
+                                    {
+                                        "target_type": "body",
+                                        "body_id": body_id,
+                                        "name": body_name,
+                                    }
+                                )
+
+                        if retry_payload:
+                            warm_cache_reply = await build_celestial_tracks(
+                                data={
+                                    "celestial": retry_payload,
+                                    **projection_payload,
+                                },
+                                logger=logger,
+                                force_refresh=False,
+                                # Cold-start fallback so mission/body AOS/LOS works right after restart.
+                                allow_network_fetch=True,
+                            )
+                            if warm_cache_reply.get("success"):
+                                warm_tracks_data = warm_cache_reply.get("data", {}) or {}
+                                warm_passes = warm_tracks_data.get("celestial_passes", []) or []
+                                _store_celestial_passes(warm_passes)
+                            else:
+                                logger.warning(
+                                    "Failed warming celestial pass summaries for non-satellite targets (sid=%s): %s",
+                                    sid,
+                                    warm_cache_reply.get("error"),
+                                )
+
+                    for target_key, target_passes in passes_by_target_key.items():
+                        cache_by_target_key[target_key] = any(
+                            str(entry.get("cache") or "").strip() != ""
+                            for entry in target_passes
+                            if isinstance(entry, dict)
+                        )
+                else:
+                    logger.warning(
+                        "Failed fetching celestial pass summaries for non-satellite targets (sid=%s): %s",
+                        sid,
+                        celestial_tracks_reply.get("error"),
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Celestial pass summary fetch failed for non-satellite targets (sid=%s): %s",
+                    sid,
+                    exc,
+                )
+
     summaries_by_tracker_id: Dict[str, Dict[str, Any]] = {}
     for tracker in normalized_trackers:
         tracker_id = tracker["tracker_id"]
+        target_type = tracker["target_type"]
         norad_id = tracker["norad_id"]
         min_elevation = tracker["min_elevation"]
+        target_key = tracker.get("target_key") or ""
 
         summary = {
             "tracker_id": tracker_id,
+            "target_type": target_type,
             "norad_id": norad_id,
             "mode": "none",
             "aos_ts": None,
@@ -914,41 +1374,31 @@ async def fetch_next_pass_summaries_for_trackers(
             "cached": False,
         }
 
-        # Non-satellite targets may carry an empty NORAD identifier.
-        # Treat missing/invalid IDs as "no satellite pass summary" instead of hard-failing.
-        if not isinstance(norad_id, int) or norad_id <= 0:
-            summaries_by_tracker_id[tracker_id] = summary
-            continue
-
-        candidate_passes: list[Dict[str, Any]] = passes_by_norad.get(norad_id, [])
-        filtered_passes = [
-            p
-            for p in candidate_passes
-            if _coerce_float(p.get("peak_altitude"), 0.0) >= min_elevation
-        ]
-
-        active_pass: Optional[Dict[str, Any]] = None
-        next_pass: Optional[Dict[str, Any]] = None
-        next_start_ms: Optional[int] = None
-        for entry in filtered_passes:
-            start_ms = _parse_iso_to_ms(entry.get("event_start"))
-            end_ms = _parse_iso_to_ms(entry.get("event_end"))
-            if start_ms is None or end_ms is None:
+        if target_type == "satellite":
+            # Satellite summaries are NORAD-based.
+            if not isinstance(norad_id, int) or norad_id <= 0:
+                summaries_by_tracker_id[tracker_id] = summary
                 continue
-            if start_ms <= now_ms < end_ms:
-                active_end_ms = (
-                    _parse_iso_to_ms(active_pass["event_end"])
-                    if active_pass is not None and "event_end" in active_pass
-                    else None
-                )
-                if active_pass is None or active_end_ms is None or end_ms < active_end_ms:
-                    active_pass = entry
+            candidate_passes = passes_by_norad.get(norad_id, [])
+            active_pass, next_pass = _pick_active_or_upcoming_pass(
+                candidate_passes=candidate_passes,
+                now_ms=now_ms,
+                min_elevation=min_elevation,
+            )
+            summary["cached"] = bool(cache_by_norad.get(norad_id, False))
+        else:
+            # Mission/body summaries are keyed by celestial target identity.
+            if not target_key:
+                summaries_by_tracker_id[tracker_id] = summary
                 continue
-            if start_ms > now_ms and (next_start_ms is None or start_ms < next_start_ms):
-                next_pass = entry
-                next_start_ms = start_ms
+            candidate_passes = passes_by_target_key.get(target_key, [])
+            active_pass, next_pass = _pick_active_or_upcoming_pass(
+                candidate_passes=candidate_passes,
+                now_ms=now_ms,
+                min_elevation=min_elevation,
+            )
+            summary["cached"] = bool(cache_by_target_key.get(target_key, False))
 
-        summary["cached"] = bool(cache_by_norad.get(norad_id, False))
         if active_pass:
             summary["mode"] = "live"
             summary["aos_ts"] = active_pass.get("event_start")
@@ -969,19 +1419,25 @@ async def fetch_next_pass_summaries_for_trackers(
     }
 
 
+async def get_tracker_commands(sio, data, logger, sid):
+    return {"success": True, "data": operations.snapshot()}
+
+
 def register_handlers(registry):
     """Register tracking handlers with the command registry."""
     registry.register_batch(
         {
-            "get-tracking-state": (get_tracking_state, "data_request"),
-            "set-tracking-state": (set_tracking_state, "data_submission"),
-            "swap-target-rotators": (swap_target_rotators, "data_submission"),
-            "get-tracker-instances": (get_tracker_instances, "data_request"),
-            "delete-tracker-instance": (delete_tracker_instance, "data_submission"),
-            "fetch-next-passes": (fetch_next_passes, "data_request"),
+            "get-tracker-commands": (get_tracker_commands, "api_call"),
+            "get-tracking-state": (get_tracking_state, "api_call"),
+            "get-tracker-context": (get_tracker_context, "api_call"),
+            "set-tracking-state": (set_tracking_state, "api_call"),
+            "swap-target-rotators": (swap_target_rotators, "api_call"),
+            "get-tracker-instances": (get_tracker_instances, "api_call"),
+            "delete-tracker-instance": (delete_tracker_instance, "api_call"),
+            "fetch-next-passes": (fetch_next_passes, "api_call"),
             "fetch-next-pass-summary-for-trackers": (
                 fetch_next_pass_summaries_for_trackers,
-                "data_request",
+                "api_call",
             ),
         }
     )

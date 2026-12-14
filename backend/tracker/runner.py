@@ -26,6 +26,8 @@ from typing import Any, Dict, Optional
 import setproctitle
 
 from common.arguments import arguments
+from hardware.client import HardwareClient
+from hardware.service import hardware
 from tracker.contracts import require_tracker_id
 from tracker.logic import SatelliteTracker
 from tracker.manager import TrackerManager
@@ -43,6 +45,7 @@ class TrackerRuntime:
 
 class TrackerSupervisor:
     TARGET_TRACKER_ID_PATTERN = re.compile(r"^target-(\d+)$")
+    OUTPUT_QUEUE_LOCK_TIMEOUT_SECONDS = 2.0
 
     def __init__(self):
         self.output_queue: Queue = multiprocessing.Queue()
@@ -172,6 +175,7 @@ class TrackerSupervisor:
 
     def _build_process(self, tracker_id: str, queue_to_tracker: Queue, stop_event: MpEvent):
         normalized_id = require_tracker_id(tracker_id)
+        hardware_connection = hardware.register_tracker(normalized_id)
 
         def run_tracking_task():
             title = f"Ground Station - SatelliteTracker[{normalized_id}]"
@@ -186,6 +190,7 @@ class TrackerSupervisor:
                     queue_in=queue_to_tracker,
                     stop_event=stop_event,
                     tracker_id=normalized_id,
+                    hardware_client=HardwareClient(hardware_connection),
                 )
                 loop.run_until_complete(tracker.run())
             except Exception as e:
@@ -203,11 +208,13 @@ class TrackerSupervisor:
         existing = self.runtimes.get(normalized_id)
         if existing and existing.process.is_alive():
             return existing
+        hardware.unregister_tracker(normalized_id)
 
         queue_to_tracker: Queue = multiprocessing.Queue()
         stop_event = multiprocessing.Event()
         process = self._build_process(normalized_id, queue_to_tracker, stop_event)
         process.start()
+        hardware.tracker_started(normalized_id)
 
         runtime = TrackerRuntime(
             tracker_id=normalized_id,
@@ -228,59 +235,179 @@ class TrackerSupervisor:
 
         return runtime
 
-    def stop_tracker(self, tracker_id: str, timeout: float = 3.0) -> None:
+    @staticmethod
+    def _terminate_tracker_process(runtime: TrackerRuntime) -> bool:
+        """Terminate a tracker process and escalate to kill when necessary."""
+        if not runtime.process.is_alive():
+            return True
+
+        try:
+            runtime.process.terminate()
+        except Exception:
+            logger.exception("Failed terminating tracker process '%s'", runtime.tracker_id)
+        runtime.process.join(timeout=0.3)
+
+        if runtime.process.is_alive():
+            try:
+                runtime.process.kill()
+            except Exception:
+                logger.exception("Failed killing tracker process '%s'", runtime.tracker_id)
+            runtime.process.join(timeout=0.3)
+
+        if runtime.process.is_alive():
+            logger.error(
+                "Tracker process '%s' is still alive after kill; deferring cleanup",
+                runtime.tracker_id,
+            )
+            return False
+        return True
+
+    def _force_stop_tracker(
+        self,
+        runtime: TrackerRuntime,
+        *,
+        defer_if_writer_busy: bool = True,
+    ) -> bool:
+        """Force-stop a worker while preserving its output pipe when still in use."""
+        write_lock = getattr(self.output_queue, "_wlock", None)
+        if write_lock is None:
+            if not defer_if_writer_busy:
+                logger.warning(
+                    "Tracker output queue has no writer lock; forcing shutdown of '%s'",
+                    runtime.tracker_id,
+                )
+                return self._terminate_tracker_process(runtime)
+            logger.error(
+                "Tracker process '%s' cannot be stopped safely: output queue has no writer lock",
+                runtime.tracker_id,
+            )
+            return False
+
+        try:
+            lock_timeout = self.OUTPUT_QUEUE_LOCK_TIMEOUT_SECONDS if defer_if_writer_busy else 0
+            lock_acquired = write_lock.acquire(timeout=lock_timeout)
+        except Exception:
+            logger.exception(
+                "Failed acquiring the tracker output queue lock for '%s'",
+                runtime.tracker_id,
+            )
+            if not defer_if_writer_busy:
+                return self._terminate_tracker_process(runtime)
+            return False
+
+        if not lock_acquired:
+            # A Queue message spans multiple pipe writes when its payload is large. Killing
+            # its producer while the writer lock is held can strand an incomplete message;
+            # the next reader then blocks the main event loop waiting for bytes that will
+            # never arrive. Leaving one stopping worker alive is safer than corrupting the
+            # output channel shared by every tracker.
+            if defer_if_writer_busy:
+                logger.error(
+                    "Tracker process '%s' still owns the output queue writer; deferring forced stop",
+                    runtime.tracker_id,
+                )
+                return False
+
+            # During application shutdown there will be no future queue reader to
+            # protect. The child must exit so multiprocessing cannot hold the
+            # interpreter open after cleanup has completed.
+            logger.warning(
+                "Tracker process '%s' still owns the output queue writer; forcing shutdown",
+                runtime.tracker_id,
+            )
+            return self._terminate_tracker_process(runtime)
+
+        try:
+            return self._terminate_tracker_process(runtime)
+        finally:
+            write_lock.release()
+
+    def stop_tracker(
+        self,
+        tracker_id: str,
+        timeout: float = 3.0,
+        *,
+        defer_if_writer_busy: bool = True,
+    ) -> bool:
         normalized_id = require_tracker_id(tracker_id)
         runtime = self.runtimes.get(normalized_id)
         if not runtime:
             # Keep ownership maps consistent even when runtime is already gone.
-            self.assign_rotator(normalized_id, None)
-            return
+            hardware.unregister_tracker(normalized_id)
+            self._release_rotator_ownership(normalized_id)
+            return True
 
+        stopped = not runtime.process.is_alive()
+        if not stopped:
+            runtime.stop_event.set()
+            runtime.process.join(timeout=timeout)
+            stopped = not runtime.process.is_alive()
+            if not stopped:
+                logger.warning(
+                    "Tracker process '%s' did not exit within %.1fs; requesting forced stop",
+                    normalized_id,
+                    timeout,
+                )
+                stopped = self._force_stop_tracker(
+                    runtime,
+                    defer_if_writer_busy=defer_if_writer_busy,
+                )
+
+        if not stopped:
+            return False
+
+        # Avoid queue finalizer hangs during teardown.
         try:
-            if runtime.process and runtime.process.is_alive():
-                runtime.stop_event.set()
-                runtime.process.join(timeout=timeout)
-                if runtime.process.is_alive():
-                    logger.warning(
-                        "Tracker process '%s' did not exit within %.1fs; killing process",
-                        normalized_id,
-                        timeout,
-                    )
-                    try:
-                        runtime.process.terminate()
-                    except Exception:
-                        pass
-                    runtime.process.join(timeout=0.3)
-                if runtime.process.is_alive():
-                    try:
-                        runtime.process.kill()
-                    except Exception:
-                        pass
-                    runtime.process.join(timeout=0.3)
-                    if runtime.process.is_alive():
-                        logger.error(
-                            "Tracker process '%s' is still alive after kill; continuing cleanup",
-                            normalized_id,
-                        )
-            # Avoid queue finalizer hangs during teardown.
-            try:
-                runtime.queue_to_tracker.cancel_join_thread()
-                runtime.queue_to_tracker.close()
-            except Exception:
-                pass
-        finally:
-            self.runtimes.pop(normalized_id, None)
-            self.assign_rotator(normalized_id, None)
+            runtime.queue_to_tracker.cancel_join_thread()
+            runtime.queue_to_tracker.close()
+        except Exception:
+            pass
+        self.runtimes.pop(normalized_id, None)
+        hardware.unregister_tracker(normalized_id)
+        self._release_rotator_ownership(normalized_id)
+        return True
+
+    def wait_for_stop(self, timeout: float = 3.0) -> None:
+        """Request a graceful exit while the caller keeps consuming tracker output."""
+        runtimes = list(self.runtimes.values())
+        for runtime in runtimes:
+            runtime.stop_event.set()
+
+        # All workers share the grace period. Their Queue feeder threads need
+        # the parent's event loop to keep draining output before they can exit.
+        deadline = time.monotonic() + timeout
+        for runtime in runtimes:
+            runtime.process.join(timeout=max(0.0, deadline - time.monotonic()))
 
     def stop_all(self, timeout: float = 3.0) -> None:
+        # Let every worker begin its graceful shutdown before waiting on any one
+        # of them. This prevents later workers from losing the whole timeout while
+        # an earlier worker is stuck.
+        for runtime in self.runtimes.values():
+            runtime.stop_event.set()
+
         for tracker_id in list(self.runtimes.keys()):
-            self.stop_tracker(tracker_id, timeout=timeout)
+            # The shared output queue is discarded after global shutdown. Never
+            # leave a non-daemon child alive merely to preserve that queue.
+            self.stop_tracker(
+                tracker_id,
+                timeout=timeout,
+                defer_if_writer_busy=False,
+            )
 
     def remove_tracker(self, tracker_id: str, timeout: float = 3.0) -> Dict[str, Any]:
         normalized_id = require_tracker_id(tracker_id)
-        self.stop_tracker(normalized_id, timeout=timeout)
+        if not self.stop_tracker(normalized_id, timeout=timeout):
+            return {
+                "success": False,
+                "error": "tracker_stop_deferred",
+                "message": (f"Tracker '{normalized_id}' is still stopping; retry removal shortly"),
+                "tracker_id": normalized_id,
+            }
         self.managers.pop(normalized_id, None)
-        self.tracker_rotator_map.pop(normalized_id, None)
+        # Repeat the repair after manager removal so partially inconsistent maps
+        # cannot leave hardware reserved by a tracker that no longer exists.
+        self._release_rotator_ownership(normalized_id)
         return {"success": True, "tracker_id": normalized_id}
 
     def get_runtime(self, tracker_id: str) -> Optional[TrackerRuntime]:
@@ -313,6 +440,39 @@ class TrackerSupervisor:
     def get_managers(self) -> Dict[str, TrackerManager]:
         return dict(self.managers)
 
+    def _release_rotator_ownership(self, tracker_id: str) -> None:
+        """Remove both sides of every rotator assignment owned by a tracker."""
+        normalized_tracker_id = require_tracker_id(tracker_id)
+        assigned_rotator_id = self.tracker_rotator_map.pop(normalized_tracker_id, None)
+        if (
+            assigned_rotator_id
+            and self.rotator_tracker_map.get(assigned_rotator_id) == normalized_tracker_id
+        ):
+            self.rotator_tracker_map.pop(assigned_rotator_id, None)
+
+        # Repair orphaned reverse entries too. These entries are invisible in the
+        # tracker list but otherwise keep rejecting a rotator as already in use.
+        orphaned_rotator_ids = [
+            rotator_id
+            for rotator_id, owner_tracker_id in self.rotator_tracker_map.items()
+            if owner_tracker_id == normalized_tracker_id
+        ]
+        for rotator_id in orphaned_rotator_ids:
+            self.rotator_tracker_map.pop(rotator_id, None)
+
+    def _get_consistent_rotator_owner(self, rotator_id: str) -> Optional[str]:
+        """Return the owner after discarding an orphaned reverse assignment."""
+        owner_tracker_id = self.rotator_tracker_map.get(rotator_id)
+        if owner_tracker_id and self.tracker_rotator_map.get(owner_tracker_id) != rotator_id:
+            logger.warning(
+                "Discarding stale rotator ownership: rotator '%s' references removed tracker '%s'",
+                rotator_id,
+                owner_tracker_id,
+            )
+            self.rotator_tracker_map.pop(rotator_id, None)
+            return None
+        return owner_tracker_id
+
     def assign_rotator(self, tracker_id: str, rotator_id: Optional[str]) -> Dict[str, Any]:
         normalized_tracker_id = require_tracker_id(tracker_id)
         normalized_rotator_id = self._normalize_rotator_id(rotator_id)
@@ -327,7 +487,7 @@ class TrackerSupervisor:
             }
 
         if normalized_rotator_id:
-            owner_tracker_id = self.rotator_tracker_map.get(normalized_rotator_id)
+            owner_tracker_id = self._get_consistent_rotator_owner(normalized_rotator_id)
             if owner_tracker_id and owner_tracker_id != normalized_tracker_id:
                 return {
                     "success": False,
@@ -402,7 +562,7 @@ class TrackerSupervisor:
         normalized_rotator_id = self._normalize_rotator_id(rotator_id)
         if not normalized_rotator_id:
             return None
-        return self.rotator_tracker_map.get(normalized_rotator_id)
+        return self._get_consistent_rotator_owner(normalized_rotator_id)
 
     def ensure_tracker_for_rotator(self, rotator_id: Optional[str]) -> Dict[str, Any]:
         """Resolve owner tracker for rotator, creating a new target-N slot when missing."""
@@ -414,7 +574,7 @@ class TrackerSupervisor:
                 "message": "rotator_id is required to resolve tracker ownership",
             }
 
-        owner_tracker_id = self.rotator_tracker_map.get(normalized_rotator_id)
+        owner_tracker_id = self._get_consistent_rotator_owner(normalized_rotator_id)
         if owner_tracker_id:
             return {
                 "success": True,
@@ -485,8 +645,8 @@ def start_tracker_process(tracker_id: str):
     return runtime.process, runtime.queue_to_tracker, queue_from_tracker, runtime.stop_event
 
 
-def stop_tracker_process(tracker_id: str, timeout: float = 3.0) -> None:
-    _tracker_supervisor.stop_tracker(tracker_id, timeout=timeout)
+def stop_tracker_process(tracker_id: str, timeout: float = 3.0) -> bool:
+    return _tracker_supervisor.stop_tracker(tracker_id, timeout=timeout)
 
 
 def stop_all_tracker_processes(timeout: float = 3.0) -> None:

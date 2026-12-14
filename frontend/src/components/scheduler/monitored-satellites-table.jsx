@@ -18,8 +18,10 @@
  */
 
 import React, { useEffect, useMemo, useState } from 'react';
+import CapsButton from '../common/capsbutton.jsx';
 import { useDispatch, useSelector } from 'react-redux';
-import { DataGrid, gridClasses } from '@mui/x-data-grid';
+import { useTranslation } from 'react-i18next';
+import { DataGrid } from '@mui/x-data-grid';
 import {
     Box,
     Chip,
@@ -47,8 +49,8 @@ import {
     CheckCircle as EnableIcon,
     Cancel as DisableIcon,
 } from '@mui/icons-material';
-import { alpha } from '@mui/material/styles';
 import { useSocket } from '../common/socket.jsx';
+import { schedulerTableSx } from './scheduler-table-styles.js';
 import {
     setSelectedMonitoredSatellite,
     setMonitoredSatelliteDialogOpen,
@@ -62,6 +64,7 @@ import { getFlattenedTasks, getSessionSdrs } from './session-utils.js';
 
 const MonitoredSatellitesTable = () => {
     const dispatch = useDispatch();
+    const { t } = useTranslation('common');
     const { socket } = useSocket();
     const [selectedIds, setSelectedIds] = useState([]);
     const [openDeleteConfirm, setOpenDeleteConfirm] = useState(false);
@@ -70,6 +73,7 @@ const MonitoredSatellitesTable = () => {
     const [openPreviewDialog, setOpenPreviewDialog] = useState(false);
     const [previewData, setPreviewData] = useState(null);
     const [isLoadingPreview, setIsLoadingPreview] = useState(false);
+    const [isGenerating, setIsGenerating] = useState(false);
     const [regenerationTargetId, setRegenerationTargetId] = useState(null);
     const [openNoEnabledDialog, setOpenNoEnabledDialog] = useState(false);
 
@@ -139,18 +143,21 @@ const MonitoredSatellitesTable = () => {
             setIsLoadingPreview(true);
             setRegenerationTargetId(monitoredSatelliteId);
 
-            socket.emit('data_submission', 'regenerate-observations', {
-                monitored_satellite_id: monitoredSatelliteId,
-                dry_run: true
-            }, (response) => {
-                setIsLoadingPreview(false);
-                if (response.success && response.dry_run) {
-                    setPreviewData(response);
-                    setOpenPreviewDialog(true);
-                } else {
-                    console.error('Dry-run failed:', response.error);
-                }
-            });
+            socket.emit("api.call", {
+  cmd: 'regenerate-observations',
+  data: {
+    monitored_satellite_id: monitoredSatelliteId,
+    dry_run: true
+  }
+}, response => {
+  setIsLoadingPreview(false);
+  if (response.success && response.dry_run) {
+    setPreviewData(response);
+    setOpenPreviewDialog(true);
+  } else {
+    console.error('Dry-run failed:', response.error);
+  }
+});
         }
     };
 
@@ -170,12 +177,18 @@ const MonitoredSatellitesTable = () => {
     };
 
     const handlePreviewConfirm = (conflictChoices) => {
-        if (socket) {
-            socket.emit('data_submission', 'regenerate-observations', {
-                monitored_satellite_id: regenerationTargetId,
-                dry_run: false,
-                user_conflict_overrides: conflictChoices
-            }, (response) => {
+        if (socket && !isGenerating) {
+            setIsGenerating(true);
+            socket.emit("api.call", {
+                cmd: 'regenerate-observations',
+                data: {
+                    monitored_satellite_id: regenerationTargetId,
+                    dry_run: false,
+                    user_conflict_overrides: conflictChoices
+                }
+            }, response => {
+                // Keep the dialog busy until the server acknowledges the generation result.
+                setIsGenerating(false);
                 if (response.success) {
                     console.log('Regeneration successful:', response.data);
                     setOpenPreviewDialog(false);
@@ -188,10 +201,25 @@ const MonitoredSatellitesTable = () => {
         }
     };
 
+    const getTaskLabel = (task) => {
+        if (task.type === 'decoder') {
+            const decoderType = task.config.decoder_type || 'unknown';
+            const typeMap = {
+                lora: t('scheduler_tables.shared.tasks.lora'),
+                none: t('scheduler_tables.shared.tasks.no_decoder'),
+            };
+            return typeMap[decoderType] || decoderType.toUpperCase();
+        }
+        if (task.type === 'audio_recording') return t('scheduler_tables.shared.tasks.audio');
+        if (task.type === 'transcription') return t('scheduler_tables.shared.tasks.transcription');
+        if (task.type === 'iq_recording') return t('scheduler_tables.shared.tasks.iq');
+        return '';
+    };
+
     const columns = [
         {
             field: 'enabled',
-            headerName: 'Enabled',
+            headerName: t('scheduler_tables.shared.columns.enabled'),
             width: 90,
             renderCell: (params) => (
                 <Switch
@@ -204,14 +232,14 @@ const MonitoredSatellitesTable = () => {
         },
         {
             field: 'satellite',
-            headerName: 'Satellite',
+            headerName: t('scheduler_tables.shared.columns.satellite'),
             flex: 1,
             minWidth: 150,
             valueGetter: (value, row) => row.satellite?.name || '-',
         },
         {
             field: 'min_elevation',
-            headerName: 'Peak El.',
+            headerName: t('scheduler_tables.monitored.columns.peak_el'),
             width: 90,
             renderCell: (params) => (
                 <Typography variant="body2">{params.value}°</Typography>
@@ -219,7 +247,7 @@ const MonitoredSatellitesTable = () => {
         },
         {
             field: 'task_start_elevation',
-            headerName: 'Start El.',
+            headerName: t('scheduler_tables.monitored.columns.start_el'),
             width: 90,
             renderCell: (params) => (
                 <Typography variant="body2">{params.value !== undefined ? `${params.value}°` : '-'}</Typography>
@@ -227,15 +255,15 @@ const MonitoredSatellitesTable = () => {
         },
         {
             field: 'lookahead_hours',
-            headerName: 'Lookahead',
+            headerName: t('scheduler_tables.monitored.columns.lookahead'),
             width: 110,
             renderCell: (params) => (
-                <Typography variant="body2">{params.value}h</Typography>
+                <Typography variant="body2">{t('scheduler_tables.monitored.lookahead_hours_value', { value: params.value })}</Typography>
             ),
         },
         {
             field: 'sdr',
-            headerName: 'SDR',
+            headerName: t('scheduler_tables.shared.columns.sdr'),
             flex: 1.5,
             minWidth: 200,
             renderCell: (params) => {
@@ -246,7 +274,7 @@ const MonitoredSatellitesTable = () => {
                     const freqMHz = sdr.center_frequency ? (sdr.center_frequency / 1000000).toFixed(2) : '?';
                     const gain = (sdr.gain !== undefined && sdr.gain !== null && sdr.gain !== '') ? sdr.gain : '?';
                     const antenna = sdr.antenna_port || '?';
-                    return `${sdr.name || 'SDR'} • ${freqMHz}MHz • ${gain}dB • ${antenna}`;
+                    return `${sdr.name || t('scheduler_tables.shared.sdr_default_name')} • ${freqMHz}MHz • ${gain}dB • ${antenna}`;
                 };
 
                 if (sdrs.length === 1) {
@@ -270,7 +298,7 @@ const MonitoredSatellitesTable = () => {
         },
         {
             field: 'rotator',
-            headerName: 'Rotator',
+            headerName: t('scheduler_tables.shared.columns.rotator'),
             minWidth: 180,
             flex: 1,
             cellClassName: 'target-rotator-nowrap-cell',
@@ -279,10 +307,18 @@ const MonitoredSatellitesTable = () => {
                 const rotator = params.value || {};
                 const rotatorId = rotator?.id || '';
                 const rotatorName = rotator?.name || (rotatorId ? rotatorNameById[String(rotatorId)] : '');
-                const primaryLabel = rotatorName || (rotatorId ? 'Configured rotator' : 'No rotator');
+                const primaryLabel = rotatorName || (
+                    rotatorId
+                        ? t('scheduler_tables.shared.rotator_configured')
+                        : t('scheduler_tables.shared.rotator_none')
+                );
                 const secondaryLabel = rotatorId
-                    ? (rotator?.tracking_enabled ? 'Tracking enabled' : 'Tracking disabled')
-                    : 'Not configured';
+                    ? (
+                        rotator?.tracking_enabled
+                            ? t('scheduler_tables.shared.tracking_enabled')
+                            : t('scheduler_tables.shared.tracking_disabled')
+                    )
+                    : t('scheduler_tables.shared.not_configured');
                 return (
                     <Stack
                         direction="row"
@@ -306,61 +342,60 @@ const MonitoredSatellitesTable = () => {
         },
         {
             field: 'tasks',
-            headerName: 'Tasks',
+            headerName: t('scheduler_tables.shared.columns.tasks'),
             flex: 1,
             minWidth: 180,
+            cellClassName: 'scheduler-tasks-cell',
             renderCell: (params) => {
                 const tasks = getFlattenedTasks(params.row);
                 if (!tasks.length) return '-';
                 return (
-                    <Stack direction="row" spacing={0.5} flexWrap="wrap" sx={{ py: 0.5 }}>
-                        {tasks.map((task, idx) => {
-                            let label = '';
-                            let color = 'default';
+                    <Box sx={{ display: 'flex', width: '100%', height: '100%', alignItems: 'center' }}>
+                        <Box
+                            sx={{
+                                display: 'flex',
+                                width: '100%',
+                                minWidth: 0,
+                                gap: 0.5,
+                                flexWrap: 'nowrap',
+                                overflow: 'hidden',
+                                WebkitMaskImage: 'linear-gradient(to right, black 0%, black 88%, transparent 100%)',
+                                maskImage: 'linear-gradient(to right, black 0%, black 88%, transparent 100%)',
+                            }}
+                        >
+                            {tasks.map((task, idx) => {
+                                let label = getTaskLabel(task);
+                                let color = 'default';
+                                if (task.type === 'decoder') color = 'primary';
+                                else if (task.type === 'audio_recording') color = 'secondary';
+                                else if (task.type === 'transcription') color = 'info';
 
-                            if (task.type === 'decoder') {
-                                const decoderType = task.config.decoder_type || 'unknown';
-                                const typeMap = {
-                                    'lora': 'LoRa',
-                                    'none': 'No Decoder'
-                                };
-                                label = typeMap[decoderType] || decoderType.toUpperCase();
-                                color = 'primary';
-                            } else if (task.type === 'audio_recording') {
-                                label = 'Audio';
-                                color = 'secondary';
-                            } else if (task.type === 'transcription') {
-                                label = 'Transcription';
-                                color = 'info';
-                            } else if (task.type === 'iq_recording') {
-                                label = 'IQ';
-                                color = 'default';
-                            }
-
-                            return (
-                                <Chip
-                                    key={idx}
-                                    label={label}
-                                    size="small"
-                                    color={color}
-                                    variant="filled"
-                                />
-                            );
-                        })}
-                    </Stack>
+                                return (
+                                    <Chip
+                                        key={idx}
+                                        label={label}
+                                        size="small"
+                                        color={color}
+                                        variant="filled"
+                                        sx={{ flexShrink: 0 }}
+                                    />
+                                );
+                            })}
+                        </Box>
+                    </Box>
                 );
             },
         },
         {
             field: 'actions',
-            headerName: 'Actions',
+            headerName: t('scheduler_tables.shared.columns.actions'),
             width: 80,
             align: 'center',
             headerAlign: 'center',
             sortable: false,
             filterable: false,
             renderCell: (params) => (
-                <Tooltip title="Edit">
+                <Tooltip title={t('edit')}>
                     <IconButton
                         size="small"
                         onClick={(e) => {
@@ -378,12 +413,12 @@ const MonitoredSatellitesTable = () => {
     return (
         <Paper elevation={3} sx={{ p: 2, display: 'flex', flexDirection: 'column' }}>
             <Typography variant="h6" sx={{ fontWeight: 700, mb: 1.5 }}>
-                Monitored Satellites
+                {t('scheduler_tables.monitored.title')}
             </Typography>
 
             <Alert severity="success" sx={{ mb: 2, flexShrink: 0 }}>
-                <AlertTitle>Automatic Observation Generation</AlertTitle>
-                Satellites in this list will automatically generate scheduled observations for all upcoming passes that meet the specified criteria (minimum elevation, lookahead window).
+                <AlertTitle>{t('scheduler_tables.monitored.auto_generation_title')}</AlertTitle>
+                {t('scheduler_tables.monitored.auto_generation_body')}
             </Alert>
 
             <Box sx={{ width: '100%', minWidth: 0, overflowX: 'auto', WebkitOverflowScrolling: 'touch' }}>
@@ -406,48 +441,13 @@ const MonitoredSatellitesTable = () => {
                             sortModel: [{ field: 'satellite', sort: 'asc' }],
                         },
                     }}
-                    pageSizeOptions={[10, 25, 50, {value: -1, label: 'All'}]}
+                    pageSizeOptions={[10, 25, 50, {value: -1, label: t('scheduler_tables.shared.all')}]}
                     localeText={{
-                        noRowsLabel: 'No monitored satellites'
+                        noRowsLabel: t('scheduler_tables.monitored.no_rows')
                     }}
                     sx={{
-                        border: 0,
-                        width: '100%',
-                        '& .MuiDataGrid-main': {
-                            overflowX: 'auto',
-                        },
-                        '& .MuiDataGrid-virtualScroller': {
-                            overflowX: 'auto',
-                            touchAction: 'pan-x pan-y',
-                        },
-                        [`& .${gridClasses.cell}:focus, & .${gridClasses.cell}:focus-within`]: {
-                            outline: 'none',
-                        },
-                        [`& .${gridClasses.columnHeader}:focus, & .${gridClasses.columnHeader}:focus-within`]: {
-                            outline: 'none',
-                        },
-                        '& .MuiDataGrid-columnHeaders': {
-                            backgroundColor: (theme) => alpha(
-                                theme.palette.primary.main,
-                                theme.palette.mode === 'dark' ? 0.18 : 0.10
-                            ),
-                            borderBottom: (theme) => `2px solid ${alpha(theme.palette.primary.main, 0.45)}`,
-                        },
-                        '& .MuiDataGrid-columnHeader': {
-                            backgroundColor: 'transparent',
-                        },
-                        '& .MuiDataGrid-columnHeaderTitle': {
-                            fontSize: '0.8125rem',
-                            fontWeight: 700,
-                            letterSpacing: '0.02em',
-                        },
-                        '& .MuiDataGrid-overlay': {
-                            fontSize: '0.875rem',
-                            fontStyle: 'italic',
-                            color: 'text.secondary',
-                        },
-                        '& .MuiDataGrid-cell': {
-                            display: 'flex',
+                        ...schedulerTableSx,
+                        '& .scheduler-tasks-cell': {
                             alignItems: 'center',
                         },
                         '& .target-rotator-nowrap-cell': {
@@ -463,7 +463,7 @@ const MonitoredSatellitesTable = () => {
 
             {/* Actions below table */}
             <Stack direction="row" spacing={1} sx={{ marginTop: '15px', flexShrink: 0, flexWrap: 'wrap', width: '100%' }}>
-                <Button
+                <CapsButton
                     variant="contained"
                     onClick={handleAdd}
                     sx={{
@@ -474,10 +474,10 @@ const MonitoredSatellitesTable = () => {
                     <AddIcon sx={{ display: { xs: 'block', md: 'none' } }} />
                     <Box sx={{ display: { xs: 'none', md: 'flex' }, alignItems: 'center' }}>
                         <AddIcon sx={{ mr: 1 }} />
-                        Add
+                        {t('add')}
                     </Box>
-                </Button>
-                <Button
+                </CapsButton>
+                <CapsButton
                     variant="contained"
                     onClick={() => {
                         if (selectedIds.length === 1) {
@@ -494,10 +494,10 @@ const MonitoredSatellitesTable = () => {
                     <EditIcon sx={{ display: { xs: 'block', md: 'none' } }} />
                     <Box sx={{ display: { xs: 'none', md: 'flex' }, alignItems: 'center' }}>
                         <EditIcon sx={{ mr: 1 }} />
-                        Edit
+                        {t('edit')}
                     </Box>
-                </Button>
-                <Button
+                </CapsButton>
+                <CapsButton
                     variant="contained"
                     color="success"
                     onClick={handleBulkEnable}
@@ -510,10 +510,10 @@ const MonitoredSatellitesTable = () => {
                     <EnableIcon sx={{ display: { xs: 'block', md: 'none' } }} />
                     <Box sx={{ display: { xs: 'none', md: 'flex' }, alignItems: 'center' }}>
                         <EnableIcon sx={{ mr: 1 }} />
-                        Enable
+                        {t('scheduler_tables.shared.enable')}
                     </Box>
-                </Button>
-                <Button
+                </CapsButton>
+                <CapsButton
                     variant="contained"
                     color="secondary"
                     onClick={handleBulkDisable}
@@ -526,19 +526,19 @@ const MonitoredSatellitesTable = () => {
                     <DisableIcon sx={{ display: { xs: 'block', md: 'none' } }} />
                     <Box sx={{ display: { xs: 'none', md: 'flex' }, alignItems: 'center' }}>
                         <DisableIcon sx={{ mr: 1 }} />
-                        Disable
+                        {t('scheduler_tables.shared.disable')}
                     </Box>
-                </Button>
+                </CapsButton>
                 <Tooltip
                     title={
                         selectedIds.length === 1
-                            ? "Regenerate observations for the selected satellite only"
-                            : "Please select exactly one satellite to regenerate observations"
+                            ? t('scheduler_tables.monitored.regenerate_selected_tooltip')
+                            : t('scheduler_tables.monitored.regenerate_select_one_tooltip')
                     }
                     arrow
                 >
                     <span>
-                        <Button
+                        <CapsButton
                             variant="contained"
                             color="warning"
                             onClick={handleRegenerateSelectedClick}
@@ -551,12 +551,12 @@ const MonitoredSatellitesTable = () => {
                             <RefreshIcon sx={{ display: { xs: 'block', md: 'none' } }} />
                             <Box sx={{ display: { xs: 'none', md: 'flex' }, alignItems: 'center' }}>
                                 <RefreshIcon sx={{ mr: 1 }} />
-                                {isLoadingPreview ? 'Loading Preview...' : 'Regenerate'}
+                                {isLoadingPreview ? t('scheduler_tables.monitored.loading_preview') : t('scheduler_tables.monitored.regenerate')}
                             </Box>
-                        </Button>
+                        </CapsButton>
                     </span>
                 </Tooltip>
-                <Button
+                <CapsButton
                     variant="contained"
                     color="error"
                     onClick={() => setOpenDeleteConfirm(true)}
@@ -569,17 +569,17 @@ const MonitoredSatellitesTable = () => {
                     <DeleteIcon sx={{ display: { xs: 'block', md: 'none' } }} />
                     <Box sx={{ display: { xs: 'none', md: 'flex' }, alignItems: 'center' }}>
                         <DeleteIcon sx={{ mr: 1 }} />
-                        Delete
+                        {t('delete')}
                     </Box>
-                </Button>
+                </CapsButton>
                 <Box sx={{ flexGrow: 1 }} />
                 <Box sx={{ display: 'flex' }}>
                     <Tooltip
-                        title="Regenerate observations for ALL enabled satellites"
+                        title={t('scheduler_tables.monitored.regenerate_all_enabled_tooltip')}
                         arrow
                     >
                         <span>
-                            <Button
+                            <CapsButton
                                 variant="contained"
                                 color="warning"
                                 onClick={handleRegenerateAllEnabledClick}
@@ -592,9 +592,9 @@ const MonitoredSatellitesTable = () => {
                                 <RefreshIcon sx={{ display: { xs: 'block', md: 'none' } }} />
                                 <Box sx={{ display: { xs: 'none', md: 'flex' }, alignItems: 'center' }}>
                                     <RefreshIcon sx={{ mr: 1 }} />
-                                    Regenerate All Enabled
+                                    {t('scheduler_tables.monitored.regenerate_all_enabled')}
                                 </Box>
-                            </Button>
+                            </CapsButton>
                         </span>
                     </Tooltip>
                 </Box>
@@ -642,11 +642,22 @@ const MonitoredSatellitesTable = () => {
                     >
                         !
                     </Box>
-                    Confirm Deletion
+                    {t('scheduler_tables.shared.confirm_deletion')}
                 </DialogTitle>
-                <DialogContent sx={{ px: 3, pt: 3, pb: 3 }}>
+                <DialogContent
+                    sx={{
+                        bgcolor: (theme) => (
+                            theme.palette.mode === 'dark'
+                                ? theme.palette.background.elevated
+                                : theme.palette.background.paper
+                        ),
+                        px: 3,
+                        pt: 3,
+                        pb: 3,
+                    }}
+                >
                     <Typography variant="body1" sx={{ mt: 2, mb: 2, color: 'text.primary' }}>
-                        Are you sure you want to delete {selectedIds.length} monitored satellite(s)? This will stop automatic observation generation for these satellites.
+                        {t('scheduler_tables.monitored.delete_confirm_message', { count: selectedIds.length })}
                     </Typography>
                     <FormControlLabel
                         control={
@@ -656,11 +667,11 @@ const MonitoredSatellitesTable = () => {
                                 color="error"
                             />
                         }
-                        label="Also delete all scheduled observations for these satellites"
+                        label={t('scheduler_tables.monitored.delete_observations_checkbox')}
                         sx={{ mb: 2 }}
                     />
                     <Typography variant="body2" sx={{ mb: 2, fontWeight: 600, color: 'text.secondary' }}>
-                        {selectedIds.length === 1 ? 'Monitored satellite to be deleted:' : `${selectedIds.length} Monitored satellites to be deleted:`}
+                        {t('scheduler_tables.monitored.delete_list_title', { count: selectedIds.length })}
                     </Typography>
                     <Box sx={{
                         maxHeight: 300,
@@ -681,18 +692,18 @@ const MonitoredSatellitesTable = () => {
                                     }}
                                 >
                                     <Typography variant="subtitle2" sx={{ fontWeight: 600, mb: 1, color: 'text.primary' }}>
-                                        {monSat.satellite?.name || 'Unknown Satellite'}
+                                        {monSat.satellite?.name || t('scheduler_tables.monitored.unknown_satellite')}
                                     </Typography>
                                     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5 }}>
                                         <Typography variant="body2" sx={{ fontSize: '0.813rem', color: 'text.secondary' }}>
-                                            NORAD ID: <Typography component="span" sx={{ fontSize: '0.813rem', color: 'text.primary', fontWeight: 500 }}>{monSat.satellite?.norad_id || 'N/A'}</Typography>
+                                            {t('scheduler_tables.monitored.norad_id_label')}: <Typography component="span" sx={{ fontSize: '0.813rem', color: 'text.primary', fontWeight: 500 }}>{monSat.satellite?.norad_id || t('not_available')}</Typography>
                                         </Typography>
                                         <Typography variant="body2" sx={{ fontSize: '0.813rem', color: 'text.secondary' }}>
-                                            Status: <Typography component="span" sx={{ fontSize: '0.813rem', color: 'text.primary', fontWeight: 500 }}>{monSat.enabled ? 'Enabled' : 'Disabled'}</Typography>
+                                            {t('scheduler_tables.shared.columns.status')}: <Typography component="span" sx={{ fontSize: '0.813rem', color: 'text.primary', fontWeight: 500 }}>{monSat.enabled ? t('scheduler_tables.shared.enable') : t('scheduler_tables.shared.disable')}</Typography>
                                         </Typography>
                                         {monSat.min_elevation != null && (
                                             <Typography variant="body2" sx={{ fontSize: '0.813rem', color: 'text.secondary' }}>
-                                                Min Elevation: <Typography component="span" sx={{ fontSize: '0.813rem', color: 'text.primary', fontWeight: 500 }}>{monSat.min_elevation}°</Typography>
+                                                {t('scheduler_tables.monitored.min_elevation_label')}: <Typography component="span" sx={{ fontSize: '0.813rem', color: 'text.primary', fontWeight: 500 }}>{monSat.min_elevation}°</Typography>
                                             </Typography>
                                         )}
                                     </Box>
@@ -710,7 +721,7 @@ const MonitoredSatellitesTable = () => {
                         gap: 1.5,
                     }}
                 >
-                    <Button
+                    <CapsButton
                         onClick={() => {
                             setOpenDeleteConfirm(false);
                             setDeleteObservations(false);
@@ -719,24 +730,22 @@ const MonitoredSatellitesTable = () => {
                         color="inherit"
                         sx={{
                             minWidth: 100,
-                            textTransform: 'none',
                             fontWeight: 500,
                         }}
                     >
-                        Cancel
-                    </Button>
-                    <Button
+                        {t('cancel')}
+                    </CapsButton>
+                    <CapsButton
                         variant="contained"
                         onClick={handleDelete}
                         color="error"
                         sx={{
                             minWidth: 100,
-                            textTransform: 'none',
                             fontWeight: 600,
                         }}
                     >
-                        Delete
-                    </Button>
+                        {t('delete')}
+                    </CapsButton>
                 </DialogActions>
             </Dialog>
 
@@ -750,6 +759,7 @@ const MonitoredSatellitesTable = () => {
                 }}
                 previewData={previewData}
                 onConfirm={handlePreviewConfirm}
+                isGenerating={isGenerating}
             />
 
             {/* No Enabled Monitors Dialog */}
@@ -759,16 +769,24 @@ const MonitoredSatellitesTable = () => {
                 maxWidth="xs"
                 fullWidth
             >
-                <DialogTitle>No Enabled Monitors</DialogTitle>
-                <DialogContent>
+                <DialogTitle>{t('scheduler_tables.monitored.no_enabled_title')}</DialogTitle>
+                <DialogContent
+                    sx={{
+                        bgcolor: (theme) => (
+                            theme.palette.mode === 'dark'
+                                ? theme.palette.background.elevated
+                                : theme.palette.background.paper
+                        ),
+                    }}
+                >
                     <Typography variant="body2">
-                        There are no enabled monitored satellites. Enable at least one monitor to regenerate observations.
+                        {t('scheduler_tables.monitored.no_enabled_message')}
                     </Typography>
                 </DialogContent>
                 <DialogActions>
-                    <Button onClick={() => setOpenNoEnabledDialog(false)} variant="contained">
-                        OK
-                    </Button>
+                    <CapsButton onClick={() => setOpenNoEnabledDialog(false)} variant="contained">
+                        {t('scheduler_tables.shared.ok')}
+                    </CapsButton>
                 </DialogActions>
             </Dialog>
         </Paper>

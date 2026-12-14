@@ -19,12 +19,14 @@ from typing import Any, Dict, Optional, Union
 
 from crud import orbitalsources as orbital_sources_crud
 from db import AsyncSessionLocal
+from server.schedulerstate import get_orbital_sync_next_run_time
+from tlesync.persist import load_orbital_sync_state, should_hydrate_orbital_sync_state
 from tlesync.state import sync_state_manager
 
 
 async def get_orbital_sources(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, list]]:
+) -> Dict[str, Union[bool, list, None]]:
     """Get all orbital sources."""
     async with AsyncSessionLocal() as dbsession:
         logger.debug("Getting orbital sources")
@@ -34,25 +36,26 @@ async def get_orbital_sources(
 
 async def submit_orbital_source(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, list]]:
+) -> Dict[str, Union[bool, list, None]]:
     """Add a new orbital source."""
     async with AsyncSessionLocal() as dbsession:
-        logger.debug(f"Adding orbital source, data: {data}")
-        submit_reply = await orbital_sources_crud.add_orbital_source(dbsession, data)
+        logger.debug("Adding orbital source")
+        submit_reply = await orbital_sources_crud.add_orbital_source(dbsession, data or {})
 
         orbital_sources = await orbital_sources_crud.fetch_orbital_source(dbsession)
         return {
             "success": (orbital_sources["success"] & submit_reply["success"]),
             "data": orbital_sources.get("data", []),
+            "error": submit_reply.get("error"),
         }
 
 
 async def edit_orbital_source(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, list, str]]:
+) -> Dict[str, Union[bool, list, str, None]]:
     """Edit an existing orbital source."""
     async with AsyncSessionLocal() as dbsession:
-        logger.debug(f"Editing orbital source, data: {data}")
+        logger.debug("Editing orbital source")
         if not data or "id" not in data:
             return {"success": False, "data": [], "error": "Missing orbital source ID"}
 
@@ -62,16 +65,17 @@ async def edit_orbital_source(
         return {
             "success": (orbital_sources["success"] & edit_reply["success"]),
             "data": orbital_sources.get("data", []),
+            "error": edit_reply.get("error"),
         }
 
 
 async def delete_orbital_sources(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, list, dict, str]]:
+) -> Dict[str, Union[bool, list, dict, str, None]]:
     """Delete orbital sources."""
     async with AsyncSessionLocal() as dbsession:
         logger.debug(f"Deleting orbital source, data: {data}")
-        delete_reply = await orbital_sources_crud.delete_orbital_sources(dbsession, data)
+        delete_reply = await orbital_sources_crud.delete_orbital_sources(dbsession, data or {})
 
         orbital_sources = await orbital_sources_crud.fetch_orbital_source(dbsession)
         return {
@@ -84,10 +88,27 @@ async def delete_orbital_sources(
 
 async def fetch_sync_state(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, dict]]:
+) -> Dict[str, Union[bool, dict, None]]:
     """Get orbital synchronization state."""
+    del sio, data, sid
     logger.debug("Getting orbital synchronization state")
-    return {"success": True, "data": sync_state_manager.get_state()}
+
+    runtime_state = sync_state_manager.get_state()
+    if should_hydrate_orbital_sync_state(runtime_state):
+        try:
+            async with AsyncSessionLocal() as dbsession:
+                persisted_state = await load_orbital_sync_state(dbsession)
+            if persisted_state:
+                sync_state_manager.set_state(persisted_state, touch_timestamp=False)
+                runtime_state = sync_state_manager.get_state()
+        except Exception:
+            logger.exception("Failed to hydrate orbital sync state from tracking_state")
+
+    # Scheduler metadata is runtime-derived and should not be persisted in tracking_state.
+    # We attach it only to outgoing payloads for UI display.
+    payload_state = dict(runtime_state or {})
+    payload_state["next_scheduled_sync_at"] = get_orbital_sync_next_run_time()
+    return {"success": True, "data": payload_state}
 
 
 def register_handlers(registry):
@@ -95,15 +116,15 @@ def register_handlers(registry):
     registry.register_batch(
         {
             # New command names.
-            "get-orbital-sources": (get_orbital_sources, "data_request"),
-            "submit-orbital-sources": (submit_orbital_source, "data_submission"),
-            "edit-orbital-source": (edit_orbital_source, "data_submission"),
-            "delete-orbital-sources": (delete_orbital_sources, "data_submission"),
+            "get-orbital-sources": (get_orbital_sources, "api_call"),
+            "submit-orbital-sources": (submit_orbital_source, "api_call"),
+            "edit-orbital-source": (edit_orbital_source, "api_call"),
+            "delete-orbital-sources": (delete_orbital_sources, "api_call"),
             # Legacy command aliases.
-            "get-tle-sources": (get_orbital_sources, "data_request"),
-            "submit-tle-sources": (submit_orbital_source, "data_submission"),
-            "edit-tle-source": (edit_orbital_source, "data_submission"),
-            "delete-tle-sources": (delete_orbital_sources, "data_submission"),
-            "fetch-sync-state": (fetch_sync_state, "data_request"),
+            "get-tle-sources": (get_orbital_sources, "api_call"),
+            "submit-tle-sources": (submit_orbital_source, "api_call"),
+            "edit-tle-source": (edit_orbital_source, "api_call"),
+            "delete-tle-sources": (delete_orbital_sources, "api_call"),
+            "fetch-sync-state": (fetch_sync_state, "api_call"),
         }
     )

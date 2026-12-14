@@ -1,0 +1,569 @@
+import React, {useEffect, useState} from 'react';
+import {useDispatch, useSelector} from 'react-redux';
+import {useNavigate} from 'react-router';
+import {
+    fetchSatelliteData,
+    setSatelliteData,
+} from './earthview-slice.jsx';
+import ExploreIcon from '@mui/icons-material/Explore';
+import HeightIcon from '@mui/icons-material/Height';
+import SpeedIcon from '@mui/icons-material/Speed';
+import ArrowUpwardRoundedIcon from '@mui/icons-material/ArrowUpwardRounded';
+import ArrowDownwardRoundedIcon from '@mui/icons-material/ArrowDownwardRounded';
+import MyLocationIcon from '@mui/icons-material/MyLocation';
+import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined';
+import { getModulationDisplay } from '../../constants/modulations';
+import {Box,Typography,Chip,CircularProgress,Divider,IconButton} from '@mui/material';
+import {
+    betterDateTimes,
+    getClassNamesBasedOnGridEditing,
+    humanizeAltitude,
+    humanizeLatitude,
+    humanizeLongitude,
+    humanizeVelocity,
+    renderCountryFlagsCSV,
+    TitleBar,
+    islandTitleBarSx,
+    getFrequencyBand,
+} from "../common/common.jsx";
+import Grid from "@mui/material/Grid";
+import {useSocket} from "../common/socket.jsx";
+import SettingsInputAntennaIcon from "@mui/icons-material/SettingsInputAntenna";
+import PublicIcon from "@mui/icons-material/Public";
+import { useTranslation } from 'react-i18next';
+import CapsButton from '../common/capsbutton.jsx';
+import { SatelliteInfoDialog } from '../satellites/satellite-info-page.jsx';
+import SatelliteEditDialog from "../satellites/satellite-edit-dialog.jsx";
+import TransmittersDialog from "../satellites/transmitters-dialog.jsx";
+import EntityInfoHeader from '../common/entity-info-header.jsx';
+import EntityVisibility from '../common/entity-visibility.jsx';
+import { useSatelliteTargetAction } from '../target/use-satellite-target-action.jsx';
+// ElevationDisplay removed per request; display raw value instead
+
+const EarthViewSatelliteInfoCard = () => {
+    const dispatch = useDispatch();
+    const navigate = useNavigate();
+    const {socket} = useSocket();
+    const [dialogOpen, setDialogOpen] = useState(false);
+    const [satelliteEditDialogOpen, setSatelliteEditDialogOpen] = useState(false);
+    const [transmittersDialogOpen, setTransmittersDialogOpen] = useState(false);
+    const { t } = useTranslation('earthview');
+    const { t: tSat } = useTranslation('satellites');
+    const {
+        satelliteData,
+        selectedSatelliteId,
+        loading,
+        error,
+        gridEditable,
+        selectedSatGroupId,
+        selectedSatellitePositions
+    } = useSelector((state) => state.earthViewTrack);
+    const selectedNoradId = satelliteData?.details?.norad_id || selectedSatelliteId || null;
+    const selectedSatelliteName = satelliteData?.details?.name || '';
+    const elevation = selectedSatellitePositions?.[selectedSatelliteId]?.el ?? satelliteData?.position?.el;
+    const visible = elevation != null && Number.isFinite(Number(elevation)) ? Number(elevation) > 0 : null;
+    const transmitters = satelliteData?.transmitters || [];
+    const satelliteDialogData = {
+        ...(satelliteData?.details || {}),
+        norad_id: selectedNoradId,
+        name: selectedSatelliteName,
+        transmitters,
+    };
+    const {
+        setAsTarget,
+        isCurrentlyTargeted,
+        dialog: rotatorSelectionDialog,
+    } = useSatelliteTargetAction({
+        satellite: { norad_id: selectedSatelliteId, name: selectedSatelliteName },
+        groupId: selectedSatGroupId,
+    });
+
+    // Get timezone preference
+    const timezone = useSelector((state) => {
+        const tzPref = state.preferences?.preferences?.find(p => p.name === 'timezone');
+        return tzPref?.value || 'UTC';
+    });
+
+    useEffect(() => {
+        if (selectedSatelliteId) {
+            dispatch(fetchSatelliteData({socket: socket, noradId: selectedSatelliteId}));
+        }
+    }, [selectedSatelliteId, dispatch]);
+
+    const handleSatelliteSaved = () => {
+        if (!selectedNoradId) {
+            return;
+        }
+        dispatch(fetchSatelliteData({ socket, noradId: selectedNoradId }));
+    };
+
+    const upDownDetails = satelliteData && satelliteData['transmitters']
+        ? Object.entries(
+            satelliteData['transmitters'].reduce((acc, transmitter) => {
+                const upBand = transmitter['uplink_low'] != null
+                    ? getFrequencyBand(transmitter['uplink_low'])
+                    : null;
+                const downBand = transmitter['downlink_low'] != null
+                    ? getFrequencyBand(transmitter['downlink_low'])
+                    : null;
+
+                let signature = t('passes_table.no_data');
+                if (upBand && downBand) {
+                    signature = upBand === downBand ? `${upBand}↕` : `${upBand}↑/${downBand}↓`;
+                } else if (upBand) {
+                    signature = `${upBand}↑`;
+                } else if (downBand) {
+                    signature = `${downBand}↓`;
+                }
+
+                if (!acc[signature]) {
+                    acc[signature] = {
+                        count: 0,
+                        isSplitBand: Boolean(upBand && downBand && upBand !== downBand),
+                        upBand,
+                        downBand,
+                    };
+                }
+
+                acc[signature].count += 1;
+                return acc;
+            }, {})
+        )
+            .map(([signature, details]) => ({
+                signature,
+                count: details.count,
+                isSplitBand: details.isSplitBand,
+                upBand: details.upBand,
+                downBand: details.downBand,
+            }))
+            .sort((a, b) => {
+                if (a.isSplitBand !== b.isSplitBand) {
+                    return a.isSplitBand ? -1 : 1;
+                }
+                return a.signature.localeCompare(b.signature);
+            })
+        : [];
+
+    const modulations = satelliteData && satelliteData['transmitters']
+        ? Array.from(new Set(
+            satelliteData['transmitters'].flatMap(t => {
+                const keywords = ['FSK', 'GMSK', 'GFSK', 'BPSK', 'SSTV', 'AFSK', 'LORA', 'CW', 'DOKA', 'FM', 'FMN', 'AM', 'LSB', 'USB'];
+                const found = [];
+                const mode = (t['mode'] || '').toUpperCase();
+                const description = (t['description'] || '').toUpperCase();
+
+                keywords.forEach(keyword => {
+                    if (mode.includes(keyword) || description.includes(keyword)) {
+                        // Use proper display name for modulation
+                        found.push(getModulationDisplay(keyword));
+                    }
+                });
+
+                return found;
+            })
+        ))
+        : [];
+
+    const getModulationColor = (modulation) => {
+        const mod = String(modulation || '').toUpperCase();
+
+        // Analog voice/narrowband family.
+        if (['AM', 'FM', 'FMN', 'SSB', 'USB', 'LSB', 'CW'].includes(mod)) return '#1565C0';
+
+        // LoRa and spread-spectrum style.
+        if (['LORA'].includes(mod)) return '#6A1B9A';
+
+        // Common digital packet/PSK/FSK family.
+        if (['AFSK', 'FSK', 'GFSK', 'GMSK', 'BPSK', 'QPSK', 'MSK', 'DOKA', 'OOK'].includes(mod)) return '#2E7D32';
+
+        // Fallback for unknown/rare modes.
+        return '#455A64';
+    };
+
+    const txLinkPalette = ['#0B7285', '#2B8A3E', '#1C7ED6', '#5F3DC4', '#087F5B', '#364FC7'];
+    const getTxLinkColor = (signature) => {
+        let hash = 0;
+        for (let i = 0; i < signature.length; i += 1) {
+            hash = ((hash << 5) - hash) + signature.charCodeAt(i);
+            hash |= 0;
+        }
+        return txLinkPalette[Math.abs(hash) % txLinkPalette.length];
+    };
+
+    const DataPoint = ({ icon: Icon, label, value, color = 'text.primary', unit = '' }) => (
+        <Box sx={{ mb: 0 }}>
+            <Box sx={{ display: 'flex', alignItems: 'center', mb: 0.5 }}>
+                <Icon sx={{ fontSize: 14, mr: 0.5, color: color }} />
+                <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 'medium' }}>
+                    {label}
+                </Typography>
+            </Box>
+            <Typography variant="body1" sx={{ fontWeight: 'bold', color: color }}>
+                {value} {unit && <span style={{ fontSize: '0.8em', color: 'text.secondary' }}>{unit}</span>}
+            </Typography>
+        </Box>
+    );
+
+    const Section = ({ title, icon: Icon, children }) => (
+        <Box sx={{ mb: 1 }}>
+            <Box sx={{ display: 'flex', alignItems: 'center', mb: 1 }}>
+                <Icon sx={{ fontSize: 16, mr: 1, color: 'secondary.main' }} />
+                <Typography variant="overline" sx={{
+                    fontSize: '0.75rem',
+                    fontWeight: 'bold',
+                    color: 'secondary.main',
+                    letterSpacing: '0.5px'
+                }}>
+                    {title}
+                </Typography>
+            </Box>
+            {children}
+        </Box>
+    );
+
+    return (
+        <>
+        {rotatorSelectionDialog}
+        <Box sx={{
+            height: '100%',
+            minHeight: 0,
+            display: 'flex',
+            flexDirection: 'column',
+            bgcolor: "background.paper",
+            backdropFilter: 'blur(10px)'
+        }}>
+            {/* Header */}
+            <TitleBar
+                className={getClassNamesBasedOnGridEditing(gridEditable, ["window-title-bar"])}
+                sx={{ ...islandTitleBarSx, flexShrink: 0 }}
+            >
+                <Box sx={{display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%'}}>
+                    <Box sx={{display: 'flex', alignItems: 'center'}}>
+                        <Typography variant="subtitle2" sx={{fontWeight: 'bold'}}>
+                            {t('satellite_info.title')}
+                        </Typography>
+                    </Box>
+                </Box>
+            </TitleBar>
+
+            {selectedSatelliteId && (
+                <EntityInfoHeader
+                    name={selectedSatelliteName}
+                    alias={satelliteData?.details?.name_other}
+                    targetType="satellite"
+                    identifier={selectedNoradId}
+                    health={satelliteData?.details?.status}
+                    showHealth={false}
+                    error={error}
+                    onEdit={() => setSatelliteEditDialogOpen(true)}
+                    onEditTransmitters={() => setTransmittersDialogOpen(true)}
+                    disabled={!selectedNoradId}
+                    loading={loading}
+                />
+            )}
+
+            {!selectedSatelliteId ? (
+                <Box sx={{
+                    flex: 1,
+                    display: 'flex',
+                    justifyContent: 'center',
+                    alignItems: 'center',
+                    px: '20px',
+                }}>
+                    <Typography variant="body2" sx={{ color: 'text.secondary', fontStyle: 'italic', textAlign: 'center' }}>
+                        {t('satellite_info.no_satellite_selected')}
+                    </Typography>
+                </Box>
+            ) : loading ? (
+                <Box sx={{
+                    flex: 1,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    justifyContent: 'center',
+                    alignItems: 'center',
+                }}>
+                    <CircularProgress color="secondary" />
+                    <Typography variant="body2" sx={{ mt: 2, color: 'text.secondary' }}>
+                        {t('satellite_info.loading')}
+                    </Typography>
+                </Box>
+            ) : (
+                <>
+                    {/* Main Content */}
+                    <Box sx={{ pr: 2, pl: 2, pt: 1, flex: 1, overflow: 'auto' }}>
+                        <EntityVisibility visible={visible} bodyPaddingX={2} bodyPaddingTop={1} />
+
+                        {/* Position Data */}
+                        <Section title={t('satellite_info.position_data')} icon={ExploreIcon}>
+                            <Grid container spacing={1}>
+                                <Grid size={6}>
+                                    <DataPoint
+                                        icon={({ sx }) => <Box sx={{ ...sx, width: 6, height: 6, borderRadius: '50%', bgcolor: 'info.light' }} />}
+                                        label={t('satellite_info.latitude')}
+                                        value={satelliteData && satelliteData['position'] ? humanizeLatitude(satelliteData['position']['lat']) : 'N/A'}
+                                        color="info.light"
+                                    />
+                                </Grid>
+                                <Grid size={6}>
+                                    <DataPoint
+                                        icon={({ sx }) => <Box sx={{ ...sx, width: 6, height: 6, borderRadius: '50%', bgcolor: 'success.light' }} />}
+                                        label={t('satellite_info.longitude')}
+                                        value={satelliteData && satelliteData['position'] ? humanizeLongitude(satelliteData['position']['lon']) : 'N/A'}
+                                        color="success.light"
+                                    />
+                                </Grid>
+                                <Grid size={6}>
+                                    <DataPoint
+                                        icon={MyLocationIcon}
+                                        label={t('satellite_info.azimuth')}
+                                        value={satelliteData && satelliteData['position'] && satelliteData['position']['az'] ? `${satelliteData['position']['az'].toFixed(1)}°` : 'N/A'}
+                                        color="warning.light"
+                                    />
+                                </Grid>
+                                <Grid size={6}>
+                                    <Box sx={{ mb: 0 }}>
+                                        <Box sx={{ display: 'flex', alignItems: 'center', mb: 0.5 }}>
+                                            <HeightIcon sx={{ fontSize: 14, mr: 0.5, color: 'error.light' }} />
+                                            <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 'medium' }}>
+                                                {t('satellite_info.elevation')}
+                                            </Typography>
+                                        </Box>
+                                        <Typography variant="body1" sx={{ fontWeight: 'bold' }}>
+                                            {selectedSatelliteId && selectedSatellitePositions?.[selectedSatelliteId]?.el !== undefined && selectedSatellitePositions?.[selectedSatelliteId]?.el !== null
+                                                ? `${selectedSatellitePositions[selectedSatelliteId].el.toFixed(1)}°`
+                                                : 'N/A'}
+                                        </Typography>
+                                    </Box>
+                                </Grid>
+                            </Grid>
+                        </Section>
+
+                        <Divider sx={{ my: 0, mb: 1 }} />
+
+                        {/* Orbital Data */}
+                        <Section title={t('satellite_info.orbital_data')} icon={SpeedIcon}>
+                            <Grid container spacing={1}>
+                                <Grid size={6}>
+                                    <Box sx={{ mb: 0 }}>
+                                        <Box sx={{ display: 'flex', alignItems: 'center', mb: 0.5 }}>
+                                            <HeightIcon sx={{ fontSize: 14, mr: 0.5, color: 'secondary.light' }} />
+                                            <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 'medium' }}>
+                                                {t('satellite_info.altitude')}
+                                            </Typography>
+                                        </Box>
+                                        <Typography variant="body1" sx={{ fontWeight: 'bold', color: 'secondary.light' }}>
+                                            {satelliteData && satelliteData['position'] ? humanizeAltitude(satelliteData['position']['alt'], 0) : 'N/A'}
+                                            {satelliteData && satelliteData['position'] && <Typography component="span" sx={{ ml: 0.5, fontSize: '0.8em', color: 'text.secondary' }}>km</Typography>}
+                                        </Typography>
+                                    </Box>
+                                </Grid>
+                                <Grid size={6}>
+                                    <Box sx={{ mb: 0 }}>
+                                        <Box sx={{ display: 'flex', alignItems: 'center', mb: 0.5 }}>
+                                            <SpeedIcon sx={{ fontSize: 14, mr: 0.5, color: 'primary.light' }} />
+                                            <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 'medium' }}>
+                                                {t('satellite_info.velocity')}
+                                            </Typography>
+                                        </Box>
+                                        <Typography variant="body1" sx={{ fontWeight: 'bold', color: 'primary.light' }}>
+                                            {satelliteData && satelliteData['position'] ? humanizeVelocity(satelliteData['position']['vel']) : 'N/A'}
+                                            {satelliteData && satelliteData['position'] && <Typography component="span" sx={{ ml: 0.5, fontSize: '0.8em', color: 'text.secondary' }}>km/s</Typography>}
+                                        </Typography>
+                                    </Box>
+                                </Grid>
+                            </Grid>
+                        </Section>
+
+                        <Divider sx={{ my: 0, mb: 1 }} />
+
+                        {/* Communication Data */}
+                        <Section title={t('satellite_info.communication')} icon={SettingsInputAntennaIcon}>
+                            <Box sx={{ mb: 1 }}>
+                                <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 'medium', mb: 1, display: 'block' }}>
+                                    {t('satellite_info.frequency_bands')}
+                                </Typography>
+                                <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.5 }}>
+                                    {upDownDetails.map((item) => {
+                                        const paletteColor = getTxLinkColor(item.signature);
+                                        return (
+                                        <Chip
+                                            key={item.signature}
+                                            label={
+                                                <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.35 }}>
+                                                    {item.count > 1 && <Box component="span">{item.count} ×</Box>}
+                                                    {item.upBand && (
+                                                        <>
+                                                            <Box component="span">{item.upBand}</Box>
+                                                            <ArrowUpwardRoundedIcon sx={{ fontSize: '0.85rem' }} />
+                                                        </>
+                                                    )}
+                                                    {item.upBand && item.downBand && item.upBand !== item.downBand && (
+                                                        <Box component="span">/</Box>
+                                                    )}
+                                                    {item.downBand && (
+                                                        <>
+                                                            <Box component="span">{item.downBand}</Box>
+                                                            <ArrowDownwardRoundedIcon sx={{ fontSize: '0.85rem' }} />
+                                                        </>
+                                                    )}
+                                                    {!item.upBand && !item.downBand && (
+                                                        <Box component="span">{item.signature}</Box>
+                                                    )}
+                                                </Box>
+                                            }
+                                            size="small"
+                                            sx={{
+                                                backgroundColor: item.isSplitBand ? '#E67700' : `${paletteColor}CC`,
+                                                color: 'common.white',
+                                                fontSize: '0.7rem',
+                                                fontWeight: 700,
+                                                height: 24,
+                                                border: '1px solid',
+                                                borderColor: item.isSplitBand ? '#D9480F' : `${paletteColor}B3`,
+                                                '& .MuiChip-label': {
+                                                    px: 1
+                                                }
+                                            }}
+                                        />
+                                    )})}
+                                </Box>
+                            </Box>
+                            <Box sx={{ mb: 0 }}>
+                                <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 'medium', mb: 1, display: 'block' }}>
+                                    {t('satellite_info.modulations')}
+                                </Typography>
+                                <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.5 }}>
+                                    {modulations.length > 0 ? (
+                                        modulations.map((modulation, index) => (
+                                            <Chip
+                                                key={index}
+                                                label={modulation}
+                                                size="small"
+                                                sx={{
+                                                    backgroundColor: getModulationColor(modulation),
+                                                    color: 'common.white',
+                                                    fontSize: '0.7rem',
+                                                    height: 24
+                                                }}
+                                            />
+                                        ))
+                                    ) : (
+                                        <Typography variant="caption" sx={{ color: 'text.secondary', fontStyle: 'italic' }}>
+                                            {t('satellite_info.no_modulations')}
+                                        </Typography>
+                                    )}
+                                </Box>
+                            </Box>
+                        </Section>
+
+                        <Divider sx={{ my: 0, mb: 1 }} />
+
+                        {/* Metadata */}
+                        <Section title={t('satellite_info.metadata')} icon={PublicIcon}>
+                            <Grid container spacing={2}>
+                                <Grid size={6}>
+                                    <Box sx={{ mb: 0 }}>
+                                        <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 'medium', mb: 0.5, display: 'block' }}>
+                                            {t('satellite_info.countries')}
+                                        </Typography>
+                                        <Box>
+                                            {satelliteData && satelliteData['details'] ? (renderCountryFlagsCSV(satelliteData['details']['countries']) || t('satellite_info.unknown')) : t('satellite_info.unknown')}
+                                        </Box>
+                                    </Box>
+                                </Grid>
+                                <Grid size={6}>
+                                    <Box sx={{ mb: 0 }}>
+                                        <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 'medium', mb: 0.5, display: 'block' }}>
+                                            {t('satellite_info.last_update')}
+                                        </Typography>
+                                        <Typography variant="body2" sx={{ color: 'warning.light' }}>
+                                            {satelliteData && satelliteData['details'] ? betterDateTimes(satelliteData['details']['updated'], timezone) : 'N/A'}
+                                        </Typography>
+                                    </Box>
+                                </Grid>
+                            </Grid>
+                        </Section>
+                    </Box>
+
+                    {/* Footer */}
+                    <Box sx={{
+                        p: 2,
+                        borderTop: "1px solid",
+                        borderColor: "divider",
+                        bgcolor: 'background.default'
+                    }}>
+                        <Box sx={{ display: 'flex', gap: 1 }}>
+                            <CapsButton
+                                disabled={!selectedSatelliteId || isCurrentlyTargeted}
+                                variant="contained"
+                                color="primary"
+                                onClick={setAsTarget}
+                                sx={{
+                                    flex: 1,
+                                    py: 1.5,
+                                    fontWeight: 'bold',
+                                    borderRadius: 2
+                                }}
+                            >
+                                {isCurrentlyTargeted ? t('satellite_info.currently_targeted') : t('satellite_info.set_as_target')}
+                            </CapsButton>
+                            <IconButton
+                                disabled={!selectedSatelliteId}
+                                onClick={() => setDialogOpen(true)}
+                                sx={{
+                                    borderRadius: 2,
+                                    bgcolor: 'action.hover',
+                                    border: '1px solid',
+                                    borderColor: 'divider',
+                                    '&:hover': {
+                                        bgcolor: 'action.selected',
+                                    },
+                                    '&:disabled': {
+                                        opacity: 0.3,
+                                    }
+                                }}
+                            >
+                                <InfoOutlinedIcon />
+                            </IconButton>
+                        </Box>
+                    </Box>
+                </>
+            )}
+
+            {/* Satellite Info Dialog */}
+            {satelliteData && satelliteData['details'] && (
+                <SatelliteInfoDialog
+                    open={dialogOpen}
+                    onClose={() => setDialogOpen(false)}
+                    onUpdated={(updatedSatellite) => dispatch(setSatelliteData(updatedSatellite))}
+                    targetGroupId={selectedSatGroupId}
+                    livePosition={selectedSatellitePositions?.[satelliteData?.details?.norad_id] || null}
+                    satelliteData={{
+                        ...satelliteData['details'],
+                        position: satelliteData['position'] || null,
+                        transmitters: satelliteData['transmitters'] || []
+                    }}
+                />
+            )}
+            <SatelliteEditDialog
+                open={satelliteEditDialogOpen}
+                onClose={() => setSatelliteEditDialogOpen(false)}
+                satelliteData={satelliteDialogData}
+                onSaved={handleSatelliteSaved}
+            />
+            <TransmittersDialog
+                open={transmittersDialogOpen}
+                onClose={() => setTransmittersDialogOpen(false)}
+                title={tSat('satellite_database.edit_transmitters_title', {
+                    name: selectedSatelliteName || selectedNoradId || '',
+                })}
+                satelliteData={satelliteDialogData}
+                variant="paper"
+                widthOffsetPx={20}
+            />
+        </Box>
+        </>
+    );
+};
+
+export default EarthViewSatelliteInfoCard;

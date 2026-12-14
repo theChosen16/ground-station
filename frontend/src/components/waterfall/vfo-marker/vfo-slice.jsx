@@ -19,26 +19,38 @@
  */
 
 import { createSlice, createAsyncThunk } from '@reduxjs/toolkit';
-import { getDefaultVFOConfig, DEMODULATORS, getDemodulatorConfig, getDecoderConfig } from './vfo-config.js';
+import { getDefaultVFOConfig, DEMODULATORS, getDemodulatorConfig, getDecoderConfig, DEFAULT_VFO_COLORS } from './vfo-config.js';
 import { setIsStreaming } from '../waterfall-slice.jsx';
+import { mapParametersFromBackend } from '../decoder-parameters.js';
 
 export const backendUpdateVFOParameters = createAsyncThunk(
     'vfo/updateVFOParameters',
     async ({socket, vfoNumber, updates}, {rejectWithValue}) => {
         return new Promise((resolve, reject) => {
-            socket.emit('data_submission', 'update-vfo-parameters', {
-                vfoNumber,
-                ...updates
-            }, (response) => {
-                if (response.success) {
-                    resolve(response.data);
-                } else {
-                    reject(rejectWithValue(response.error));
-                }
-            });
+            socket.emit("api.call", {
+  cmd: 'update-vfo-parameters',
+  data: {
+    vfoNumber,
+    ...updates
+  }
+}, response => {
+  if (response.success) {
+    resolve(response.data);
+  } else {
+    reject(rejectWithValue(response.error));
+  }
+});
         });
     }
 );
+
+// Drag state is drawn locally in the marker canvas. This action lets the
+// middleware synchronize the transient value to the backend without first
+// changing Redux and forcing the waterfall page to reconcile.
+export const syncDraggedVFOToBackend = (payload) => ({
+    type: 'vfo/syncDraggedVFOToBackend',
+    payload,
+});
 
 export const startAudioRecording = createAsyncThunk(
     'vfo/startAudioRecording',
@@ -48,22 +60,28 @@ export const startAudioRecording = createAsyncThunk(
             const targetNoradId = state.targetSatTrack?.trackingState?.norad_id || '';
             const targetSatelliteName = state.targetSatTrack?.satelliteData?.details?.name || '';
 
-            socket.emit('sdr_data', 'start-audio-recording', {
-                selectedSDRId,
-                vfoNumber,
-                recordingName,
-                centerFrequency,
-                vfoFrequency,
-                demodulatorType,
-                targetSatelliteNoradId: targetNoradId,
-                targetSatelliteName: targetSatelliteName
-            }, (response) => {
-                if (response?.success) {
-                    resolve({vfoNumber, ...response.data});
-                } else {
-                    reject(rejectWithValue(response?.error || 'Failed to start audio recording'));
-                }
-            });
+            socket.emit("api.call", {
+  cmd: "sdr.start-audio-recording",
+  data: {
+    selectedSDRId,
+    vfoNumber,
+    recordingName,
+    centerFrequency,
+    vfoFrequency,
+    demodulatorType,
+    targetSatelliteNoradId: targetNoradId,
+    targetSatelliteName: targetSatelliteName
+  }
+}, response => {
+  if (response?.success) {
+    resolve({
+      vfoNumber,
+      ...response.data
+    });
+  } else {
+    reject(rejectWithValue(response?.error || 'Failed to start audio recording'));
+  }
+});
         });
     }
 );
@@ -72,16 +90,22 @@ export const stopAudioRecording = createAsyncThunk(
     'vfo/stopAudioRecording',
     async ({socket, vfoNumber, selectedSDRId}, {rejectWithValue}) => {
         return new Promise((resolve, reject) => {
-            socket.emit('sdr_data', 'stop-audio-recording', {
-                selectedSDRId,
-                vfoNumber
-            }, (response) => {
-                if (response?.success) {
-                    resolve({vfoNumber, ...response.data});
-                } else {
-                    reject(rejectWithValue(response?.error || 'Failed to stop audio recording'));
-                }
-            });
+            socket.emit("api.call", {
+  cmd: "sdr.stop-audio-recording",
+  data: {
+    selectedSDRId,
+    vfoNumber
+  }
+}, response => {
+  if (response?.success) {
+    resolve({
+      vfoNumber,
+      ...response.data
+    });
+  } else {
+    reject(rejectWithValue(response?.error || 'Failed to stop audio recording'));
+  }
+});
         });
     }
 );
@@ -128,7 +152,7 @@ const initialState = {
         3: { isRecording: false, duration: 0 },
         4: { isRecording: false, duration: 0 },
     },
-    vfoColors: ['#FF0000', '#207820', '#144bff', '#9e129e'],
+    vfoColors: DEFAULT_VFO_COLORS,
     selectedVFOTab: 0,
     errorMessage: null,
 };
@@ -137,6 +161,59 @@ export const vfoSlice = createSlice({
     name: 'vfo',
     initialState: initialState,
     reducers: {
+        deactivateDetachedVfos: (state) => {
+            // Clear only the dashboard's VFOs; detached backend workers stay active.
+            state.selectedVFO = null;
+            state.streamingVFOs = [];
+            for (let number = 1; number <= state.maxVFOMarkers; number++) {
+                state.vfoActive[number] = false;
+                // Keep tuning and decoder drafts, but drop the detached stream's locks.
+                state.vfoMarkers[number].lockedTransmitterId = 'none';
+                state.vfoMarkers[number].lockedTransmitterTrackerId = null;
+                state.vfoMarkers[number].frequencyOffset = 0;
+            }
+        },
+        restoreReceivingSession: (state, action) => {
+            const observation = action.payload;
+            state.selectedVFO = null;
+            state.streamingVFOs = [];
+            for (let number = 1; number <= state.maxVFOMarkers; number++) {
+                const vfo = observation.vfos?.[number] || {};
+                const decoder = vfo.decoder || 'none';
+                // Replace local drafts in one action. No activation/property
+                // actions may reach the backend while adopting running workers.
+                state.vfoMarkers[number] = {
+                    ...createDefaultVFO(`VFO${number}`),
+                    frequency: vfo.center_freq ?? null,
+                    bandwidth: vfo.bandwidth ?? 10000,
+                    mode: decoder !== 'none' ? 'none' : (vfo.modulation || 'none'),
+                    decoder,
+                    volume: vfo.volume ?? 50,
+                    squelch: vfo.squelch ?? -150,
+                    squelchMode: vfo.squelch_mode || 'carrier',
+                    vadSensitivity: vfo.vad_sensitivity || 'medium',
+                    vadCloseDelayMs: vfo.vad_close_delay_ms ?? 300,
+                    parametersEnabled: vfo.parameters_enabled ?? true,
+                    parameters: mapParametersFromBackend(decoder, {
+                        ...vfo.decoder_parameters, ...vfo.decoder_overrides,
+                    }),
+                    transcriptionEnabled: Boolean(vfo.transcription_enabled),
+                    transcriptionProvider: vfo.transcription_provider || 'gemini',
+                    transcriptionLanguage: vfo.transcription_language || 'auto',
+                    transcriptionTranslateTo: vfo.transcription_translate_to || 'none',
+                    transcriptionTranslationBackend: vfo.transcription_translation_backend || 'none',
+                };
+                state.vfoActive[number] = Boolean(vfo.active);
+                state.vfoMuted[number] = false;
+                state.audioRecording[number] = {
+                    isRecording: (observation.audio_recordings || []).includes(number),
+                    duration: Math.floor(observation.audio_recording_durations?.[number] || 0),
+                };
+                if (vfo.selected) state.selectedVFO = number;
+                if (vfo.active) state.streamingVFOs.push(number);
+            }
+            state.selectedVFOTab = Math.max(0, (state.selectedVFO || 1) - 1);
+        },
         enableVFO1: (state, action) => {
             state.vfoMarkers[0].active = true;
         },
@@ -211,7 +288,7 @@ export const vfoSlice = createSlice({
         },
         setVfoMuted(state, action) {
             const { vfoNumber, muted } = action.payload;
-            if (state.vfoMuted[vfoNumber] !== undefined) {
+            if (Number.isInteger(vfoNumber) && vfoNumber >= 1 && vfoNumber <= 10) {
                 state.vfoMuted[vfoNumber] = muted;
             }
         },
@@ -274,6 +351,15 @@ export const vfoSlice = createSlice({
                     }
                     if (vfoState.transcription_language !== undefined) {
                         state.vfoMarkers[vfoNum].transcriptionLanguage = vfoState.transcription_language;
+                    }
+                    if (vfoState.transcription_provider !== undefined) {
+                        state.vfoMarkers[vfoNum].transcriptionProvider = vfoState.transcription_provider;
+                    }
+                    if (vfoState.transcription_translate_to !== undefined) {
+                        state.vfoMarkers[vfoNum].transcriptionTranslateTo = vfoState.transcription_translate_to;
+                    }
+                    if (vfoState.transcription_translation_backend !== undefined) {
+                        state.vfoMarkers[vfoNum].transcriptionTranslationBackend = vfoState.transcription_translation_backend;
                     }
 
                     // FIX: Enforce mutual exclusivity between audio demodulators and data decoders
@@ -363,6 +449,8 @@ export const {
     setVfoInactive,
     setSelectedVFOTab,
     updateAllVFOStates,
+    restoreReceivingSession,
+    deactivateDetachedVfos,
 } = vfoSlice.actions;
 
 export default vfoSlice.reducer;

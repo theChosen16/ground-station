@@ -15,7 +15,59 @@
 
 """Validation functions for observations and monitored satellites."""
 
+import math
+from datetime import datetime
 from typing import Any, Dict
+
+from common.satdump import validate_satdump_pipeline
+
+
+def validate_satdump_postprocessing(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Reject unsafe IQ post-processing settings before saving observations/templates."""
+    for session in data.get("sessions", []) or []:
+        if not isinstance(session, dict):
+            continue
+        for task in session.get("tasks", []) or []:
+            if not isinstance(task, dict) or task.get("type") != "iq_recording":
+                continue
+            config = task.get("config", {}) or {}
+            if not isinstance(config, dict):
+                return {"success": False, "error": "Invalid SatDump task configuration."}
+            if config.get("delete_after_waterfall") and config.get("enable_post_processing"):
+                return {
+                    "success": False,
+                    "error": "Deleting IQ after waterfall generation cannot be combined with SatDump post-processing.",
+                }
+            pipeline = config.get("post_process_pipeline")
+            if pipeline in (None, "") and not config.get("enable_post_processing"):
+                continue
+            try:
+                validate_satdump_pipeline(pipeline)
+            except ValueError as exc:
+                return {"success": False, "error": str(exc)}
+
+    return {"success": True, "error": None}
+
+
+def validate_observation_pass(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Reject missing or invalid pass timing before database writes and scheduling."""
+    pass_data = data.get("pass")
+    if not isinstance(pass_data, dict) or not all(
+        pass_data.get(field) for field in ("event_start", "event_end")
+    ):
+        return {"success": False, "error": "Select a pass before saving the observation."}
+
+    try:
+        start, end = (
+            datetime.fromisoformat(pass_data[field].replace("Z", "+00:00"))
+            for field in ("event_start", "event_end")
+        )
+        if end <= start:
+            return {"success": False, "error": "Pass end time must be after its start time."}
+    except (AttributeError, TypeError, ValueError):
+        return {"success": False, "error": "Pass start and end times must be valid ISO dates."}
+
+    return {"success": True, "error": None}
 
 
 def validate_transmitter_frequencies(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -49,15 +101,24 @@ def validate_transmitter_frequencies(data: Dict[str, Any]) -> Dict[str, Any]:
         if not center_frequency or not sample_rate:
             continue
 
-        # Calculate the frequency range the SDR can receive
-        nyquist_bandwidth = sample_rate / 2
+        # A manual IF filter can cover less than the sampled span. Driver/Auto
+        # readback is only available when the worker opens the device.
+        settings = sdr_config.get("sdr_settings") or {}
+        filter_width = (settings.get("uhd") if "uhd" in settings else settings) or {}
+        filter_width = filter_width.get("bandwidth")
+        capture_bandwidth = sample_rate
+        if isinstance(filter_width, (int, float)) and not isinstance(filter_width, bool):
+            if not math.isfinite(filter_width) or filter_width <= 0:
+                return {"success": False, "error": "IF bandwidth must be positive."}
+            capture_bandwidth = min(sample_rate, filter_width)
+        nyquist_bandwidth = capture_bandwidth / 2
         min_freq = center_frequency - nyquist_bandwidth
         max_freq = center_frequency + nyquist_bandwidth
 
         tasks = session.get("tasks", []) or []
         for task_index, task in enumerate(tasks):
             task_type = task.get("type")
-            if task_type != "decoder":
+            if task_type not in {"decoder", "audio_recording", "transcription"}:
                 continue
 
             task_config = task.get("config", {})

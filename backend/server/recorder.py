@@ -16,12 +16,18 @@
 
 import base64
 import logging
+import math
 import os
 import re
 from datetime import datetime
 from typing import Optional
 
-from demodulators.iqrecorder import IQRecorder
+from common.filenames import (
+    looks_like_path_input,
+    resolve_base_path_within_root,
+    sanitize_filename_component,
+)
+from demodulators.iqrecorder import SUPPORTED_STORAGE_FORMATS, IQRecorder
 from pipeline.orchestration.processmanager import process_manager
 
 logger = logging.getLogger("recorder")
@@ -33,6 +39,9 @@ def start_recording(
     recording_name: str = "",
     target_satellite_norad_id: str = "",
     target_satellite_name: str = "",
+    decimation_factor: int = 1,
+    storage_format: str = "cf32_le",
+    target_center_freq: float | None = None,
 ) -> dict:
     """
     Start IQ recording for a given SDR and client.
@@ -43,6 +52,9 @@ def start_recording(
         recording_name: Optional custom recording name (auto-generated if empty)
         target_satellite_norad_id: Optional target satellite NORAD ID to include in metadata
         target_satellite_name: Optional target satellite name to include in metadata
+        decimation_factor: Integer reduction factor for centered, filtered recording
+        storage_format: SigMF IQ storage datatype
+        target_center_freq: Optional centre frequency for an off-centre recording band
 
     Returns:
         dict: Result with 'success' (bool), 'data' or 'error' fields
@@ -54,6 +66,30 @@ def start_recording(
     if not process_manager.is_sdr_process_running(sdr_id):
         raise Exception(f"SDR {sdr_id} is not streaming. Start streaming before recording.")
 
+    # The UI offers only factors derived from the active SDR sample rate. Validate
+    # here as well because this Socket.IO endpoint can be called independently.
+    if isinstance(decimation_factor, bool):
+        raise ValueError("Decimation factor must be a positive integer")
+    try:
+        requested_factor = float(decimation_factor)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Decimation factor must be a positive integer") from exc
+    if not requested_factor.is_integer():
+        raise ValueError("Decimation factor must be a positive integer")
+    decimation_factor = int(requested_factor)
+    if decimation_factor < 1 or decimation_factor > 40:
+        raise ValueError("Decimation factor must be between 1 and 40")
+    storage_format = str(storage_format or "cf32_le").lower()
+    if storage_format not in SUPPORTED_STORAGE_FORMATS:
+        raise ValueError(f"Unsupported IQ storage format: {storage_format}")
+    if target_center_freq is not None:
+        try:
+            target_center_freq = float(target_center_freq)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Recording centre frequency must be a number") from exc
+        if not math.isfinite(target_center_freq) or target_center_freq <= 0:
+            raise ValueError("Recording centre frequency must be a positive finite number")
+
     # Generate timestamp
     now = datetime.now()
     date = now.strftime("%Y%m%d")
@@ -63,6 +99,14 @@ def start_recording(
     # Use default name if not provided
     if not recording_name or not recording_name.strip():
         recording_name = "unknown_recording"
+    recording_name = str(recording_name).strip()
+    if looks_like_path_input(recording_name):
+        logger.warning(
+            "Path-like recording name received from client %s: %r",
+            client_id,
+            recording_name,
+        )
+    recording_name = sanitize_filename_component(recording_name, default="unknown_recording")
 
     # Append timestamp to recording name
     recording_name_with_timestamp = f"{recording_name}_{timestamp}"
@@ -71,9 +115,9 @@ def start_recording(
     # Get the backend directory (parent of server/)
     backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     recordings_dir = os.path.join(backend_dir, "data", "recordings")
-    os.makedirs(recordings_dir, exist_ok=True)
-
-    recording_path = os.path.join(recordings_dir, recording_name_with_timestamp)
+    recording_path = str(
+        resolve_base_path_within_root(recordings_dir, recording_name_with_timestamp)
+    )
 
     # Start recorder
     result = process_manager.start_recorder(
@@ -83,6 +127,10 @@ def start_recording(
         recording_path=recording_path,
         target_satellite_norad_id=target_satellite_norad_id,
         target_satellite_name=target_satellite_name,
+        decimation_factor=decimation_factor,
+        storage_format=storage_format,
+        target_center_freq=target_center_freq,
+        enable_frequency_shift=target_center_freq is not None,
     )
 
     if result:

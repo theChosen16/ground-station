@@ -22,6 +22,7 @@ import { Box, Divider, IconButton, Slider, Stack, Tooltip, Typography, useTheme 
 import { shallowEqual, useDispatch, useSelector } from 'react-redux';
 import { AutoScaleOnceIcon, AutoDBIcon } from '../common/custom-icons.jsx';
 import { setAutoDBRange, setDbRange } from './waterfall-slice.jsx';
+import { useTranslation } from 'react-i18next';
 
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 20;
@@ -29,6 +30,7 @@ const ZOOM_STEP = 0.1;
 const SIDEBAR_SLIDER_MIN_HEIGHT = 72;
 
 const WaterfallRightSidebar = ({ workerRef, waterfallControlRef, dimensions }) => {
+    const { t } = useTranslation('waterfall');
     const theme = useTheme();
     const dispatch = useDispatch();
     const [zoomSliderValue, setZoomSliderValue] = useState(1);
@@ -39,16 +41,12 @@ const WaterfallRightSidebar = ({ workerRef, waterfallControlRef, dimensions }) =
         autoDBRange,
         waterFallScaleX,
         showRightSideWaterFallAccessories,
-        packetsDrawerOpen,
-        packetsDrawerHeight,
     } = useSelector((state) => ({
         dbRange: state.waterfall.dbRange,
         isStreaming: state.waterfall.isStreaming,
         autoDBRange: state.waterfall.autoDBRange,
         waterFallScaleX: state.waterfall.waterFallScaleX,
         showRightSideWaterFallAccessories: state.waterfall.showRightSideWaterFallAccessories,
-        packetsDrawerOpen: state.waterfall.packetsDrawerOpen,
-        packetsDrawerHeight: state.waterfall.packetsDrawerHeight,
     }), shallowEqual);
 
     useEffect(() => {
@@ -62,17 +60,13 @@ const WaterfallRightSidebar = ({ workerRef, waterfallControlRef, dimensions }) =
         return null;
     }
 
-    // Calculate height based on actual bottom container height
-    // The bottom container consists of: status bar (30px) + drawer handle (32px) + drawer content (if open)
+    // Calculate height based on the waterfall bottom status bar.
     const statusBarHeight = 30;
-    const drawerHandleHeight = 32;
-    const drawerContentHeight = packetsDrawerOpen ? packetsDrawerHeight : 0;
-    const bottomContainerHeight = statusBarHeight + drawerHandleHeight + drawerContentHeight;
     const additionalOffset = 72;
 
-    // Total offset is bottom container height + additional offset
+    // Total offset is status bar + additional offset
     // ResizeObserver dimensions already account for fullscreen vs normal mode
-    const totalOffset = bottomContainerHeight + additionalOffset;
+    const totalOffset = statusBarHeight + additionalOffset;
     const rawHeight = (dimensions?.height || 0) - totalOffset;
     const sidebarHeight = Math.max(200, rawHeight);
 
@@ -124,7 +118,7 @@ const WaterfallRightSidebar = ({ workerRef, waterfallControlRef, dimensions }) =
                         color: 'text.secondary',
                     }}
                 >
-                    Zoom
+                    {t('waterfall_right_sidebar.zoom', { defaultValue: 'Zoom' })}
                 </Typography>
                 <Typography
                     variant="caption"
@@ -194,10 +188,10 @@ const WaterfallRightSidebar = ({ workerRef, waterfallControlRef, dimensions }) =
                         color: 'text.secondary',
                     }}
                 >
-                    Range
+                    {t('waterfall_right_sidebar.range', { defaultValue: 'Range' })}
                 </Typography>
                 <Stack direction="row" spacing={0.5} sx={{ justifyContent: 'center', mb: 0.5 }}>
-                    <Tooltip title="Auto once" placement="left">
+                    <Tooltip title={t('waterfall_right_sidebar.auto_once', { defaultValue: 'Auto once' })} placement="left">
                         <span>
                             <IconButton
                                 disabled={!isStreaming}
@@ -219,7 +213,7 @@ const WaterfallRightSidebar = ({ workerRef, waterfallControlRef, dimensions }) =
                             </IconButton>
                         </span>
                     </Tooltip>
-                    <Tooltip title="Auto dB" placement="left">
+                    <Tooltip title={t('waterfall_right_sidebar.auto_db', { defaultValue: 'Auto dB' })} placement="left">
                         <span>
                             <IconButton
                                 disabled={!isStreaming}

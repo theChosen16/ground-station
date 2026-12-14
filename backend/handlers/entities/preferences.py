@@ -19,15 +19,22 @@ from typing import Any, Dict, Optional, Union
 
 import crud
 from db import AsyncSessionLocal
-from handlers.entities.tracking import emit_tracker_data, emit_ui_tracker_values
+from handlers.routing import get_auth_context
 from tracker.runner import get_all_tracker_managers
+
+
+def _current_user_id() -> Optional[str]:
+    """Return authenticated user id from dispatcher context for user-scoped preference operations."""
+    auth_context = get_auth_context() or {}
+    user_id = str(auth_context.get("user_id") or "").strip()
+    return user_id or None
 
 
 async def fetch_preferences(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, list]]:
+) -> Dict[str, Union[bool, list, str, None]]:
     """
-    Fetch all preferences.
+    Fetch user-scoped preferences for the authenticated session user.
 
     Args:
         sio: Socket.IO server instance
@@ -40,15 +47,22 @@ async def fetch_preferences(
     """
     async with AsyncSessionLocal() as dbsession:
         logger.debug("Fetching preferences")
-        preferences = await crud.preferences.fetch_all_preferences(dbsession)
-        return {"success": preferences["success"], "data": preferences.get("data", [])}
+        user_id = _current_user_id()
+        if not user_id:
+            return {"success": False, "data": [], "error": "Authentication required."}
+        preferences = await crud.preferences.fetch_user_preferences(dbsession, user_id)
+        return {
+            "success": preferences["success"],
+            "data": preferences.get("data", []),
+            "error": preferences.get("error"),
+        }
 
 
 async def update_preferences(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, list, str]]:
+) -> Dict[str, Union[bool, list, str, None]]:
     """
-    Update preferences.
+    Update user-scoped preferences for the authenticated session user.
 
     Args:
         sio: Socket.IO server instance
@@ -64,13 +78,66 @@ async def update_preferences(
         if not data:
             return {"success": False, "data": [], "error": "No data provided"}
 
-        update_reply = await crud.preferences.set_preferences(dbsession, list(data))
-        return {"success": update_reply["success"], "data": update_reply.get("data", [])}
+        user_id = _current_user_id()
+        if not user_id:
+            return {"success": False, "data": [], "error": "Authentication required."}
+
+        update_reply = await crud.preferences.set_user_preferences(dbsession, user_id, list(data))
+        return {
+            "success": update_reply["success"],
+            "data": update_reply.get("data", []),
+            "error": update_reply.get("error"),
+        }
 
 
-async def get_map_settings(
+async def fetch_system_preferences(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, list]]:
+) -> Dict[str, Union[bool, list, str, None]]:
+    """
+    Fetch global/system preferences.
+
+    These keys are station-wide and are not tied to a specific user profile.
+    """
+    del sio, data, sid
+    async with AsyncSessionLocal() as dbsession:
+        logger.debug("Fetching system preferences")
+        preferences = await crud.preferences.fetch_system_preferences(dbsession)
+        return {
+            "success": preferences["success"],
+            "data": preferences.get("data", []),
+            "error": preferences.get("error"),
+        }
+
+
+async def update_system_preferences(
+    sio: Any, data: Optional[Dict], logger: Any, sid: str
+) -> Dict[str, Union[bool, list, str, None]]:
+    """
+    Update global/system preferences.
+
+    Authorization for this command is enforced centrally in dispatcher/auth policy.
+    """
+    del sio, sid
+    async with AsyncSessionLocal() as dbsession:
+        logger.debug(f"Updating system preferences, data: {data}")
+        if not data:
+            return {"success": False, "data": [], "error": "No data provided"}
+
+        update_reply = await crud.preferences.set_system_preferences(dbsession, list(data))
+        return {
+            "success": update_reply["success"],
+            "data": update_reply.get("data", []),
+            "error": update_reply.get("error"),
+        }
+
+
+# The only tracking_state rows the map-settings commands may read or write.
+MAP_SETTINGS_NAMES = frozenset(
+    {"target-map-settings", "earth-view-map-settings", "celestial-map-settings"}
+)
+
+
+async def get_map_settings(sio: Any, data: str, logger: Any, sid: str) -> Dict[str, Any]:
     """
     Fetch map settings.
 
@@ -83,15 +150,15 @@ async def get_map_settings(
     Returns:
         Dictionary with success status and map settings
     """
+    if not isinstance(data, str) or data not in MAP_SETTINGS_NAMES:
+        return {"success": False, "data": [], "error": "Unknown map settings name"}
     async with AsyncSessionLocal() as dbsession:
         logger.debug(f"Fetching map settings, data: {data}")
         map_settings = await crud.preferences.get_map_settings(dbsession, name=data)
         return {"success": map_settings["success"], "data": map_settings.get("data", [])}
 
 
-async def set_map_settings(
-    sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, dict]]:
+async def set_map_settings(sio: Any, data: Optional[Dict], logger: Any, sid: str) -> Dict[str, Any]:
     """
     Update map settings and emit tracker data.
 
@@ -104,6 +171,16 @@ async def set_map_settings(
     Returns:
         Dictionary with success status and updated map settings
     """
+    payload = data if isinstance(data, dict) else {}
+    name = payload.get("name")
+    value = payload.get("value")
+    # Map settings share a table with tracker, hardware and sync state. Accept
+    # only the map rows, and only their value, so no other row can be written.
+    if not isinstance(name, str) or name not in MAP_SETTINGS_NAMES:
+        return {"success": False, "data": None, "error": "Unknown map settings name"}
+    if not isinstance(value, dict):
+        return {"success": False, "data": None, "error": "Map settings value must be an object"}
+    data = {"name": name, "value": value}
     async with AsyncSessionLocal() as dbsession:
         logger.debug(f"Updating map settings, data: {data}")
         map_settings_reply = await crud.preferences.set_map_settings(dbsession, data)
@@ -114,14 +191,13 @@ async def set_map_settings(
                 "error": map_settings_reply.get("error"),
             }
 
-        # Tracker/UI tracker updates are only relevant for target-map-settings.
-        # Avoid unnecessary tracking-state DB load for unrelated map setting keys.
-        if data and data.get("name") == "target-map-settings":
+        # Target-map settings apply to existing tracker workers only.
+        # The tracker worker owns live telemetry. Emitting a second snapshot here
+        # can race its in-memory ephemeris after a view-only setting change.
+        if name == "target-map-settings":
             managers = get_all_tracker_managers()
-            for tracker_id, manager in managers.items():
-                await emit_tracker_data(dbsession, sio, logger, tracker_id=tracker_id)
-                await emit_ui_tracker_values(dbsession, sio, logger, tracker_id=tracker_id)
-                manager.notify_map_settings_changed(data.get("value", {}))
+            for manager in managers.values():
+                manager.notify_map_settings_changed(value)
 
         return {
             "success": True,
@@ -134,9 +210,11 @@ def register_handlers(registry):
     """Register preference handlers with the command registry."""
     registry.register_batch(
         {
-            "fetch-preferences": (fetch_preferences, "data_request"),
-            "update-preferences": (update_preferences, "data_submission"),
-            "get-map-settings": (get_map_settings, "data_request"),
-            "set-map-settings": (set_map_settings, "data_submission"),
+            "fetch-preferences": (fetch_preferences, "api_call"),
+            "update-preferences": (update_preferences, "api_call"),
+            "fetch-system-preferences": (fetch_system_preferences, "api_call"),
+            "update-system-preferences": (update_system_preferences, "api_call"),
+            "get-map-settings": (get_map_settings, "api_call"),
+            "set-map-settings": (set_map_settings, "api_call"),
         }
     )

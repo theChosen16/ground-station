@@ -24,13 +24,24 @@ import {Polyline, Tooltip as LeafletTooltip} from "react-leaflet";
 import React, {useEffect, useRef, useState} from "react";
 import Tooltip from "@mui/material/Tooltip";
 import {Box, Chip, Fab, Stack, Tab} from "@mui/material";
+import {useTranslation} from "react-i18next";
 import ArrowUpwardIcon from "@mui/icons-material/ArrowUpward";
 import ArrowBackIcon from "@mui/icons-material/ArrowBack";
 import ArrowForwardIcon from "@mui/icons-material/ArrowForward";
 import ArrowDownwardIcon from "@mui/icons-material/ArrowDownward";
 import Tabs from "@mui/material/Tabs";
 import i18n from '../../i18n/config';
+import { tabCapsLabel } from '../../utils/greekcaps.js';
 import { formatDateTime, formatTime } from '../../utils/date-time.js';
+
+// AntTab capitalises through tabCapsLabel so Greek still renders in capitals without
+// accents: all-caps Greek has no tonos, which CSS `text-transform: uppercase` cannot express.
+function AntTabBase({ label, ...rest }) {
+    // Instance from the render tree; see src/utils/greekcaps.js for why not the singleton.
+    const translation = useTranslation();
+    return <Tab disableRipple label={tabCapsLabel(label, translation?.i18n)} {...rest} />;
+}
+
 
 export const SATELLITE_NUMBER_LIMIT = 50;
 
@@ -66,7 +77,7 @@ export const AntTabs = styled(Tabs)(({ theme }) => ({
     },
 }));
 
-export const AntTab = styled((props) => <Tab disableRipple {...props} />)(({ theme }) => ({
+export const AntTab = styled(AntTabBase)(({ theme }) => ({
     '&.MuiTab-root': {
         fontSize: theme.typography.pxToRem(16),
         textTransform: 'uppercase',
@@ -198,6 +209,7 @@ export const ThemedLeafletTooltip = styled(LeafletTooltip)(({ theme }) => ({
     backgroundColor: theme.palette.background.paper,
     borderRadius: theme.shape.borderRadius,
     borderColor: theme.palette.background.paper,
+    whiteSpace: 'nowrap',
     zIndex: 1000,
     // Leaflet uses directional pseudo-element borders for tooltip arrows.
     '&.leaflet-tooltip-bottom::before': {
@@ -271,30 +283,8 @@ export function InternationalDateLinePolyline() {
     ];
 }
 
-function stringToColor(string) {
-    let hash = 0;
-    let i;
-
-    for (i = 0; i < string.length; i += 1) {
-        hash = string.charCodeAt(i) + ((hash << 5) - hash);
-    }
-    let color = '#';
-    for (i = 0; i < 3; i += 1) {
-        const value = (hash >> (i * 8)) & 0xff;
-        color += `00${value.toString(16)}`.slice(-2);
-    }
-
-    return color;
-}
-
-export function stringAvatar(name) {
-    return {
-        sx: {
-            bgcolor: stringToColor(name),
-        },
-        children: `${name.split(' ')[0][0]}${name.split(' ')[1][0]}`,
-    };
-}
+// Re-exported for existing importers; defined in a leaflet-free module.
+export { stringAvatar, stringToColor } from './string-avatar.js';
 
 export const humanizeDate = (isoString) => {
     if (!isoString) return i18n.t('common:humanize.date.never');
@@ -419,6 +409,7 @@ export const MapArrowControls = function ({mapObject, verticalOffset = 0}) {
             width: 115,
         }}>
             <Fab size={"small"} variant="contained" color="primary" style={{margin: 0}}
+                 aria-label={i18n.t('earthview:map_controls.pan_up', {defaultValue: 'Pan up'})}
                  onClick={() => mapObject.panBy([0, -100])}>
                 <ArrowUpwardIcon/>
             </Fab>
@@ -431,14 +422,15 @@ export const MapArrowControls = function ({mapObject, verticalOffset = 0}) {
                 width: '100%',
                 height: 15,
             }}>
-                <Fab size={"small"} color="primary" onClick={() => mapObject.panBy([-100, 0])} style={{margin: 0, position: 'absolute', left: 0}}>
+                <Fab size={"small"} color="primary" aria-label={i18n.t('earthview:map_controls.pan_left', {defaultValue: 'Pan left'})} onClick={() => mapObject.panBy([-100, 0])} style={{margin: 0, position: 'absolute', left: 0}}>
                     <ArrowBackIcon/>
                 </Fab>
-                <Fab size={"small"} color="primary" variant="contained" onClick={() => mapObject.panBy([100, 0])} style={{margin: 0, position: 'absolute', right: 0}}>
+                <Fab size={"small"} color="primary" variant="contained" aria-label={i18n.t('earthview:map_controls.pan_right', {defaultValue: 'Pan right'})} onClick={() => mapObject.panBy([100, 0])} style={{margin: 0, position: 'absolute', right: 0}}>
                     <ArrowForwardIcon/>
                 </Fab>
             </Box>
             <Fab size={"small"} color="primary" variant="contained" style={{margin: 0}}
+                 aria-label={i18n.t('earthview:map_controls.pan_down', {defaultValue: 'Pan down'})}
                  onClick={() => mapObject.panBy([0, 100])}>
                 <ArrowDownwardIcon/>
             </Fab>
@@ -511,13 +503,19 @@ export const renderCountryFlagsCSV = (csvCodes) => {
     return (
         <div style={{
             height: 17,
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 4,
+            flexWrap: 'nowrap',
+            whiteSpace: 'nowrap',
         }}>
             {countryCodes.map((countryCode, index) => (
                 <Tooltip key={index} title={countryCode.toUpperCase()} arrow style={{paddingTop: 0,  height: 18}}>
                     <img
                         src={`https://flagcdn.com/w40/${countryCode.toLowerCase()}.png`}
                         alt={countryCode}
-                        style={{width: 28, height: 17, border: '1px #8a8a8a solid',  marginRight: 4,}}
+                        style={{width: 28, height: 17, border: '1px #8a8a8a solid', display: 'block'}}
                     />
                 </Tooltip>
             ))}

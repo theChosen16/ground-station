@@ -3,14 +3,10 @@
  */
 
 import { test, expect } from '@playwright/test';
+import { ensureLocationIsConfigured } from './location-helpers.js';
 
 const ensureLocationIsSet = async (page) => {
-  await page.goto('/settings/location');
-  await page.waitForLoadState('domcontentloaded');
-  const saveButton = page.getByRole('button', { name: /save location/i });
-  await saveButton.waitFor({ state: 'visible' });
-  await saveButton.click();
-  await page.waitForTimeout(1000);
+  await ensureLocationIsConfigured(page);
 };
 
 const openAddDialogWithLocationFallback = async (page) => {
@@ -44,6 +40,14 @@ const confirmDeleteInDialog = async (dialog) => {
   await confirmButton.click();
 };
 
+const clickSelectionEditButton = async (page) => {
+  // Scope to toolbar-style MUI buttons so row-level icon buttons (also named "Edit") are excluded.
+  const button = page.locator('.MuiButton-root').filter({ hasText: /^edit$/i }).first();
+  await expect(button).toBeVisible();
+  await expect(button).toBeEnabled();
+  await button.click();
+};
+
 test.describe('Rig Configuration', () => {
   const openRigDialog = async (page) => {
     return openAddDialogWithLocationFallback(page);
@@ -59,8 +63,11 @@ test.describe('Rig Configuration', () => {
   };
 
   test.beforeEach(async ({ page }) => {
-    await page.goto('/hardware/rig');
+    await page.goto('/admin/system/hardware/rigs');
     await page.waitForLoadState('domcontentloaded');
+    // Hardware controls stay behind this overlay until all Socket.IO bootstrap
+    // requests finish. Waiting for readiness avoids asserting a blank shell.
+    await expect(page.getByText(/loading initial application data/i)).toBeHidden({ timeout: 30000 });
   });
 
   test('should display rig configuration page', async ({ page }) => {
@@ -68,7 +75,7 @@ test.describe('Rig Configuration', () => {
     await page.waitForTimeout(2000);
 
     // Verify we're on the rigs page
-    expect(page.url()).toContain('/hardware/rig');
+    expect(page.url()).toContain('/admin/system/hardware/rigs');
   });
 
   test('should have rig configuration controls', async ({ page }) => {
@@ -103,14 +110,14 @@ test.describe('Rig Configuration', () => {
     const addDialog = await openRigDialog(page);
     await addDialog.getByLabel('Name').fill(rigName);
     await addDialog.getByLabel('Host').fill('127.0.0.1');
-    await addDialog.getByLabel('Port').fill('4532');
+    await addDialog.getByRole('spinbutton', { name: 'Port', exact: true }).fill('4532');
     await addDialog.getByRole('button', { name: /submit/i }).click();
     await expect(addDialog).toBeHidden();
 
     const row = page.locator('.MuiDataGrid-row').filter({ hasText: rigName });
     await expect(row).toBeVisible();
     await selectRigRowForDelete(page, row);
-    await page.getByRole('button', { name: /^edit$/i }).click();
+    await clickSelectionEditButton(page);
 
     const editDialog = page.getByRole('dialog');
     await editDialog.getByLabel('Name').fill(updatedName);
@@ -136,14 +143,14 @@ test.describe('Rig Configuration', () => {
     const addDialogA = await openRigDialog(page);
     await addDialogA.getByLabel('Name').fill(rigNameA);
     await addDialogA.getByLabel('Host').fill('127.0.0.1');
-    await addDialogA.getByLabel('Port').fill('4532');
+    await addDialogA.getByRole('spinbutton', { name: 'Port', exact: true }).fill('4532');
     await addDialogA.getByRole('button', { name: /submit/i }).click();
     await expect(addDialogA).toBeHidden();
 
     const addDialogB = await openRigDialog(page);
     await addDialogB.getByLabel('Name').fill(rigNameB);
     await addDialogB.getByLabel('Host').fill('127.0.0.1');
-    await addDialogB.getByLabel('Port').fill('4532');
+    await addDialogB.getByRole('spinbutton', { name: 'Port', exact: true }).fill('4532');
     await addDialogB.getByRole('button', { name: /submit/i }).click();
     await expect(addDialogB).toBeHidden();
 
@@ -176,7 +183,7 @@ test.describe('Rotator Configuration', () => {
   };
 
   test.beforeEach(async ({ page }) => {
-    await page.goto('/hardware/rotator');
+    await page.goto('/admin/system/hardware/rotators');
     await page.waitForLoadState('domcontentloaded');
   });
 
@@ -184,7 +191,7 @@ test.describe('Rotator Configuration', () => {
     await page.waitForTimeout(2000);
 
     // Verify we're on the rotator page
-    expect(page.url()).toContain('/hardware/rotator');
+    expect(page.url()).toContain('/admin/system/hardware/rotators');
   });
 
   test('should have rotator configuration controls', async ({ page }) => {
@@ -218,7 +225,8 @@ test.describe('Rotator Configuration', () => {
     const addDialog = await openRotatorDialog(page);
     await addDialog.getByLabel('Name').fill(rotatorName);
     await addDialog.getByLabel('Host').fill('127.0.0.1');
-    await addDialog.getByLabel('Port').fill('4533');
+    // A partial label match for "Port" also matches "Controller supports Stop".
+    await addDialog.getByRole('spinbutton', { name: 'Port', exact: true }).fill('4533');
     await addDialog.locator('input[name="minaz"]').fill('0');
     await addDialog.locator('input[name="maxaz"]').fill('360');
     await addDialog.locator('input[name="minel"]').fill('0');
@@ -229,7 +237,7 @@ test.describe('Rotator Configuration', () => {
     const row = page.locator('.MuiDataGrid-row').filter({ hasText: rotatorName });
     await expect(row).toBeVisible();
     await selectRotatorRowForDelete(page, row);
-    await page.getByRole('button', { name: /^edit$/i }).click();
+    await clickSelectionEditButton(page);
 
     const editDialog = page.getByRole('dialog');
     await editDialog.getByLabel('Name').fill(updatedName);
@@ -255,7 +263,7 @@ test.describe('Rotator Configuration', () => {
     const addDialogA = await openRotatorDialog(page);
     await addDialogA.getByLabel('Name').fill(rotatorNameA);
     await addDialogA.getByLabel('Host').fill('127.0.0.1');
-    await addDialogA.getByLabel('Port').fill('4533');
+    await addDialogA.getByRole('spinbutton', { name: 'Port', exact: true }).fill('4533');
     await addDialogA.locator('input[name="minaz"]').fill('0');
     await addDialogA.locator('input[name="maxaz"]').fill('360');
     await addDialogA.locator('input[name="minel"]').fill('0');
@@ -266,7 +274,7 @@ test.describe('Rotator Configuration', () => {
     const addDialogB = await openRotatorDialog(page);
     await addDialogB.getByLabel('Name').fill(rotatorNameB);
     await addDialogB.getByLabel('Host').fill('127.0.0.1');
-    await addDialogB.getByLabel('Port').fill('4533');
+    await addDialogB.getByRole('spinbutton', { name: 'Port', exact: true }).fill('4533');
     await addDialogB.locator('input[name="minaz"]').fill('0');
     await addDialogB.locator('input[name="maxaz"]').fill('360');
     await addDialogB.locator('input[name="minel"]').fill('0');
@@ -318,7 +326,7 @@ test.describe('SDR Configuration', () => {
   };
 
   test.beforeEach(async ({ page }) => {
-    await page.goto('/hardware/sdrs');
+    await page.goto('/admin/system/hardware/sdrs');
     await page.waitForLoadState('domcontentloaded');
   });
 
@@ -326,7 +334,7 @@ test.describe('SDR Configuration', () => {
     await page.waitForTimeout(2000);
 
     // Verify we're on the SDRs page
-    expect(page.url()).toContain('/hardware/sdrs');
+    expect(page.url()).toContain('/admin/system/hardware/sdrs');
   });
 
   test('should have SDR configuration controls', async ({ page }) => {
@@ -392,7 +400,7 @@ test.describe('SDR Configuration', () => {
 
     await dialog.getByLabel('Name').fill('Bogus RTL TCP');
     await dialog.getByLabel('Host').fill('');
-    await dialog.getByLabel('Port').fill('');
+    await dialog.getByRole('spinbutton', { name: 'Port', exact: true }).fill('');
 
     await expect(dialog.getByRole('button', { name: /submit/i })).toBeDisabled();
   });
@@ -407,7 +415,7 @@ test.describe('SDR Configuration', () => {
 
     const row = page.locator('.MuiDataGrid-row').filter({ hasText: initialName });
     await row.getByRole('checkbox').click();
-    await page.getByRole('button', { name: /^edit$/i }).click();
+    await clickSelectionEditButton(page);
 
     const dialog = page.getByRole('dialog');
     await dialog.getByLabel('Name').fill(updatedName);
@@ -450,18 +458,18 @@ test.describe('SDR Configuration', () => {
 test.describe('Hardware Navigation Flow', () => {
   test('should navigate between hardware pages', async ({ page }) => {
     // Navigate to rigs
-    await page.goto('/hardware/rig');
+    await page.goto('/admin/system/hardware/rigs');
     await page.waitForLoadState('networkidle');
-    expect(page.url()).toContain('/hardware/rig');
+    expect(page.url()).toContain('/admin/system/hardware/rigs');
 
     // Navigate to rotators
-    await page.goto('/hardware/rotator');
+    await page.goto('/admin/system/hardware/rotators');
     await page.waitForLoadState('networkidle');
-    expect(page.url()).toContain('/hardware/rotator');
+    expect(page.url()).toContain('/admin/system/hardware/rotators');
 
     // Navigate to SDRs
-    await page.goto('/hardware/sdrs');
+    await page.goto('/admin/system/hardware/sdrs');
     await page.waitForLoadState('networkidle');
-    expect(page.url()).toContain('/hardware/sdrs');
+    expect(page.url()).toContain('/admin/system/hardware/sdrs');
   });
 });

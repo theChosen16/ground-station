@@ -21,6 +21,33 @@
 import * as satellite from 'satellite.js';
 import { toast } from "../../utils/toast-with-timestamp.jsx";
 
+// TLE-argument exports in this module are legacy compatibility helpers.
+// Active orbit views use createSatelliteRecord in hooks/liveorbit.js.
+
+// Keep tracking propagation notifications quiet during high-frequency map refreshes.
+// We show one user-visible toast, then suppress the rest.
+let hasShownTrackingPropagationToast = false;
+
+function getSatelliteLabel(noradId, satelliteName) {
+    if (satelliteName && String(satelliteName).trim().length > 0) {
+        return `${satelliteName} (NORAD ${noradId})`;
+    }
+    return noradId ? `NORAD ${noradId}` : 'unknown satellite';
+}
+
+function notifyTrackingPropagationFailureOnce(noradId, satelliteName, detail = '') {
+    if (hasShownTrackingPropagationToast) {
+        return;
+    }
+    hasShownTrackingPropagationToast = true;
+
+    const satLabel = getSatelliteLabel(noradId, satelliteName);
+    const detailSuffix = detail ? ` (${detail})` : '';
+    toast.error(`Failed to track ${satLabel}. TLE data may be stale${detailSuffix}.`, {
+        autoClose: 8000,
+    });
+}
+
 /**
  * Calculates the latitude, longitude, altitude, and velocity of a satellite based on TLE data and date.
  *
@@ -28,10 +55,11 @@ import { toast } from "../../utils/toast-with-timestamp.jsx";
  * @param {string} tleLine1 The first line of the two-line element set (TLE) describing the satellite's orbit.
  * @param {string} tleLine2 The second line of the two-line element set (TLE) describing the satellite's orbit.
  * @param {Date} date The date and time for which to calculate the satellite's position and velocity.
+ * @param {string|null} satelliteName Optional satellite display name used in one-time error notification.
  * @return {Object|null} An object containing latitude (lat), longitude (lon), altitude, and velocity of the satellite.
  *                       Returns null if the satellite's position or velocity cannot be determined.
  */
-export function getSatelliteLatLon(noradId, tleLine1, tleLine2, date) {
+export function getSatelliteLatLon(noradId, tleLine1, tleLine2, date, satelliteName = null) {
 
     try {
         if (!noradId || !tleLine1 || !tleLine2 || !date) {
@@ -45,6 +73,7 @@ export function getSatelliteLatLon(noradId, tleLine1, tleLine2, date) {
         // 4=Semi-latus rectum <0, 6=Orbit decayed
         if (satrec.error) {
             console.error(`TLE parsing error for satellite ${noradId}: error code ${satrec.error}`);
+            notifyTrackingPropagationFailureOnce(noradId, satelliteName, `TLE parse error code ${satrec.error}`);
             return [0, 0, 0, 0];
         }
 
@@ -53,14 +82,19 @@ export function getSatelliteLatLon(noradId, tleLine1, tleLine2, date) {
         // satellite.js propagation to hang or take extremely long time
         const bstarThreshold = 0.01;
         if (satrec.bstar && Math.abs(satrec.bstar) > bstarThreshold) {
+            notifyTrackingPropagationFailureOnce(noradId, satelliteName, 'orbital decay');
             return [0, 0, 0, 0];
         }
 
         const pv = satellite.propagate(satrec, date);
 
         // Check if propagation failed OR if propagation detected an error (like orbit decay)
-        if (!pv.position || !pv.velocity || satrec.error) {
-            console.warn(`Failed to propagate satellite ${noradId}: ${!pv.position ? 'no position' : !pv.velocity ? 'no velocity' : `error code ${satrec.error}`}`);
+        if (!pv || !pv.position || !pv.velocity || satrec.error) {
+            const detail = !pv
+                ? 'no propagation result'
+                : (!pv.position ? 'no position' : (!pv.velocity ? 'no velocity' : `error code ${satrec.error}`));
+            console.warn(`Failed to propagate satellite ${noradId}: ${detail}`);
+            notifyTrackingPropagationFailureOnce(noradId, satelliteName, detail);
             return [0, 0, 0, 0];
         }
 
@@ -89,9 +123,7 @@ export function getSatelliteLatLon(noradId, tleLine1, tleLine2, date) {
 
     } catch (error) {
         console.error(`Error calculating satellite ${noradId} position and velocity: ${error.message}`);
-        toast.error(`Error calculating satellite ${noradId} position and velocity: ${error.message}`, {
-            autoClose: 5000,
-        });
+        notifyTrackingPropagationFailureOnce(noradId, satelliteName, error.message);
 
         return [0, 0, 0, 0];
     }
@@ -113,6 +145,7 @@ export function getSatelliteCoverageCircle(satLat, satLon, altitudeKm, numPoints
     try {
         // Mean Earth radius in kilometers (WGS-84 approximate)
         const R_EARTH = 6378.137;
+        if (altitudeKm <= -R_EARTH) return [{lat: satLat, lon: satLon}];
 
         // Convert satellite subpoint to radians
         const lat0 = (satLat * Math.PI) / 180;
@@ -120,7 +153,10 @@ export function getSatelliteCoverageCircle(satLat, satLon, altitudeKm, numPoints
 
         // Compute angular radius of the coverage circle (in radians)
         // d = arccos(R_EARTH / (R_EARTH + altitudeKm))
-        const d = Math.acos(R_EARTH / (R_EARTH + altitudeKm));
+        const arg = Math.max(-1, Math.min(1, R_EARTH / (R_EARTH + altitudeKm)));
+        const d = Math.acos(arg);
+        const northPoleIncluded = lat0 + d > Math.PI / 2;
+        const southPoleIncluded = lat0 - d < -Math.PI / 2;
 
         // Generate the circle points (closed polygon)
         const circlePoints = [];
@@ -137,59 +173,29 @@ export function getSatelliteCoverageCircle(satLat, satLon, altitudeKm, numPoints
                 Math.cos(d) - Math.sin(lat0) * Math.sin(lat_i)
             );
 
-            // Convert back to degrees and normalize longitude to [-180, 180)
-            const latDeg = (lat_i * 180) / Math.PI;
-            let lonDeg = (lon_i * 180) / Math.PI;
-            //lonDeg = ((lonDeg + 540) % 360) - 180;
+            // Keep the backend's unwrapped longitude for dateline crossings.
+            const latDeg = Math.max(-90, Math.min(90, (lat_i * 180) / Math.PI));
+            const lonDeg = (lon_i * 180) / Math.PI;
 
             circlePoints.push({ lat: latDeg, lon: lonDeg });
         }
 
-        // Adjust the polygon if it should include a pole.
-        // Condition for North Pole inclusion: the spherical cap extends beyond the North Pole.
-        // (That is, if d > (π/2 - lat0)). Similarly, for the South Pole: d > (π/2 + lat0) when lat0 is negative.
-        let adjustedPoints = circlePoints.slice();
-
-        // North Pole case (for satellites in the northern hemisphere or whose cap covers the north)
-        if (d > (Math.PI / 2 - lat0)) {
-            // Find the index with the maximum latitude (the highest point in our computed circle)
-            let maxIndex = 0, maxLat = -Infinity;
-            for (let i = 0; i < circlePoints.length; i++) {
-                if (circlePoints[i].lat > maxLat) {
-                    maxLat = circlePoints[i].lat;
-                    maxIndex = i;
-                }
-            }
-            // Insert the North Pole as an extra vertex immediately after the highest point.
-            // (Using the same longitude as that highest point.)
-            adjustedPoints = [
-                { lat: 90, lon: circlePoints[0].lon },
-                ...circlePoints.slice(0, maxIndex + 1),
-                ...circlePoints.slice(maxIndex + 1),
-                { lat: 90, lon: circlePoints[circlePoints.length - 1].lon },
-            ];
+        // Match the backend's pole vertices so camera bounds remain consistent.
+        if (northPoleIncluded) {
+            circlePoints.shift();
+            circlePoints.unshift({lat: 90, lon: circlePoints[0].lon});
+            circlePoints.push({lat: 90, lon: circlePoints[circlePoints.length - 1].lon});
+        }
+        if (southPoleIncluded) {
+            const minIndex = circlePoints.reduce(
+                (lowest, point, index) => point.lat < circlePoints[lowest].lat ? index : lowest,
+                0,
+            );
+            circlePoints.splice(minIndex + 1, 0, {lat: -90, lon: circlePoints[minIndex].lon});
+            circlePoints.splice(minIndex + 2, 0, {lat: -90, lon: circlePoints[minIndex + 2].lon});
         }
 
-        // South Pole case (for satellites in the southern hemisphere or whose cap covers the south)
-        if (d > (Math.PI / 2 + lat0)) {
-            // Find the index with the minimum latitude (the lowest point in our computed circle)
-            let minIndex = 0, minLat = Infinity;
-            for (let i = 0; i < circlePoints.length; i++) {
-                if (circlePoints[i].lat < minLat) {
-                    minLat = circlePoints[i].lat;
-                    minIndex = i;
-                }
-            }
-            // Insert the South Pole as an extra vertex immediately after the lowest point.
-            adjustedPoints = [
-                ...adjustedPoints.slice(0, minIndex + 1),
-                { lat: -90, lon: circlePoints[minIndex].lon },
-                { lat: -90, lon: circlePoints[minIndex + 1].lon },
-                ...adjustedPoints.slice(minIndex + 1),
-            ];
-        }
-
-        return adjustedPoints;
+        return circlePoints;
     } catch (error) {
         console.error("Error computing satellite coverage circle:", error);
         return [];
@@ -280,44 +286,42 @@ export function getSatellitePaths(tle, durationMinutes, stepMinutes = 1, noradId
         // Compute past points: from (now - durationMinutes) up to now (inclusive)
         for (let t = now.getTime() - durationMinutes * 60 * 1000; t <= now.getTime(); t += stepMs) {
             const time = new Date(t);
-            const { position } = satellite.propagate(satrec, time);
+            const pv = satellite.propagate(satrec, time);
 
             // Check for propagation errors (orbit decay, etc)
-            if (satrec.error) {
-                console.warn(`Satellite path propagation error at time ${time}: error code ${satrec.error}`);
+            if (!pv || !pv.position || satrec.error) {
+                const detail = !pv ? 'no propagation result' : (!pv.position ? 'no position' : `error code ${satrec.error}`);
+                console.warn(`Satellite path propagation error at time ${time}: ${detail}`);
                 break; // Stop calculating path if propagation fails
             }
-            if (position) {
-                const gmst = satellite.gstime(time);
-                const posGd = satellite.eciToGeodetic(position, gmst);
-                let lon = normalizeLongitude(satellite.degreesLong(posGd.longitude));
-                const lat = satellite.degreesLat(posGd.latitude);
-                // Validate coordinates before adding
-                if (isFinite(lat) && isFinite(lon)) {
-                    pastPoints.push({ lat, lon });
-                }
+            const gmst = satellite.gstime(time);
+            const posGd = satellite.eciToGeodetic(pv.position, gmst);
+            let lon = normalizeLongitude(satellite.degreesLong(posGd.longitude));
+            const lat = satellite.degreesLat(posGd.latitude);
+            // Validate coordinates before adding
+            if (isFinite(lat) && isFinite(lon)) {
+                pastPoints.push({ lat, lon });
             }
         }
 
         // Compute future points: from now up to (now + durationMinutes) (inclusive)
         for (let t = now.getTime(); t <= now.getTime() + durationMinutes * 60 * 1000; t += stepMs) {
             const time = new Date(t);
-            const { position } = satellite.propagate(satrec, time);
+            const pv = satellite.propagate(satrec, time);
 
             // Check for propagation errors (orbit decay, etc)
-            if (satrec.error) {
-                console.warn(`Satellite path propagation error at time ${time}: error code ${satrec.error}`);
+            if (!pv || !pv.position || satrec.error) {
+                const detail = !pv ? 'no propagation result' : (!pv.position ? 'no position' : `error code ${satrec.error}`);
+                console.warn(`Satellite path propagation error at time ${time}: ${detail}`);
                 break; // Stop calculating path if propagation fails
             }
-            if (position) {
-                const gmst = satellite.gstime(time);
-                const posGd = satellite.eciToGeodetic(position, gmst);
-                let lon = normalizeLongitude(satellite.degreesLong(posGd.longitude));
-                const lat = satellite.degreesLat(posGd.latitude);
-                // Validate coordinates before adding
-                if (isFinite(lat) && isFinite(lon)) {
-                    futurePoints.push({ lat, lon });
-                }
+            const gmst = satellite.gstime(time);
+            const posGd = satellite.eciToGeodetic(pv.position, gmst);
+            let lon = normalizeLongitude(satellite.degreesLong(posGd.longitude));
+            const lat = satellite.degreesLat(posGd.latitude);
+            // Validate coordinates before adding
+            if (isFinite(lat) && isFinite(lon)) {
+                futurePoints.push({ lat, lon });
             }
         }
 
@@ -328,9 +332,6 @@ export function getSatellitePaths(tle, durationMinutes, stepMinutes = 1, noradId
         return { past, future };
     } catch (error) {
         console.error("Error computing satellite paths:", error);
-        toast.error("Error computing satellite paths: " + error.message, {
-            autoClose: 5000,
-        });
         return { past: [], future: [] };
     }
 }
@@ -531,8 +532,11 @@ export function calculateSatelliteAzEl(tleLine1, tleLine2, groundStation, date =
 
         // Get satellite position and velocity in ECI coordinates
         const positionAndVelocity = satellite.propagate(satrec, date);
-        if (!positionAndVelocity.position || satrec.error) {
-            console.error(`Failed to propagate satellite position: ${!positionAndVelocity.position ? 'no position' : `error code ${satrec.error}`}`);
+        if (!positionAndVelocity || !positionAndVelocity.position || satrec.error) {
+            const detail = !positionAndVelocity
+                ? 'no propagation result'
+                : (!positionAndVelocity.position ? 'no position' : `error code ${satrec.error}`);
+            console.warn(`Failed to propagate satellite position: ${detail}`);
             return null;
         }
 
@@ -575,9 +579,6 @@ export function calculateSatelliteAzEl(tleLine1, tleLine2, groundStation, date =
 
     } catch (error) {
         console.error("Error calculating satellite azimuth and elevation:", error);
-        toast.error("Error calculating satellite tracking data: " + error.message, {
-            autoClose: 5000,
-        });
         return null;
     }
 }

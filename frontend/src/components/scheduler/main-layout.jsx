@@ -17,62 +17,124 @@
  *
  */
 
-import React from 'react';
-import { Box } from '@mui/material';
+import React, { useEffect } from 'react';
+import { Box, Stack } from '@mui/material';
+import { useDispatch, useSelector } from 'react-redux';
+import { useTranslation } from 'react-i18next';
+import { Link, Navigate, useParams } from 'react-router';
+import { AntTab, AntTabs } from '../common/common.jsx';
+import PageTabsLayout from '../common/page-tabs.jsx';
+import NotFoundPage from '../common/not-found-page.jsx';
+import { useSocket } from '../common/socket.jsx';
+import { fetchScheduledObservations } from './scheduler-slice.jsx';
 import ObservationsTable from './observations-table.jsx';
 import MonitoredSatellitesTable from './monitored-satellites-table.jsx';
-import ObservationFormDialog from './observation-form-dialog.jsx';
-import MonitoredSatelliteDialog from './monitored-satellite-dialog.jsx';
 import ObservationStatusBanner from './observation-status-banner.jsx';
+import ContinuousObservations from './continuous-observations.jsx';
 
 export default function ScheduledObservationsLayout() {
-    // Socket listeners for scheduler updates are now in useSocketEventHandlers hook
-    // This ensures updates are received even when not on the scheduler page
+    const dispatch = useDispatch();
+    const { socket } = useSocket();
+    const { t } = useTranslation('common');
+    // Startup preferences and retained resources do not mean reception is running.
+    const runningContinuousCount = useSelector((state) => (
+        (state.continuousObservations?.definitions || [])
+            .filter((observation) => observation.runtime?.status === 'running').length
+    ));
+    // The URL is the source of truth for direct links and browser history.
+    const { tab: activeTab } = useParams();
+    const validTab = ['monitored', 'observations', 'continuous'].includes(activeTab);
+
+    useEffect(() => {
+        // The upcoming banner needs observations before their table's tab is opened.
+        if (socket && validTab) dispatch(fetchScheduledObservations({ socket }));
+    }, [socket, dispatch, validTab]);
+
+    if (!activeTab) return <Navigate to="/scheduler/monitored" replace />;
+    if (!validTab) return <NotFoundPage />;
 
     return (
-        <Box
-            sx={{
-                height: '100%',
-                width: '100%',
-                boxSizing: 'border-box',
-                minWidth: 0,
-                display: 'flex',
-                flexDirection: 'column',
-                p: 2,
-                gap: 2,
-                overflow: 'auto',
-                position: 'relative',
-            }}
-        >
-            {/* Status Banner - Shows running or next observation */}
-            <ObservationStatusBanner />
-
-            <Box
-                sx={{
-                    display: 'grid',
-                    gap: 2,
-                    minHeight: 0,
-                    minWidth: 0,
-                    gridTemplateRows: {
-                        xs: 'auto minmax(0, 1fr)',
-                        lg: 'auto minmax(0, 1fr)',
+        <PageTabsLayout sx={{ width: '100%', minWidth: 0, bgcolor: 'transparent' }} tabs={
+            <AntTabs
+                value={activeTab}
+                variant="scrollable"
+                scrollButtons
+                allowScrollButtonsMobile
+                aria-label={t('scheduler', { ns: 'navigation' })}
+                sx={(theme) => ({
+                    backgroundColor: theme.palette.settingsTabs?.detailRow?.background || theme.palette.background.paper,
+                    borderColor: theme.palette.settingsTabs?.border || theme.palette.divider,
+                    '& .MuiTabs-indicator': { display: 'none' },
+                    '& .MuiTabs-scrollButtons.Mui-disabled': { opacity: 0.3 },
+                    '& .MuiTab-root.Mui-selected': {
+                        backgroundColor: theme.palette.settingsTabs?.detailRow?.selected || theme.palette.action.selected,
+                        color: theme.palette.text.primary,
                     },
-                    flex: 1,
-                }}
+                })}
             >
-                {/* Monitored Satellites - Top Section */}
-                <Box sx={{ minHeight: 0, minWidth: 0 }}>
-                    <MonitoredSatellitesTable />
-                </Box>
-
-                {/* Scheduled Observations - Bottom Section */}
-                <Box sx={{ minHeight: 0, minWidth: 0, overflow: 'auto' }}>
-                    <ObservationsTable />
-                </Box>
+                <AntTab
+                    value="monitored"
+                    component={Link}
+                    to="/scheduler/monitored"
+                    id="scheduler-tab-monitored"
+                    aria-controls="scheduler-panel-monitored"
+                    label={t('scheduler_tables.monitored.title')}
+                />
+                <AntTab
+                    value="observations"
+                    component={Link}
+                    to="/scheduler/observations"
+                    id="scheduler-tab-observations"
+                    aria-controls="scheduler-panel-observations"
+                    label={t('scheduler_tables.observations.title')}
+                />
+                <AntTab
+                    value="continuous"
+                    component={Link}
+                    to="/scheduler/continuous"
+                    id="scheduler-tab-continuous"
+                    aria-controls="scheduler-panel-continuous"
+                    label={`${t('continuous_observations.title')}${runningContinuousCount > 0 ? ` (${runningContinuousCount})` : ''}`}
+                />
+            </AntTabs>
+        }>
+            <Box
+                role="tabpanel"
+                id="scheduler-panel-monitored"
+                aria-labelledby="scheduler-tab-monitored"
+                hidden={activeTab !== 'monitored'}
+                sx={{ p: 2, minWidth: 0 }}
+            >
+                {activeTab === 'monitored' && (
+                    <Stack spacing={2}>
+                        <ObservationStatusBanner />
+                        <MonitoredSatellitesTable />
+                    </Stack>
+                )}
             </Box>
-
-            <ObservationFormDialog />
-            <MonitoredSatelliteDialog />
-        </Box>
+            <Box
+                role="tabpanel"
+                id="scheduler-panel-observations"
+                aria-labelledby="scheduler-tab-observations"
+                hidden={activeTab !== 'observations'}
+                sx={{ p: 2, minWidth: 0 }}
+            >
+                {activeTab === 'observations' && (
+                    <Stack spacing={2}>
+                        <ObservationStatusBanner />
+                        <ObservationsTable />
+                    </Stack>
+                )}
+            </Box>
+            <Box
+                role="tabpanel"
+                id="scheduler-panel-continuous"
+                aria-labelledby="scheduler-tab-continuous"
+                hidden={activeTab !== 'continuous'}
+                sx={{ p: 2, minWidth: 0 }}
+            >
+                {activeTab === 'continuous' && <ContinuousObservations />}
+            </Box>
+        </PageTabsLayout>
     );
 }

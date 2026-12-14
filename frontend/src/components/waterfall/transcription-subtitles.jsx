@@ -17,9 +17,10 @@
  *
  */
 
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { useSelector, useDispatch } from 'react-redux';
 import { Box, IconButton, Tooltip, Fade, ToggleButtonGroup, ToggleButton, Grid } from '@mui/material';
+import { darken } from '@mui/material/styles';
 import {
     clearTranscriptions,
     increaseFontSize,
@@ -37,6 +38,7 @@ import VolumeMuteIcon from '@mui/icons-material/VolumeMute';
 import ArrowForwardIcon from '@mui/icons-material/ArrowForward';
 import { useUserTimeSettings } from '../../hooks/useUserTimeSettings.jsx';
 import { formatTime } from '../../utils/date-time.js';
+import { useTranslation } from 'react-i18next';
 
 /**
  * Language code to emoji flag mapping
@@ -121,6 +123,11 @@ const getLanguageFlag = (languageCode) => {
     }
 };
 
+// Keep the overlay anchored at the horizontal centre and move it with a
+// compositor-friendly transform. Its vertical position is measured upward
+// from the viewport bottom to match the persisted position format.
+const overlayTransform = ({ x, y }) => `translate3d(calc(-50% + ${x}px), -${y}px, 0)`;
+
 /**
  * Single VFO Subtitle Component
  */
@@ -145,7 +152,12 @@ const VFOSubtitle = ({
     timezone,
     locale
 }) => {
+    const { t } = useTranslation('waterfall');
     const [lines, setLines] = useState([]);
+    const subtitleColor = darken(vfoColor || '#000000', 0.32);
+    const detectedLanguage = sourceLang === 'auto' ? transcription?.detectedLanguage : null;
+    const displayedSourceLanguage = detectedLanguage || sourceLang;
+    const displayedTranscriptionLanguage = detectedLanguage || transcription?.language;
 
     // Individual position state per VFO
     const [position, setPosition] = useState(() => {
@@ -165,13 +177,17 @@ const VFOSubtitle = ({
         }
     });
     const [isDragging, setIsDragging] = useState(false);
-    const dragStart = useRef({ x: 0, y: 0 });
     const containerRef = useRef(null);
+    const positionRef = useRef(position);
+    const dragRef = useRef(null);
+    const dragBoundsRef = useRef(null);
+    const animationFrameRef = useRef(null);
 
     // Track maximum width reached - never shrink once expanded
     const maxWidthRef = useRef(0);
     const contentRef = useRef(null);
     const scrollContainerRef = useRef(null);
+    const isAtBottomRef = useRef(true);
 
     useEffect(() => {
         if (!transcription || !transcription.segments || transcription.segments.length === 0) {
@@ -255,116 +271,147 @@ const VFOSubtitle = ({
         return () => clearInterval(interval);
     }, [lines.length]);
 
-    const latestLineId = lines.length > 0 ? lines[lines.length - 1].id : null;
-
-    // Keep the newest subtitle lines in view while preserving manual scroll position when reading history.
-    useEffect(() => {
-        const container = scrollContainerRef.current;
-        if (!container) return;
+    // Record the user's position before incoming text changes the scroll height.
+    const handleScroll = (event) => {
+        const container = event.currentTarget;
         const distanceFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
-        if (distanceFromBottom <= 48) {
+        isAtBottomRef.current = distanceFromBottom <= 2;
+    };
+
+    // Follow new text only while the user is at the bottom. Scrolling back down restores the lock.
+    useLayoutEffect(() => {
+        const container = scrollContainerRef.current;
+        if (container && isAtBottomRef.current) {
             container.scrollTop = container.scrollHeight;
         }
-    }, [latestLineId]);
+    }, [lines, maxLines, fontSizeMultiplier]);
 
-    // Constrain position to viewport boundaries
-    const constrainPosition = (newX, newY) => {
+    useEffect(() => {
+        positionRef.current = position;
+    }, [position]);
+
+    const getDragBounds = () => {
         const container = containerRef.current;
-        if (!container) return { x: newX, y: newY };
+        if (!container) return null;
 
         const rect = container.getBoundingClientRect();
         const viewportWidth = window.innerWidth;
         const viewportHeight = window.innerHeight;
 
-        // Calculate boundaries considering the container is centered
-        const maxX = (viewportWidth / 2) - 20;
-        const minX = -(viewportWidth / 2) + 20;
+        // Calculate boundaries considering centered positioning and actual overlay width.
+        // On mobile we keep a tighter margin so overlays can reach near the screen edges.
+        const horizontalMargin = viewportWidth <= 600 ? 6 : 20;
+        const halfWidth = rect.width / 2;
+        // If the overlay is wider than the available viewport space, lock horizontal dragging.
+        const maxHorizontalOffset = Math.max(0, (viewportWidth / 2) - halfWidth - horizontalMargin);
+        const maxX = maxHorizontalOffset;
+        const minX = -maxHorizontalOffset;
 
         // For Y: bottom positioning, so higher Y = further up
         const maxY = viewportHeight - rect.height - 20;
         const minY = 20;
 
+        return { minX, maxX, minY, maxY };
+    };
+
+    // The bounds are measured at drag start, so pointer movement never forces
+    // a layout read while the overlay is following the cursor.
+    const constrainPosition = (newX, newY, bounds = getDragBounds()) => {
+        if (!bounds) return { x: newX, y: newY };
+
+        const { minX, maxX, minY, maxY } = bounds;
         const constrainedX = Math.max(minX, Math.min(maxX, newX));
         const constrainedY = Math.max(minY, Math.min(maxY, newY));
 
         return { x: constrainedX, y: constrainedY };
     };
 
-    // Drag handlers for mouse
-    const handleMouseDown = (e) => {
-        if (e.target.closest('.subtitle-header')) {
-            setIsDragging(true);
-            dragStart.current = { x: e.clientX - position.x, y: e.clientY + position.y };
-            e.preventDefault();
+    const renderPendingPosition = () => {
+        animationFrameRef.current = null;
+        if (containerRef.current) {
+            containerRef.current.style.transform = overlayTransform(positionRef.current);
         }
     };
 
-    const handleMouseMove = (e) => {
-        if (isDragging) {
-            const newX = e.clientX - dragStart.current.x;
-            const newY = dragStart.current.y - e.clientY;
-            const constrained = constrainPosition(newX, newY);
-            setPosition(constrained);
+    const schedulePositionRender = (nextPosition) => {
+        positionRef.current = nextPosition;
+        if (animationFrameRef.current === null) {
+            animationFrameRef.current = requestAnimationFrame(renderPendingPosition);
         }
     };
 
-    const handleMouseUp = () => {
-        if (isDragging) {
-            setIsDragging(false);
-            localStorage.setItem(`transcription_overlay_position_vfo${vfoNumber}`, JSON.stringify(position));
+    const flushPositionRender = () => {
+        if (animationFrameRef.current !== null) {
+            cancelAnimationFrame(animationFrameRef.current);
+            animationFrameRef.current = null;
         }
+        renderPendingPosition();
     };
 
-    // Drag handlers for touch
-    const handleTouchStart = (e) => {
-        if (e.target.closest('.subtitle-header')) {
-            const touch = e.touches[0];
-            setIsDragging(true);
-            dragStart.current = { x: touch.clientX - position.x, y: touch.clientY + position.y };
-            e.preventDefault();
+    // Pointer capture keeps mouse, touch, and pen drags on the header without
+    // repeatedly installing document listeners as the position changes.
+    const handlePointerDown = (event) => {
+        if (event.button !== 0 || event.target.closest('button, [role="button"]')) {
+            return;
         }
+
+        const currentPosition = positionRef.current;
+        dragBoundsRef.current = getDragBounds();
+        dragRef.current = {
+            pointerId: event.pointerId,
+            startClientX: event.clientX,
+            startClientY: event.clientY,
+            startPosition: currentPosition,
+        };
+        event.currentTarget.setPointerCapture(event.pointerId);
+        setIsDragging(true);
+        event.preventDefault();
     };
 
-    const handleTouchMove = (e) => {
-        if (isDragging && e.touches.length > 0) {
-            const touch = e.touches[0];
-            const newX = touch.clientX - dragStart.current.x;
-            const newY = dragStart.current.y - touch.clientY;
-            const constrained = constrainPosition(newX, newY);
-            setPosition(constrained);
-            e.preventDefault();
-        }
+    const handlePointerMove = (event) => {
+        const drag = dragRef.current;
+        if (!drag || drag.pointerId !== event.pointerId) return;
+
+        const constrained = constrainPosition(
+            drag.startPosition.x + event.clientX - drag.startClientX,
+            drag.startPosition.y - (event.clientY - drag.startClientY),
+            dragBoundsRef.current,
+        );
+        schedulePositionRender(constrained);
     };
 
-    const handleTouchEnd = () => {
-        if (isDragging) {
-            setIsDragging(false);
-            localStorage.setItem(`transcription_overlay_position_vfo${vfoNumber}`, JSON.stringify(position));
+    const finishDrag = (event) => {
+        const drag = dragRef.current;
+        if (!drag || (event?.pointerId !== undefined && drag.pointerId !== event.pointerId)) {
+            return;
         }
+
+        flushPositionRender();
+        dragRef.current = null;
+        dragBoundsRef.current = null;
+        setIsDragging(false);
+        setPosition(positionRef.current);
+        localStorage.setItem(
+            `transcription_overlay_position_vfo${vfoNumber}`,
+            JSON.stringify(positionRef.current),
+        );
     };
 
-    // Add event listeners
     useEffect(() => {
-        if (isDragging) {
-            document.addEventListener('mousemove', handleMouseMove);
-            document.addEventListener('mouseup', handleMouseUp);
-            document.addEventListener('touchmove', handleTouchMove, { passive: false });
-            document.addEventListener('touchend', handleTouchEnd);
-
-            return () => {
-                document.removeEventListener('mousemove', handleMouseMove);
-                document.removeEventListener('mouseup', handleMouseUp);
-                document.removeEventListener('touchmove', handleTouchMove);
-                document.removeEventListener('touchend', handleTouchEnd);
-            };
-        }
-    }, [isDragging, position]);
+        return () => {
+            if (animationFrameRef.current !== null) {
+                cancelAnimationFrame(animationFrameRef.current);
+            }
+        };
+    }, []);
 
     // Ensure position is within bounds on mount and window resize
     useEffect(() => {
         const checkBounds = () => {
-            const constrained = constrainPosition(position.x, position.y);
-            if (constrained.x !== position.x || constrained.y !== position.y) {
+            const currentPosition = positionRef.current;
+            const constrained = constrainPosition(currentPosition.x, currentPosition.y);
+            if (constrained.x !== currentPosition.x || constrained.y !== currentPosition.y) {
+                positionRef.current = constrained;
                 setPosition(constrained);
                 localStorage.setItem(`transcription_overlay_position_vfo${vfoNumber}`, JSON.stringify(constrained));
             }
@@ -383,17 +430,18 @@ const VFOSubtitle = ({
         <Fade in={true} timeout={300}>
             <Box
                 ref={containerRef}
-                onMouseDown={handleMouseDown}
-                onTouchStart={handleTouchStart}
                 sx={{
                     position: 'fixed',
-                    bottom: `${position.y}px`,
+                    bottom: 0,
                     left: '50%',
-                    transform: `translate(calc(-50% + ${position.x}px), 0)`,
+                    transform: overlayTransform(position),
+                    width: { xs: 'calc(100vw - 12px)', sm: 'auto' },
+                    maxWidth: { xs: 'calc(100vw - 12px)', sm: 'none' },
                     zIndex: 1000,
                     pointerEvents: 'auto',
                     cursor: isDragging ? 'grabbing' : 'default',
                     userSelect: 'none',
+                    willChange: isDragging ? 'transform' : 'auto',
                 }}
             >
                 {/* Subtitle box - split into header and body */}
@@ -410,14 +458,21 @@ const VFOSubtitle = ({
                     {/* Header with VFO color background */}
                     <Box
                         className="subtitle-header"
+                        onPointerDown={handlePointerDown}
+                        onPointerMove={handlePointerMove}
+                        onPointerUp={finishDrag}
+                        onPointerCancel={finishDrag}
+                        onLostPointerCapture={finishDrag}
                         sx={{
-                            backgroundColor: `${vfoColor}80`,
+                            backgroundColor: subtitleColor,
                             padding: { xs: '4px 6px', sm: '6px 10px' },
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'space-between',
                             gap: 2,
                             cursor: 'grab',
+                            // Claim touch gestures before the browser starts scrolling the page.
+                            touchAction: 'none',
                             '&:active': {
                                 cursor: 'grabbing',
                             },
@@ -455,7 +510,7 @@ const VFOSubtitle = ({
                                 <>
                                     {/* Source Language */}
                                     <span style={{ fontSize: '1rem', lineHeight: 1 }}>
-                                        {getLanguageFlag(sourceLang)}
+                                        {getLanguageFlag(displayedSourceLanguage)}
                                     </span>
                                     <span style={{
                                         fontSize: '0.6rem',
@@ -463,7 +518,7 @@ const VFOSubtitle = ({
                                         fontWeight: 400,
                                         textTransform: 'uppercase'
                                     }}>
-                                        {sourceLang === 'auto' ? 'AUTO' : sourceLang}
+                                        {displayedSourceLanguage === 'auto' ? 'AUTO' : displayedSourceLanguage}
                                     </span>
 
                                     {/* Arrow */}
@@ -484,10 +539,10 @@ const VFOSubtitle = ({
                                 </>
                             ) : (
                                 // No translation: show detected language
-                                transcription.language && transcription.language !== 'auto' && transcription.language !== 'unknown' && (
+                                displayedTranscriptionLanguage && displayedTranscriptionLanguage !== 'auto' && displayedTranscriptionLanguage !== 'unknown' && (
                                     <>
                                         <span style={{ fontSize: '1rem', lineHeight: 1 }}>
-                                            {getLanguageFlag(transcription.language)}
+                                            {getLanguageFlag(displayedTranscriptionLanguage)}
                                         </span>
                                         <span style={{
                                             fontSize: '0.6rem',
@@ -495,7 +550,7 @@ const VFOSubtitle = ({
                                             fontWeight: 400,
                                             textTransform: 'uppercase'
                                         }}>
-                                            {transcription.language}
+                                            {displayedTranscriptionLanguage}
                                         </span>
                                     </>
                                 )
@@ -548,7 +603,7 @@ const VFOSubtitle = ({
                             </ToggleButtonGroup>
 
                             {/* Font size controls */}
-                            <Tooltip title="Decrease font size">
+                            <Tooltip title={t('transcription_subtitles.decrease_font_size', { defaultValue: 'Decrease font size' })}>
                                 <IconButton
                                     size="small"
                                     onClick={onDecreaseFontSize}
@@ -561,7 +616,7 @@ const VFOSubtitle = ({
                                     <TextDecreaseIcon fontSize="small" />
                                 </IconButton>
                             </Tooltip>
-                            <Tooltip title="Increase font size">
+                            <Tooltip title={t('transcription_subtitles.increase_font_size', { defaultValue: 'Increase font size' })}>
                                 <IconButton
                                     size="small"
                                     onClick={onIncreaseFontSize}
@@ -576,7 +631,7 @@ const VFOSubtitle = ({
                             </Tooltip>
 
                             {/* Clear button - rightmost */}
-                            <Tooltip title="Clear subtitles">
+                            <Tooltip title={t('transcription_subtitles.clear_subtitles', { defaultValue: 'Clear subtitles' })}>
                                 <IconButton
                                     size="small"
                                     onClick={() => onClear(vfoNumber)}
@@ -596,10 +651,10 @@ const VFOSubtitle = ({
                     <Box
                         ref={contentRef}
                         sx={{
-                            backgroundColor: 'rgba(0, 0, 0, 0.85)',
+                            backgroundColor: '#000000',
                             padding: { xs: '8px 12px', sm: '10px 16px' },
                             textAlign: textAlignment,
-                            border: `1px solid ${vfoColor}60`,
+                            border: `1px solid ${subtitleColor}`,
                             borderTop: 'none',
                             borderBottomLeftRadius: '8px',
                             borderBottomRightRadius: '8px',
@@ -608,6 +663,8 @@ const VFOSubtitle = ({
                     >
                         <Box
                             ref={scrollContainerRef}
+                            onScroll={handleScroll}
+                            data-testid={`transcription-scroll-vfo${vfoNumber}`}
                             sx={{
                                 maxHeight: `calc(${maxLines} * 1.5em)`,
                                 overflowY: 'auto',
@@ -766,9 +823,11 @@ const TranscriptionSubtitles = ({ maxLines = 4, maxWordsPerLine = 20, historyLim
         <>
             {activeVFOs.map(({ vfoNumber, transcription }) => {
                 const vfoMarker = vfoMarkers[vfoNumber]; // vfoMarkers is an object with keys 1, 2, 3, 4
-                const translateTo = vfoMarker?.transcriptionTranslateTo || 'none';
-                const sourceLang = vfoMarker?.transcriptionLanguage || 'auto';
                 const provider = vfoMarker?.transcriptionProvider || 'gemini';
+                const translateTo = provider !== 'gemini' && vfoMarker?.transcriptionTranslationBackend === 'none'
+                    ? 'none'
+                    : (vfoMarker?.transcriptionTranslateTo || 'none');
+                const sourceLang = vfoMarker?.transcriptionLanguage || 'auto';
 
                 return (
                             <React.Fragment key={vfoNumber}>

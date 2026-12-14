@@ -2,7 +2,7 @@ export const DEFAULT_ROTATOR = {
     id: null,
     name: "",
     host: "localhost",
-    port: 4532,
+    port: 4533,
     minaz: 0,
     maxaz: 360,
     azimuth_mode: "0_360",
@@ -12,6 +12,8 @@ export const DEFAULT_ROTATOR = {
     parkel: null,
     aztolerance: 2.0,
     eltolerance: 2.0,
+    tracking_lead_seconds: 2.0,
+    stop_supported: true,
 };
 
 export function isEmptyRotatorValue(value) {
@@ -23,6 +25,20 @@ export function toOptionalNumber(value) {
         return null;
     }
     return Number(value);
+}
+
+export function applyAzimuthModeDefaults(formValues, azimuthMode) {
+    const modeDefaults = {
+        "0_360": { minaz: 0, maxaz: 360 },
+        "-180_180": { minaz: -180, maxaz: 180 },
+        "0_450": { minaz: 0, maxaz: 450 },
+    };
+
+    return {
+        ...formValues,
+        ...(modeDefaults[azimuthMode] || {}),
+        azimuth_mode: azimuthMode,
+    };
 }
 
 export function prepareRotatorPayload(formValues) {
@@ -37,6 +53,8 @@ export function prepareRotatorPayload(formValues) {
         parkel: toOptionalNumber(formValues.parkel),
         aztolerance: Number(formValues.aztolerance),
         eltolerance: Number(formValues.eltolerance),
+        tracking_lead_seconds: Number(formValues.tracking_lead_seconds),
+        stop_supported: formValues.stop_supported ?? true,
     };
 }
 
@@ -65,7 +83,7 @@ export function validateRotatorForm(formValues, t) {
         validationErrors.minaz = t("rotator.validation.min_az_lte_max_az");
         validationErrors.maxaz = t("rotator.validation.min_az_lte_max_az");
     }
-    if (!["0_360", "-180_180"].includes(formValues.azimuth_mode ?? "0_360")) {
+    if (!["0_360", "-180_180", "0_450"].includes(formValues.azimuth_mode ?? "0_360")) {
         validationErrors.azimuth_mode = t("rotator.validation.invalid_azimuth_mode");
     }
     if (isEmptyRotatorValue(formValues.minel)) {
@@ -107,6 +125,15 @@ export function validateRotatorForm(formValues, t) {
         validationErrors.eltolerance = t("shared.must_be_number");
     } else if (Number(formValues.eltolerance) < 0) {
         validationErrors.eltolerance = t("shared.must_be_gte_zero");
+    }
+    if (isEmptyRotatorValue(formValues.tracking_lead_seconds)) {
+        validationErrors.tracking_lead_seconds = t("shared.required");
+    } else if (Number.isNaN(Number(formValues.tracking_lead_seconds))) {
+        validationErrors.tracking_lead_seconds = t("shared.must_be_number");
+    } else if (Number(formValues.tracking_lead_seconds) < 0 || Number(formValues.tracking_lead_seconds) > 10) {
+        validationErrors.tracking_lead_seconds = t("hardware:rotator.validation.tracking_lead_range", {
+            defaultValue: "Tracking lead must be between 0 and 10 seconds",
+        });
     }
     return validationErrors;
 }

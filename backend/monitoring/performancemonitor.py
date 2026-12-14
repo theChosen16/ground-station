@@ -15,10 +15,13 @@
 
 
 import logging
+import multiprocessing
 import queue
 import threading
 import time
+from pathlib import Path
 
+from monitoring.timing import bind_enabled_event
 from server import runtimestate
 from session.socketregistry import SESSIONS
 from tracker.messages import tracker_stats
@@ -59,6 +62,10 @@ class PerformanceMonitor(threading.Thread):
         self.running = True
         self.monitoring_enabled = False  # Start disabled, enabled on client request
         self.monitoring_lock = threading.Lock()
+        # This event is also passed to the FFT child process. Timing instrumentation
+        # remains dormant until the existing performance dialog requests metrics.
+        self.timing_enabled_event = multiprocessing.Event()
+        bind_enabled_event(self.timing_enabled_event)
         self.metrics_queue: queue.Queue = queue.Queue(maxsize=10)  # Output to UI
         self.previous_snapshots = {}  # For calculating rates
         self.last_collection_time = time.time()
@@ -69,12 +76,14 @@ class PerformanceMonitor(threading.Thread):
         """Enable active monitoring when client requests it."""
         with self.monitoring_lock:
             self.monitoring_enabled = True
+            self.timing_enabled_event.set()
             logger.info("Performance monitoring enabled")
 
     def disable_monitoring(self):
         """Disable active monitoring to reduce overhead when not in use."""
         with self.monitoring_lock:
             self.monitoring_enabled = False
+            self.timing_enabled_event.clear()
             logger.info("Performance monitoring disabled")
 
     def run(self):
@@ -390,6 +399,7 @@ class PerformanceMonitor(threading.Thread):
             "source_queue_maxsize": source_queue_maxsize,
             "subscriber_count": subscriber_count,
             "stats": stats_snapshot,
+            "timing": broadcaster.timing.snapshot() if hasattr(broadcaster, "timing") else None,
             "rates": {
                 "messages_in_per_sec": messages_in_rate,
                 "messages_broadcast_per_sec": messages_broadcast_rate,
@@ -740,6 +750,11 @@ class PerformanceMonitor(threading.Thread):
                     "output_queue_maxsize": output_queue_maxsize,
                     "is_alive": demod_instance.is_alive(),
                     "stats": stats_snapshot,
+                    "timing": (
+                        demod_instance.timing.snapshot()
+                        if hasattr(demod_instance, "timing")
+                        else None
+                    ),
                     "rates": {
                         "iq_chunks_in_per_sec": iq_chunks_in_rate,
                         "iq_samples_in_per_sec": iq_samples_in_rate,
@@ -827,6 +842,9 @@ class PerformanceMonitor(threading.Thread):
                 "type": type(recorder_instance).__name__,
                 "session_id": session_id,
                 "recorder_id": key,
+                # Names the recording in the performance dialog's loss alert.
+                "recording_name": Path(getattr(recorder_instance, "recording_path", "")).name
+                or None,
                 "input_queue_size": input_queue_size,
                 "input_queue_maxsize": input_queue_maxsize,
                 "is_alive": recorder_instance.is_alive(),
@@ -969,9 +987,11 @@ class PerformanceMonitor(threading.Thread):
                         # Lock access failed (expected for multiprocessing), use empty stats
                         stats_snapshot = {}
 
-                # Skip if still no stats available
-                if not stats_snapshot:
-                    continue
+                # Process-based decoders initialize their stats inside the child
+                # process. Keep the decoder visible in the topology during that
+                # startup window (or if its first stats message is delayed).
+                # The node can still report queue depth and process health, and
+                # its counters will populate as soon as a stats update arrives.
 
                 # Get queue sizes - handle both audio_queue (SSTV, Morse) and iq_queue (BPSK, FSK family)
                 input_queue_size = 0
@@ -1048,16 +1068,22 @@ class PerformanceMonitor(threading.Thread):
                 decoder_type = type(decoder_instance).__name__
                 decoder_name = vfo_num  # Using vfo_num as decoder name based on the key structure
 
-                # Check if this is an IQ-based decoder by type name (not attribute check)
-                # IQ-based: BPSK, FSK, GFSK, GMSK, SSTVDecoder (with integrated FM demod)
-                # Audio-based: AFSK, Morse
-                is_iq_decoder = decoder_type in [
-                    "BPSKDecoder",
-                    "FSKDecoder",
-                    "GFSKDecoder",
-                    "GMSKDecoder",
-                    "SSTVDecoder",
-                ]
+                # The manager resolves input capabilities when subscribing the
+                # decoder. Use that same decision for topology and throughput;
+                # older entries without the flag retain their type-name fallback.
+                is_iq_decoder = decoder_entry.get(
+                    "needs_raw_iq",
+                    decoder_type
+                    in [
+                        "APRSDecoder",
+                        "BPSKDecoder",
+                        "FSKDecoder",
+                        "GFSKDecoder",
+                        "GMSKDecoder",
+                        "SSTVDecoder",
+                        "GNSSSdrDecoder",
+                    ],
+                )
 
                 if is_iq_decoder:
                     # IQ-based decoder receives from IQ broadcaster
@@ -1189,6 +1215,8 @@ class PerformanceMonitor(threading.Thread):
                         "audio_chunks_in": 0,
                         "audio_samples_in": 0,
                         "messages_emitted": 0,
+                        "pending_emits": 0,
+                        "emit_errors": 0,
                         "last_activity": None,
                     },
                 )
@@ -1231,6 +1259,11 @@ class PerformanceMonitor(threading.Thread):
                     "input_queue_size": input_queue_size,  # Shared queue
                     "is_alive": audio_consumer.is_alive(),
                     "stats": session_stats,
+                    "timing": (
+                        audio_consumer.timing.snapshot()
+                        if hasattr(audio_consumer, "timing")
+                        else None
+                    ),
                     "rates": {
                         "audio_chunks_in_per_sec": audio_chunks_in_rate,
                         "audio_samples_in_per_sec": audio_samples_in_rate,
@@ -1266,7 +1299,7 @@ class PerformanceMonitor(threading.Thread):
                     real_ip = x_forwarded
                 # Try X-Real-IP header
                 elif environ.get("HTTP_X_REAL_IP"):
-                    real_ip = environ.get("HTTP_X_REAL_IP")
+                    real_ip = str(environ["HTTP_X_REAL_IP"])
                 # Try ASGI scope client tuple (ASGI-specific)
                 elif "asgi.scope" in environ and "client" in environ["asgi.scope"]:
                     client = environ["asgi.scope"]["client"]
@@ -1274,7 +1307,7 @@ class PerformanceMonitor(threading.Thread):
                         real_ip = client[0]
                 # Fallback to REMOTE_ADDR
                 elif environ.get("REMOTE_ADDR"):
-                    real_ip = environ.get("REMOTE_ADDR")
+                    real_ip = str(environ["REMOTE_ADDR"])
 
                 sessions[sid] = {
                     "type": "Browser",
@@ -1303,8 +1336,10 @@ class PerformanceMonitor(threading.Thread):
         trackers = {}
 
         try:
-            for tracker_id, stats_data in tracker_stats.items():
-                if not stats_data:
+            supervisor = get_tracker_supervisor()
+            # The async message handler updates this cache while this thread polls it.
+            for tracker_id, stats_data in list(tracker_stats.items()):
+                if not stats_data or not supervisor.is_alive(tracker_id):
                     continue
 
                 # Calculate rates from previous snapshot
@@ -1353,8 +1388,17 @@ class PerformanceMonitor(threading.Thread):
                         "tracking_cycles_per_sec": tracking_cycles_rate,
                     },
                     "connections": connections,
-                    "is_alive": get_tracker_supervisor().is_alive(tracker_id),
+                    "is_alive": True,
                 }
+
+            # The message handler may already have removed a retired worker's stats.
+            # Drop its rate history too so completed observations do not accumulate.
+            for prev_key in list(self.previous_snapshots):
+                if (
+                    prev_key.startswith("tracker_")
+                    and prev_key.removeprefix("tracker_") not in trackers
+                ):
+                    self.previous_snapshots.pop(prev_key, None)
 
         except Exception as e:
             logger.error(f"Could not poll trackers: {e}")
@@ -1444,6 +1488,7 @@ class PerformanceMonitor(threading.Thread):
                     "transcription_id": key,
                     "language": consumer_entry.get("language", "auto"),
                     "translate_to": consumer_entry.get("translate_to", "none"),
+                    "translation_backend": consumer_entry.get("translation_backend", "google"),
                     "input_queue_size": input_queue_size,
                     "input_queue_maxsize": input_queue_maxsize,
                     "is_alive": consumer_instance.is_alive(),

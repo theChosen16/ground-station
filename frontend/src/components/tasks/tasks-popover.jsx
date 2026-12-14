@@ -21,11 +21,15 @@ import * as React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useSelector, useDispatch } from "react-redux";
 import { useSocket } from "../common/socket.jsx";
+import { betterDateTimes } from "../common/common.jsx";
 import { useTranslation } from 'react-i18next';
+import CapsButton from '../common/capsbutton.jsx';
 import { removeTask, stopBackgroundTask } from './tasks-slice.jsx';
 import {
+    Badge,
     Box,
     CircularProgress,
+    Divider,
     IconButton,
     Popover,
     Typography,
@@ -41,10 +45,9 @@ import {
 import PendingActionsIcon from '@mui/icons-material/PendingActions';
 import StopIcon from '@mui/icons-material/Stop';
 import CheckCircleIcon from '@mui/icons-material/CheckCircle';
-import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutline';
 import ErrorIcon from '@mui/icons-material/Error';
-import ErrorOutlineIcon from '@mui/icons-material/ErrorOutline';
 import CancelIcon from '@mui/icons-material/Cancel';
+import ClearAllIcon from '@mui/icons-material/ClearAll';
 import PlayDisabledIcon from '@mui/icons-material/PlayDisabled';
 
 // Terminal output component with auto-scroll
@@ -187,7 +190,7 @@ const parseAnsiColors = (text) => {
 };
 
 const BackgroundTasksPopover = () => {
-    const { t } = useTranslation('dashboard');
+    const { t, i18n } = useTranslation('dashboard');
     const { socket } = useSocket();
     const dispatch = useDispatch();
     const buttonRef = useRef(null);
@@ -199,6 +202,11 @@ const BackgroundTasksPopover = () => {
 
     // Get tasks from Redux store
     const { tasks, runningTaskIds, completedTaskIds } = useSelector(state => state.backgroundTasks);
+    const taskCount = runningTaskIds.length + completedTaskIds.length;
+    const timezone = useSelector((state) => {
+        const timezonePreference = state.preferences?.preferences?.find((preference) => preference.name === 'timezone');
+        return timezonePreference?.value || 'UTC';
+    });
 
     // Check if there are any failed or stopped tasks
     const hasFailedTasks = completedTaskIds.some(taskId => {
@@ -332,19 +340,6 @@ const BackgroundTasksPopover = () => {
         return 'text.secondary';
     };
 
-    const renderStatusIcon = () => {
-        if (hasFailedTasks) {
-            return <ErrorOutlineIcon />;
-        }
-        if (runningTaskIds.length > 0) {
-            return <PendingActionsIcon />;
-        }
-        if (completedTaskIds.length > 0) {
-            return <CheckCircleOutlineIcon />;
-        }
-        return <PendingActionsIcon />;
-    };
-
     const getTooltip = () => {
         if (!connected) return t('tasks_popover.socket_disconnected', 'Socket Disconnected');
         const runningCount = runningTaskIds.length;
@@ -381,13 +376,13 @@ const BackgroundTasksPopover = () => {
     const getStatusChip = (status) => {
         switch (status) {
             case 'running':
-                return <Chip label="Running" size="small" color="info" icon={<PendingActionsIcon />} />;
+                return <Chip label={t('tasks_popover.running', { defaultValue: 'Running' })} size="small" color="info" icon={<PendingActionsIcon />} />;
             case 'completed':
-                return <Chip label="Completed" size="small" color="success" icon={<CheckCircleIcon />} />;
+                return <Chip label={t('tasks_popover.completed', { defaultValue: 'Completed' })} size="small" color="success" icon={<CheckCircleIcon />} />;
             case 'failed':
-                return <Chip label="Failed" size="small" color="error" icon={<ErrorIcon />} />;
+                return <Chip label={t('tasks_popover.failed', { defaultValue: 'Failed' })} size="small" color="error" icon={<ErrorIcon />} />;
             case 'stopped':
-                return <Chip label="Stopped" size="small" color="warning" icon={<CancelIcon />} />;
+                return <Chip label={t('tasks_popover.stopped', { defaultValue: 'Stopped' })} size="small" color="warning" icon={<CancelIcon />} />;
             default:
                 return <Chip label={status} size="small" />;
         }
@@ -413,9 +408,17 @@ const BackgroundTasksPopover = () => {
         if (!task) return null;
 
         const isRunning = task.status === 'running';
-        // Convert start_time from seconds (Python) to milliseconds (JavaScript)
-        const startTimeMs = task.start_time * 1000;
-        const endTimeMs = task.end_time ? task.end_time * 1000 : null;
+        // Backend timestamps use epoch seconds. Accept milliseconds as well so task rows
+        // created by older frontend state remain safe during hot reloads.
+        const toEpochMilliseconds = (timestamp) => {
+            const numericTimestamp = Number(timestamp);
+            if (!Number.isFinite(numericTimestamp) || numericTimestamp <= 0) return null;
+            return numericTimestamp < 1_000_000_000_000
+                ? numericTimestamp * 1000
+                : numericTimestamp;
+        };
+        const startTimeMs = toEpochMilliseconds(task.start_time);
+        const endTimeMs = toEpochMilliseconds(task.end_time);
 
         const duration = endTimeMs
             ? (task.duration ? task.duration * 1000 : endTimeMs - startTimeMs)
@@ -427,19 +430,32 @@ const BackgroundTasksPopover = () => {
             : taskCommandLine;
         const isOutputExpanded = expandedOutputs[taskId] ?? false;
         const isExpanded = isRunning || expandedTasks[taskId];
+        const statusAccent = {
+            running: 'info.main',
+            completed: 'success.main',
+            failed: 'error.main',
+            stopped: 'warning.main',
+        }[task.status] || 'divider';
 
         return (
             <ListItem
                 key={taskId}
                 sx={{
                     px: 1,
-                    py: 1,
-                    bgcolor: (theme) => (theme.palette.mode === 'dark' ? 'rgba(255, 255, 255, 0.1)' : 'rgba(0, 0, 0, 0.1)'),
+                    py: 0.9,
+                    border: '1px solid',
+                    borderColor: 'divider',
+                    borderLeft: '3px solid',
+                    borderLeftColor: statusAccent,
                     borderRadius: 1,
                     mb: 1,
+                    backgroundColor: 'action.hover',
+                    '&:last-child': {
+                        mb: 0,
+                    },
                 }}
             >
-                <Stack direction="column" spacing={1} sx={{ width: '100%' }}>
+                <Stack direction="column" spacing={0.8} sx={{ width: '100%' }}>
                     <Stack
                         direction="row"
                         justifyContent="space-between"
@@ -466,6 +482,13 @@ const BackgroundTasksPopover = () => {
                         </Box>
                     </Stack>
 
+                    {!isRunning && endTimeMs && (
+                        <Typography variant="caption" color="text.secondary">
+                            {t('tasks_popover.finished', 'Finished')}{' '}
+                            {betterDateTimes(endTimeMs, timezone, i18n.language)}
+                        </Typography>
+                    )}
+
                     {isExpanded && (
                         <Typography
                             variant="caption"
@@ -483,8 +506,8 @@ const BackgroundTasksPopover = () => {
                             {task.progress !== undefined && task.progress !== null ? (
                                 <Box>
                                     <LinearProgress variant="determinate" value={task.progress} sx={{ height: 6, borderRadius: 999 }} />
-                                    <Typography variant="caption" color="text.secondary" sx={{ mt: 0.5, display: 'block' }}>
-                                        Progress: {Math.round(task.progress)}%
+                                    <Typography variant="caption" color="text.secondary" sx={{ mt: 0.35, display: 'block' }}>
+                                        {Math.round(task.progress)}{t('tasks_popover.complete', { defaultValue: '% complete' })}
                                     </Typography>
                                 </Box>
                             ) : (
@@ -492,24 +515,24 @@ const BackgroundTasksPopover = () => {
                             )}
                             <Stack direction="row" justifyContent="space-between" alignItems="center">
                                 <Typography variant="caption" color="text.secondary">
-                                    Duration: {formatDuration(duration)}
+                                    {t('tasks_popover.duration', { defaultValue: 'Duration:' })} {formatDuration(duration)}
                                 </Typography>
-                                <Button
+                                <CapsButton
                                     size="small"
                                     color="error"
                                     variant="outlined"
                                     startIcon={<StopIcon />}
                                     onClick={() => handleStopTask(taskId)}
                                 >
-                                    Stop
-                                </Button>
+                                    {t('tasks_popover.stop', { defaultValue: 'Stop' })}
+                                </CapsButton>
                             </Stack>
                         </>
                     )}
 
                     {!isRunning && isExpanded && (
                         <Typography variant="caption" color="text.secondary">
-                            Duration: {formatDuration(duration)}
+                            {t('tasks_popover.duration', { defaultValue: 'Duration:' })} {formatDuration(duration)}
                             {task.return_code !== null && ` | Exit code: ${task.return_code}`}
                         </Typography>
                     )}
@@ -573,28 +596,27 @@ const BackgroundTasksPopover = () => {
                             }}
                         />
                     )}
-                    {renderStatusIcon()}
-                    {runningTaskIds.length > 0 && (
-                        <Box
-                            sx={{
-                                position: 'absolute',
-                                top: 4,
-                                right: 4,
-                                bgcolor: hasFailedTasks ? 'error.main' : 'info.main',
-                                borderRadius: '50%',
-                                width: 12,
-                                height: 12,
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                fontSize: '0.6rem',
-                                color: 'white',
-                                fontWeight: 'bold',
-                            }}
-                        >
-                            {runningTaskIds.length}
-                        </Box>
-                    )}
+                    <Badge
+                        badgeContent={taskCount}
+                        invisible={!connected || taskCount === 0}
+                        max={99}
+                        anchorOrigin={{ vertical: 'top', horizontal: 'right' }}
+                        sx={{
+                            '& .MuiBadge-badge': {
+                                minWidth: 14,
+                                height: 14,
+                                px: 0.4,
+                                bgcolor: 'background.paper',
+                                color: 'text.secondary',
+                                border: '1px solid',
+                                borderColor: 'divider',
+                                fontSize: '0.55rem',
+                                fontWeight: 700,
+                            },
+                        }}
+                    >
+                        <PendingActionsIcon />
+                    </Badge>
                 </IconButton>
             </Tooltip>
 
@@ -612,12 +634,12 @@ const BackgroundTasksPopover = () => {
                 }}
                 PaperProps={{
                     sx: (theme) => ({
-                        borderRadius: 0,
+                        mt: 0.5,
+                        borderRadius: 1.25,
                         border: '1px solid',
                         borderColor: 'divider',
-                        boxShadow: '0 12px 40px rgba(0, 0, 0, 0.15)',
                         overflow: 'hidden',
-                        backgroundColor: 'background.default',
+                        backgroundColor: 'background.paper',
                         width: { xs: 420, sm: 440, md: 460 },
                         maxWidth: '90vw',
                         [theme.breakpoints.down('sm')]: {
@@ -636,44 +658,55 @@ const BackgroundTasksPopover = () => {
                             display: 'flex',
                             justifyContent: 'space-between',
                             alignItems: 'center',
-                            pt: 0.5,
-                            pl: 1,
-                            pr: 0.5,
-                            pb: 0.5,
+                            px: 1.25,
+                            py: 0.75,
                         }}
                     >
-                        <Typography variant="caption" color="text.secondary">
-                            {getSummaryText()}
-                        </Typography>
-                        <Button
-                            size="small"
-                            onClick={handleClearCompleted}
-                            variant="text"
-                            sx={{ color: 'text.secondary', textTransform: 'none' }}
-                            disabled={completedTaskIds.length === 0}
-                        >
-                            {t('tasks_popover.clear_completed', 'Clear Completed')}
-                        </Button>
+                        <Stack direction="row" alignItems="baseline" spacing={0.5}>
+                            <Typography variant="subtitle2" sx={{ fontWeight: 700, lineHeight: 1.2 }}>
+                                {t('tasks_popover.title', 'Background tasks')}
+                            </Typography>
+                            <Typography variant="caption" color="text.secondary">
+                                • {getSummaryText()}
+                            </Typography>
+                        </Stack>
+                        <Tooltip title={t('tasks_popover.clear_completed', 'Clear completed tasks')}>
+                            <span>
+                                <IconButton
+                                    aria-label={t('tasks_popover.clear_completed', 'Clear completed tasks')}
+                                    onClick={handleClearCompleted}
+                                    size="small"
+                                    disabled={completedTaskIds.length === 0}
+                                    sx={{ color: 'text.secondary' }}
+                                >
+                                    <ClearAllIcon fontSize="small" />
+                                </IconButton>
+                            </span>
+                        </Tooltip>
                     </Box>
+                    <Divider />
                     {/* Scrollable Body */}
-                    <Box sx={{ overflow: 'auto', flex: 1, bgcolor: 'background.default' }}>
-                        <Box sx={{ px: 1, py: 0.5 }}>
+                    <Box sx={{ overflow: 'auto', flex: 1, bgcolor: 'background.paper' }}>
+                        <Box sx={{ px: 1.25, pt: 1, pb: 1.25 }}>
                             {runningTaskIds.length === 0 && completedTaskIds.length === 0 && (
                                 <List disablePadding>
                                     <ListItem
                                         sx={{
                                             px: 1,
-                                            py: 2,
+                                            py: 2.5,
                                             bgcolor: 'action.hover',
+                                            border: '1px dashed',
+                                            borderColor: 'divider',
                                             borderRadius: 1,
-                                            mt: 1,
-                                            mb: 1,
                                         }}
                                     >
-                                        <Stack direction="row" spacing={1.5} alignItems="center" justifyContent="center" sx={{ width: '100%' }}>
+                                        <Stack direction="column" spacing={0.5} alignItems="center" justifyContent="center" sx={{ width: '100%' }}>
                                             <PlayDisabledIcon sx={{ color: 'text.disabled' }} />
-                                            <Typography variant="subtitle1" color="text.secondary">
+                                            <Typography variant="subtitle2" color="text.secondary">
                                                 {t('tasks_popover.no_tasks_message', 'No tasks running')}
+                                            </Typography>
+                                            <Typography variant="caption" color="text.secondary" align="center">
+                                                {t('tasks_popover.no_tasks_description', 'Background work will appear here while it is running.')}
                                             </Typography>
                                         </Stack>
                                     </ListItem>
@@ -681,29 +714,15 @@ const BackgroundTasksPopover = () => {
                             )}
 
                             {runningTaskIds.length > 0 && (
-                                <>
-                                    <Box>
-                                        <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase' }}>
-                                            {t('tasks_popover.running_section', 'Running')} ({runningTaskIds.length})
-                                        </Typography>
-                                    </Box>
-                                    <List disablePadding>
-                                        {runningTaskIds.map(taskId => renderTaskItem(taskId))}
-                                    </List>
-                                </>
+                                <List disablePadding>
+                                    {runningTaskIds.map(taskId => renderTaskItem(taskId))}
+                                </List>
                             )}
 
                             {completedTaskIds.length > 0 && (
-                                <>
-                                    <Box>
-                                        <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 700, letterSpacing: '0.08em', textTransform: 'uppercase' }}>
-                                            {t('tasks_popover.completed_section', 'Completed')} ({completedTaskIds.length})
-                                        </Typography>
-                                    </Box>
-                                    <List disablePadding>
-                                        {completedTaskIds.slice(0, 10).map(taskId => renderTaskItem(taskId))}
-                                    </List>
-                                </>
+                                <List disablePadding sx={{ mt: runningTaskIds.length > 0 ? 1 : 0 }}>
+                                    {completedTaskIds.slice(0, 10).map(taskId => renderTaskItem(taskId))}
+                                </List>
                             )}
                         </Box>
                     </Box>

@@ -17,44 +17,75 @@
  *
  */
 
-import React, { useEffect, useState } from 'react';
-import {
-    Dialog,
-    DialogTitle,
-    DialogContent,
-    IconButton,
-    Box,
-    Typography,
-    Chip,
-    Button,
-} from '@mui/material';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {Dialog,DialogTitle,DialogContent,IconButton,Box,Typography,Chip,} from '@mui/material';
 import CloseIcon from '@mui/icons-material/Close';
 import AutorenewIcon from '@mui/icons-material/Autorenew';
 import { useSelector, useDispatch } from 'react-redux';
 import { setDialogOpen } from './performance-slice.jsx';
 import { useSocket } from '../common/socket.jsx';
 import PerformanceFlow from './performance-flow.jsx';
+import { useTranslation } from 'react-i18next';
+import CapsButton from '../common/capsbutton.jsx';
+import LossAlerts from './loss-alerts.jsx';
+import { lossAlerts } from './loss-tracking.js';
 
 const PerformanceMetricsDialog = () => {
+    const { t } = useTranslation('common');
     const dispatch = useDispatch();
     const { socket } = useSocket();
     const open = useSelector((state) => state.performance.dialogOpen);
     const metrics = useSelector((state) => state.performance.latestMetrics);
     const connected = useSelector((state) => state.performance.connected);
+    const lossTracking = useSelector((state) => state.performance.lossTracking);
+    const sdrs = useSelector((state) => state.sdrs.sdrs);
+    const alerts = useMemo(
+        () => lossAlerts(lossTracking, metrics?.timestamp),
+        [lossTracking, metrics?.timestamp],
+    );
+    const sdrNames = useMemo(
+        () => Object.fromEntries(sdrs.map((sdr) => [sdr.id, sdr.name])),
+        [sdrs],
+    );
     const [autoArrangeHandler, setAutoArrangeHandler] = useState(null);
+    const monitoringActiveRef = useRef(false);
 
-    // Start monitoring when dialog opens, stop when it closes
+    // Tie monitoring RPCs to the actual dialog open/close state.
+    // Avoid unconditional cleanup stop calls because this component is always mounted,
+    // and app remount/reload cycles (e.g., theme save + StrictMode) would otherwise
+    // emit noisy duplicate `monitoring.stop` requests.
     useEffect(() => {
-        if (open && socket) {
-            socket.emit('start-monitoring');
+        if (!socket) {
+            return;
         }
 
-        return () => {
-            if (socket) {
-                socket.emit('stop-monitoring');
-            }
-        };
+        if (open && !monitoringActiveRef.current) {
+            socket.emit("api.call", {
+                cmd: "monitoring.start",
+                data: null
+            });
+            monitoringActiveRef.current = true;
+        }
+
+        if (!open && monitoringActiveRef.current) {
+            socket.emit("api.call", {
+                cmd: "monitoring.stop",
+                data: null
+            });
+            monitoringActiveRef.current = false;
+        }
     }, [open, socket]);
+
+    // Safety cleanup: only send stop if this component previously started monitoring.
+    useEffect(() => () => {
+        if (socket && monitoringActiveRef.current) {
+            socket.emit("api.call", {
+                cmd: "monitoring.stop",
+                data: null
+            });
+            monitoringActiveRef.current = false;
+        }
+    }, [socket]);
 
     // Close dialog when socket disconnects
     useEffect(() => {
@@ -108,25 +139,25 @@ const PerformanceMetricsDialog = () => {
             >
                 <Box display="flex" justifyContent="space-between" alignItems="center">
                     <Box display="flex" flexDirection="column" gap={0.5}>
-                        <Typography variant="h6">System Topology</Typography>
+                        <Typography variant="h6">{t('performance_metrics_dialog.system_topology', { defaultValue: 'System Topology' })}</Typography>
                         <Typography
                             variant="caption"
                             color="text.secondary"
                             sx={{ opacity: 0.7, fontSize: '0.75rem' }}
                         >
-                            Real-time visualization of system components and data flow
+                            {t('performance_metrics_dialog.real_time_visualization_of_system_components_and_data_fl', { defaultValue: 'Real-time visualization of system components and data flow' })}
                         </Typography>
                     </Box>
                     <Box display="flex" alignItems="center" gap={1}>
-                        <Button
+                        <CapsButton
                             variant="outlined"
                             size="small"
                             startIcon={<AutorenewIcon />}
                             onClick={handleAutoArrange}
                             disabled={!metrics}
                         >
-                            Auto Arrange
-                        </Button>
+                            {t('performance_metrics_dialog.auto_arrange', { defaultValue: 'Auto Arrange' })}
+                        </CapsButton>
                         <IconButton onClick={handleClose} size="small">
                             <CloseIcon />
                         </IconButton>
@@ -141,19 +172,26 @@ const PerformanceMetricsDialog = () => {
                     position: 'relative',
                     p: 0,
                     height: 'calc(90vh - 80px)', // Account for title height
+                    display: 'flex',
+                    flexDirection: 'column',
                 }}
             >
                 {!metrics ? (
                     <Box display="flex" justifyContent="center" alignItems="center" height="100%">
                         <Typography variant="body1" color="text.secondary">
-                            Waiting for metrics data...
+                            {t('performance_metrics_dialog.waiting_for_metrics_data', { defaultValue: 'Waiting for metrics data...' })}
                         </Typography>
                     </Box>
                 ) : (
-                    <PerformanceFlow 
-                        metrics={metrics} 
-                        onAutoArrangeCallback={(handler) => setAutoArrangeHandler(() => handler)}
-                    />
+                    <>
+                        <LossAlerts alerts={alerts} sdrNames={sdrNames} />
+                        <Box sx={{ flex: 1, minHeight: 0, position: 'relative' }}>
+                            <PerformanceFlow
+                                metrics={metrics}
+                                onAutoArrangeCallback={(handler) => setAutoArrangeHandler(() => handler)}
+                            />
+                        </Box>
+                    </>
                 )}
             </DialogContent>
         </Dialog>

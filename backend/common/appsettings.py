@@ -22,6 +22,7 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
+from urllib.parse import urlsplit
 
 from common.appconfig import DEFAULT_APP_CONFIG
 from common.arguments import app_config_cli_overrides, arguments, resolved_app_config_path
@@ -119,15 +120,6 @@ FIELDS: Tuple[AppSettingField, ...] = (
         cli_flag="--log-config",
     ),
     AppSettingField(
-        key="secret_key",
-        value_type="string",
-        default=DEFAULT_APP_CONFIG["secret_key"],
-        description="Secret value reserved for authentication/signing integrations.",
-        apply_mode="restart_required",
-        sensitive=True,
-        cli_flag="--secret-key",
-    ),
-    AppSettingField(
         key="track_interval_ms",
         value_type="integer",
         default=DEFAULT_APP_CONFIG["track_interval_ms"],
@@ -148,20 +140,18 @@ FIELDS: Tuple[AppSettingField, ...] = (
         cli_flag="--max-tracker-targets",
     ),
     AppSettingField(
-        key="enable_soapy_discovery",
-        value_type="boolean",
-        default=DEFAULT_APP_CONFIG["enable_soapy_discovery"],
-        description="Enable continuous SoapySDR discovery monitor task.",
-        apply_mode="restart_required",
-        cli_flag="--enable-soapy-discovery",
+        key="parakeet_url",
+        value_type="string",
+        default=DEFAULT_APP_CONFIG["parakeet_url"],
+        description="Parakeet service base URL. Leave empty to disable it. Changes apply to new transcription workers.",
+        apply_mode="hot",
     ),
     AppSettingField(
-        key="runonce_soapy_discovery",
-        value_type="boolean",
-        default=DEFAULT_APP_CONFIG["runonce_soapy_discovery"],
-        description="Run one SoapySDR discovery pass during startup.",
-        apply_mode="restart_required",
-        cli_flag="--runonce-soapy-discovery",
+        key="libretranslate_url",
+        value_type="string",
+        default=DEFAULT_APP_CONFIG["libretranslate_url"],
+        description="LibreTranslate service base URL. Leave empty to disable local translation. Changes apply to new transcription workers.",
+        apply_mode="hot",
     ),
     AppSettingField(
         key="orbital_sync_satellite_metadata_urls",
@@ -295,6 +285,28 @@ def _validate_value(field: AppSettingField, value: Any) -> ValidatedSettingValue
     if field.choices and coerced not in field.choices:
         raise ValueError(f"Value must be one of: {', '.join(map(str, field.choices))}")
 
+    # Empty service URLs leave their optional integrations disabled.
+    if field.key in {"parakeet_url", "libretranslate_url"} and coerced:
+        parsed = urlsplit(str(coerced))
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or any(character.isspace() for character in str(coerced))
+        ):
+            raise ValueError(
+                "Enter an HTTP or HTTPS service URL without credentials or query parameters"
+            )
+        try:
+            port = parsed.port  # Accessing port rejects malformed port numbers.
+        except ValueError as exc:
+            raise ValueError("Enter a valid service port") from exc
+        if port == 0:
+            raise ValueError("Enter a valid service port")
+
     if isinstance(coerced, int):
         if field.minimum is not None and coerced < field.minimum:
             raise ValueError(f"Value must be >= {field.minimum}")
@@ -381,6 +393,12 @@ class AppSettingsService:
 
         for key, input_value in updates.items():
             field = FIELDS_BY_KEY[key]
+            if key in app_config_cli_overrides:
+                # Saving a CLI-controlled value would report success but never change the runtime.
+                validation_errors[key] = (
+                    "Controlled by a startup command; change that command instead"
+                )
+                continue
             try:
                 normalized_value = _validate_value(field, input_value)
             except Exception as exc:

@@ -18,21 +18,12 @@
  */
 
 import React, { useEffect, useState } from 'react';
-import {
-    Box,
-    Typography,
-    Chip,
-    Button,
-    Dialog,
-    DialogTitle,
-    DialogContent,
-    DialogActions,
-    CircularProgress,
-    Alert,
-    Divider,
-} from '@mui/material';
+import {Box,Typography,Chip,Dialog,DialogTitle,DialogContent,DialogActions,CircularProgress,Alert,Divider,IconButton,} from '@mui/material';
+import {compactDialogTitleSx, mobileFullScreenPaperSx} from '../common/dialog-layout.js';
+import CloseIcon from '@mui/icons-material/Close';
 import DownloadIcon from '@mui/icons-material/Download';
 import { useTranslation } from 'react-i18next';
+import CapsButton from '../common/capsbutton.jsx';
 import { useSelector } from 'react-redux';
 
 function formatBytes(bytes) {
@@ -126,20 +117,22 @@ export default function TranscriptionDialog({ open, onClose, transcription }) {
                     bgcolor: 'background.paper',
                     border: (theme) => `1px solid ${theme.palette.divider}`,
                     borderRadius: 2,
+                    ...mobileFullScreenPaperSx,
                 },
             }}
         >
             <DialogTitle
                 sx={{
+                    ...compactDialogTitleSx,
                     bgcolor: (theme) => (theme.palette.mode === 'dark' ? 'grey.900' : 'grey.100'),
                     borderBottom: (theme) => `1px solid ${theme.palette.divider}`,
-                    py: 2.5,
-                    px: 3,
                 }}
             >
-                <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <Typography variant="h6">Transcription Details</Typography>
-                    <Box>
+                <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 1, minWidth: 0 }}>
+                    <Typography variant="h6" noWrap sx={{ flex: '1 1 auto', minWidth: 0 }}>
+                        {t('transcription_dialog.transcription_details', { defaultValue: 'Transcription Details' })}
+                    </Typography>
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, flexShrink: 0 }}>
                         {transcription.provider && (
                             <Chip
                                 label={transcription.provider}
@@ -155,6 +148,9 @@ export default function TranscriptionDialog({ open, onClose, transcription }) {
                                 sx={{ height: '20px', fontSize: '0.65rem', '& .MuiChip-label': { px: 0.75 } }}
                             />
                         )}
+                        <IconButton onClick={onClose} size="small" aria-label={t('common:close', { defaultValue: 'Close' })}>
+                            <CloseIcon fontSize="small" />
+                        </IconButton>
                     </Box>
                 </Box>
             </DialogTitle>
@@ -167,12 +163,12 @@ export default function TranscriptionDialog({ open, onClose, transcription }) {
             >
                 <Box sx={{ mt: 3 }}>
                     <Typography variant="subtitle2" gutterBottom>
-                        File
+                        {t('transcription_dialog.file', { defaultValue: 'File' })}
                     </Typography>
                     <Box sx={sectionSx}>
                         <Box sx={rowSx}>
                             <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                Filename
+                                {t('transcription_dialog.filename', { defaultValue: 'Filename' })}
                             </Typography>
                             <Typography variant="body2" sx={{ fontFamily: 'monospace', wordBreak: 'break-word' }}>
                                 {transcription.filename}
@@ -183,13 +179,13 @@ export default function TranscriptionDialog({ open, onClose, transcription }) {
                     {transcription.metadata && (
                         <>
                             <Typography variant="subtitle2" gutterBottom>
-                                Transcription Properties
+                                {t('transcription_dialog.transcription_properties', { defaultValue: 'Transcription Properties' })}
                             </Typography>
                             <Box sx={sectionSx}>
                                 {transcription.provider && (
                                     <Box sx={rowSx}>
                                         <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                            Provider
+                                            {t('transcription_dialog.provider', { defaultValue: 'Provider' })}
                                         </Typography>
                                         <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
                                             {transcription.provider}
@@ -199,7 +195,7 @@ export default function TranscriptionDialog({ open, onClose, transcription }) {
                                 {transcription.session_id && (
                                     <Box sx={rowSx}>
                                         <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                            Session ID
+                                            {t('transcription_dialog.session_id', { defaultValue: 'Session ID' })}
                                         </Typography>
                                         <Typography variant="body2" sx={{ fontFamily: 'monospace', wordBreak: 'break-word' }}>
                                             {transcription.session_id}
@@ -209,7 +205,7 @@ export default function TranscriptionDialog({ open, onClose, transcription }) {
                                 {transcription.vfo_number && (
                                     <Box sx={rowSx}>
                                         <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                            VFO
+                                            {t('transcription_dialog.vfo', { defaultValue: 'VFO' })}
                                         </Typography>
                                         <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
                                             {transcription.vfo_number}
@@ -219,7 +215,7 @@ export default function TranscriptionDialog({ open, onClose, transcription }) {
                                 {transcription.language && (
                                     <Box sx={rowSx}>
                                         <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                            Language
+                                            {t('transcription_dialog.language', { defaultValue: 'Language' })}
                                         </Typography>
                                         <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
                                             {transcription.language}
@@ -229,10 +225,20 @@ export default function TranscriptionDialog({ open, onClose, transcription }) {
                                 {transcription.translate_to && (
                                     <Box sx={rowSx}>
                                         <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                            Translated To
+                                            {t('transcription_dialog.translated_to', { defaultValue: 'Translated To' })}
                                         </Typography>
                                         <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
                                             {transcription.translate_to}
+                                        </Typography>
+                                    </Box>
+                                )}
+                                {transcription.provider !== 'gemini' && transcription.translate_to && transcription.translate_to !== 'none' && transcription.translation_backend && (
+                                    <Box sx={rowSx}>
+                                        <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
+                                            {t('transcription_dialog.translation_service', { defaultValue: 'Translation Service' })}
+                                        </Typography>
+                                        <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
+                                            {transcription.translation_backend === 'libretranslate' ? 'LibreTranslate' : 'Google Translate'}
                                         </Typography>
                                     </Box>
                                 )}
@@ -241,13 +247,13 @@ export default function TranscriptionDialog({ open, onClose, transcription }) {
                             {(transcription.started || transcription.ended) && (
                                 <>
                                     <Typography variant="subtitle2" gutterBottom>
-                                        Transcription Times
+                                        {t('transcription_dialog.transcription_times', { defaultValue: 'Transcription Times' })}
                                     </Typography>
                                     <Box sx={sectionSx}>
                                         {transcription.started && (
                                             <Box sx={rowSx}>
                                                 <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                                    Started
+                                                    {t('transcription_dialog.started', { defaultValue: 'Started' })}
                                                 </Typography>
                                                 <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
                                                     {formatDate(transcription.started)}
@@ -257,7 +263,7 @@ export default function TranscriptionDialog({ open, onClose, transcription }) {
                                         {transcription.ended && (
                                             <Box sx={rowSx}>
                                                 <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                                    Ended
+                                                    {t('transcription_dialog.ended', { defaultValue: 'Ended' })}
                                                 </Typography>
                                                 <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
                                                     {formatDate(transcription.ended)}
@@ -273,7 +279,7 @@ export default function TranscriptionDialog({ open, onClose, transcription }) {
                     <Divider sx={{ my: 2 }} />
 
                     <Typography variant="subtitle2" gutterBottom>
-                        Transcription Text
+                        {t('transcription_dialog.transcription_text', { defaultValue: 'Transcription Text' })}
                     </Typography>
 
                     {loading ? (
@@ -293,7 +299,7 @@ export default function TranscriptionDialog({ open, onClose, transcription }) {
                         </Box>
                     ) : error ? (
                         <Alert severity="error" sx={{ mb: 2 }}>
-                            Failed to load transcription: {error}
+                            {t('transcription_dialog.failed_to_load_transcription', { defaultValue: 'Failed to load transcription:' })} {error}
                         </Alert>
                     ) : (
                         <Box
@@ -319,24 +325,29 @@ export default function TranscriptionDialog({ open, onClose, transcription }) {
                 </Box>
             </DialogContent>
             <DialogActions
+                disableSpacing
                 sx={{
                     bgcolor: (theme) => (theme.palette.mode === 'dark' ? 'grey.900' : 'grey.100'),
                     borderTop: (theme) => `1px solid ${theme.palette.divider}`,
                     px: 3,
                     py: 2.5,
                     gap: 1,
-                    flexWrap: 'wrap',
-                    justifyContent: 'flex-end',
+                    flexDirection: { xs: 'column', sm: 'row' },
+                    alignItems: { xs: 'stretch', sm: 'center' },
+                    justifyContent: { xs: 'stretch', sm: 'flex-end' },
+                    '& .MuiButton-root': {
+                        width: { xs: '100%', sm: 'auto' },
+                    },
                 }}
             >
-                <Button
+                <CapsButton
                     onClick={handleDownload}
                     startIcon={<DownloadIcon />}
                     variant="outlined"
                 >
-                    Download
-                </Button>
-                <Button
+                    {t('transcription_dialog.download', { defaultValue: 'Download' })}
+                </CapsButton>
+                <CapsButton
                     onClick={onClose}
                     variant="outlined"
                     sx={{
@@ -347,8 +358,8 @@ export default function TranscriptionDialog({ open, onClose, transcription }) {
                         },
                     }}
                 >
-                    Close
-                </Button>
+                    {t('transcription_dialog.close', { defaultValue: 'Close' })}
+                </CapsButton>
             </DialogActions>
         </Dialog>
     );

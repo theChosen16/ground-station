@@ -16,10 +16,10 @@
 
 import argparse
 import os
-import secrets
+import tempfile
 from pathlib import Path
 
-from common.appconfig import load_app_config
+from common.appconfig import DEFAULT_APP_CONFIG, load_app_config
 
 parser = argparse.ArgumentParser(description="Start the Ground Station app with custom arguments.")
 parser.add_argument(
@@ -50,11 +50,13 @@ parser.add_argument(
     default=None,
     help="Path to the logger configuration file (defaults to data/configs/log_config.yaml)",
 )
+# Existing startup commands may still pass this option. Keep parsing it, but
+# do not load it into runtime configuration because no authentication code uses it.
 parser.add_argument(
     "--secret-key",
     type=str,
     default=None,
-    help="Secret key used for user authentication",
+    help="Deprecated and ignored; accepted for compatibility with existing startup commands",
 )
 parser.add_argument(
     "--track-interval-ms",
@@ -67,18 +69,6 @@ parser.add_argument(
     type=int,
     default=None,
     help="Maximum number of active target-N tracker slots",
-)
-parser.add_argument(
-    "--enable-soapy-discovery",
-    type=lambda x: str(x).lower() in ("true", "1", "t"),
-    default=None,
-    help="Enable periodic SoapySDR server discovery",
-)
-parser.add_argument(
-    "--runonce-soapy-discovery",
-    type=lambda x: str(x).lower() in ("true", "1", "t"),
-    default=None,
-    help="Run the SoapySDR server discovery once on startup",
 )
 
 # Export resolved config context for runtime configuration handlers/UI.
@@ -99,15 +89,14 @@ if os.environ.get("ALEMBIC_CONTEXT"):
         temp_db=False,
         log_level="INFO",
         log_config="data/configs/log_config.yaml",
-        secret_key="YOUR_RANDOM_SECRET_KEY",
         track_interval_ms=2000,
         max_tracker_targets=10,
-        enable_soapy_discovery=False,
-        runonce_soapy_discovery=True,
-        orbital_sync_satellite_metadata_urls=["http://db.satnogs.org/api/satellites/?format=json"],
-        orbital_sync_transmitter_urls=["http://db.satnogs.org/api/transmitters/?format=json"],
-        tle_sync_satellite_metadata_urls=["http://db.satnogs.org/api/satellites/?format=json"],
-        tle_sync_transmitter_urls=["http://db.satnogs.org/api/transmitters/?format=json"],
+        parakeet_url=DEFAULT_APP_CONFIG["parakeet_url"],
+        libretranslate_url=DEFAULT_APP_CONFIG["libretranslate_url"],
+        orbital_sync_satellite_metadata_urls=["https://db.satnogs.org/api/satellites/?format=json"],
+        orbital_sync_transmitter_urls=["https://db.satnogs.org/api/transmitters/?format=json"],
+        tle_sync_satellite_metadata_urls=["https://db.satnogs.org/api/satellites/?format=json"],
+        tle_sync_transmitter_urls=["https://db.satnogs.org/api/transmitters/?format=json"],
         celestial_periodic_sync_enabled=True,
         celestial_periodic_sync_interval_minutes=60,
         celestial_sync_past_hours=1,
@@ -124,11 +113,8 @@ else:
             "temp_db": _raw_args.temp_db,
             "log_level": _raw_args.log_level,
             "log_config": _raw_args.log_config,
-            "secret_key": _raw_args.secret_key,
             "track_interval_ms": _raw_args.track_interval_ms,
             "max_tracker_targets": _raw_args.max_tracker_targets,
-            "enable_soapy_discovery": _raw_args.enable_soapy_discovery,
-            "runonce_soapy_discovery": _raw_args.runonce_soapy_discovery,
         }.items()
         if value is not None
     }
@@ -167,13 +153,12 @@ else:
         temp_db=_pick(_raw_args.temp_db, "temp_db"),
         log_level=_pick(_raw_args.log_level, "log_level"),
         log_config=_pick(_raw_args.log_config, "log_config"),
-        secret_key=_pick(_raw_args.secret_key, "secret_key"),
         track_interval_ms=(
             cli_track_interval_ms if cli_track_interval_ms is not None else file_track_interval_ms
         ),
         max_tracker_targets=_pick(_raw_args.max_tracker_targets, "max_tracker_targets"),
-        enable_soapy_discovery=_pick(_raw_args.enable_soapy_discovery, "enable_soapy_discovery"),
-        runonce_soapy_discovery=_pick(_raw_args.runonce_soapy_discovery, "runonce_soapy_discovery"),
+        parakeet_url=_file_config.get("parakeet_url"),
+        libretranslate_url=_file_config.get("libretranslate_url"),
         orbital_sync_satellite_metadata_urls=orbital_sync_satellite_metadata_urls,
         orbital_sync_transmitter_urls=orbital_sync_transmitter_urls,
         tle_sync_satellite_metadata_urls=orbital_sync_satellite_metadata_urls,
@@ -186,7 +171,8 @@ else:
     )
 
 if getattr(arguments, "temp_db", False):
-    temp_db_path = os.path.join("/tmp", f"{secrets.token_hex(8)}.db")
+    # A private directory: nothing else can pre-create or replace the file.
+    temp_db_path = os.path.join(tempfile.mkdtemp(prefix="ground-station-"), "gs.db")
     arguments.db = temp_db_path
 
 if getattr(arguments, "temp_db", False) or "GS_DB" not in os.environ:

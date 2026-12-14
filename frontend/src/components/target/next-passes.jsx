@@ -20,46 +20,61 @@
 
 import React, {useCallback, useEffect, useMemo, useRef, useState} from "react";
 import {useSocket} from "../common/socket.jsx";
+import { toast } from '../../utils/toast-with-timestamp.jsx';
 import {
     getClassNamesBasedOnGridEditing,
     getTimeFromISO,
     humanizeFutureDateInMinutes,
     islandTitleBarCompactSx,
-    TitleBar
+    TitleBar,
 } from "../common/common.jsx";
 import {DataGrid, gridClasses, useGridApiRef} from "@mui/x-data-grid";
 import { useDispatch, useSelector } from 'react-redux';
 import {alpha, darken, lighten, styled} from "@mui/material/styles";
 import {Box, Typography, IconButton, Tooltip, Button, Chip, useMediaQuery, useTheme} from '@mui/material';
-import ProgressFormatter from "../overview/progressbar-widget.jsx";
+import ProgressFormatter from "../earthview/progressbar-widget.jsx";
+import RowContextMenu from "../earthview/rowcontextmenu.jsx";
 import { useTranslation } from 'react-i18next';
 import { enUS, elGR } from '@mui/x-data-grid/locales';
 import RefreshIcon from '@mui/icons-material/Refresh';
-import SettingsIcon from '@mui/icons-material/Settings';
 import RadioButtonCheckedIcon from '@mui/icons-material/RadioButtonChecked';
 import AccessTimeFilledIcon from '@mui/icons-material/AccessTimeFilled';
 import DoneAllIcon from '@mui/icons-material/DoneAll';
 import ArrowUpwardRoundedIcon from '@mui/icons-material/ArrowUpwardRounded';
+import AutoModeIcon from '@mui/icons-material/AutoMode';
 import {
     fetchNextPasses,
+    fetchSatellite,
     updateSatellitePassesWithElevationCurves,
     setPassesTableColumnVisibility,
     setPassesTablePageSize,
     setPassesTableSortModel,
-    setOpenPassesTableSettingsDialog
 } from './target-slice.jsx';
 import {calculateElevationCurvesForPasses} from '../../utils/elevation-curve-calculator.js';
-import TargetPassesTableSettingsDialog from './target-passes-table-settings-dialog.jsx';
+import GridTableToolbar from '../common/grid-table-toolbar.jsx';
+import GridPaginationActions from '../common/grid-pagination-actions.jsx';
+import {compactGridFooterSx} from '../common/compact-grid-footer.js';
 import { useUserTimeSettings } from '../../hooks/useUserTimeSettings.jsx';
 import CelestialPasses from '../celestial/celestial-passes.jsx';
-import { fetchCelestialTracks, fetchSolarSystemScene } from '../celestial/celestial-slice.jsx';
+import { fetchTargetCelestialScene } from '../celestial/celestial-slice.jsx';
 import {
     buildTargetCelestialPayload,
     buildTargetKeyFromTrackingState,
+    buildTargetSceneRequestKey,
     filterPassesForTargetWindow,
     normalizeTargetType,
     resolveTargetDisplayName,
 } from './celestial-target-utils.js';
+import {isPassScheduledForAutomaticObservation} from '../common/passobservationutils.js';
+import SatelliteEditDialog from '../satellites/satellite-edit-dialog.jsx';
+import TransmittersDialog from '../satellites/transmitters-dialog.jsx';
+import {
+    setDialogOpen,
+    setMonitoredSatelliteDialogOpen,
+    setSelectedMonitoredSatellite,
+    setSelectedObservation,
+} from '../scheduler/scheduler-slice.jsx';
+import { useSatelliteTargetAction } from './use-satellite-target-action.jsx';
 
 const getPassStatus = (row, now = new Date()) => {
     const startDate = new Date(row?.event_start);
@@ -189,6 +204,12 @@ const StyledDataGrid = styled(DataGrid)(({ theme }) => ({
         color: theme.palette.success.main,
         fontWeight: 'bold',
         textDecoration: 'underline',
+    },
+    '& .passes-cell-tags': {
+        alignItems: 'center',
+    },
+    '& .passes-cell-status': {
+        alignItems: 'center',
     }
 }));
 
@@ -245,8 +266,9 @@ const DurationFormatter = React.memo(function DurationFormatter({params, event_s
     }
 });
 
-const PassStatusCell = React.memo(function PassStatusCell({status}) {
-    const { t } = useTranslation('overview');
+const PassStatusCell = React.memo(function PassStatusCell({status, isScheduledForAutomaticObservation}) {
+    const { t } = useTranslation('earthview');
+    const { t: targetT } = useTranslation('target');
     const statusConfig = {
         live: {
             label: t('passes_table.status_visible'),
@@ -266,19 +288,140 @@ const PassStatusCell = React.memo(function PassStatusCell({status}) {
     };
     const config = statusConfig[status] || statusConfig.upcoming;
     return (
-        <Chip
-            icon={config.icon}
-            size="small"
-            label={config.label}
-            color={config.color}
-            variant={status === 'upcoming' ? 'outlined' : 'filled'}
-            sx={{ fontWeight: 700, minWidth: 85 }}
-        />
+        <Box sx={{display: 'inline-flex', alignItems: 'center', gap: 0.5}}>
+            <Chip
+                icon={config.icon}
+                size="small"
+                label={config.label}
+                color={config.color}
+                variant={status === 'upcoming' ? 'outlined' : 'filled'}
+                sx={{fontWeight: 700, minWidth: 85}}
+            />
+            {isScheduledForAutomaticObservation && (
+                <Tooltip title={targetT('next_passes.automatic_observation_tooltip')}>
+                    <Box
+                        component="span"
+                        aria-label={targetT('next_passes.automatic_observation_tooltip')}
+                        sx={{display: 'inline-flex', alignItems: 'center', lineHeight: 0}}
+                    >
+                        <AutoModeIcon sx={{fontSize: '1rem', color: 'text.secondary'}}/>
+                    </Box>
+                </Tooltip>
+            )}
+        </Box>
+    );
+});
+
+const getPassTagLabel = (tag, t) => {
+    const labels = {
+        north_crossing: t('next_passes.pass_tag_labels.north_crossing', { defaultValue: 'North crossing' }),
+        south_crossing: t('next_passes.pass_tag_labels.south_crossing', { defaultValue: 'South crossing' }),
+        direction_cw: t('next_passes.pass_tag_labels.direction_cw', { defaultValue: 'CW' }),
+        direction_ccw: t('next_passes.pass_tag_labels.direction_ccw', { defaultValue: 'CCW' }),
+        direction_mixed: t('next_passes.pass_tag_labels.direction_mixed', { defaultValue: 'Mixed' }),
+        direction_e_to_w: t('next_passes.pass_tag_labels.direction_e_to_w', { defaultValue: 'E>W' }),
+        direction_w_to_e: t('next_passes.pass_tag_labels.direction_w_to_e', { defaultValue: 'W>E' }),
+        elevation_low: t('next_passes.pass_tag_labels.elevation_low', { defaultValue: 'Low EL' }),
+        elevation_medium: t('next_passes.pass_tag_labels.elevation_medium', { defaultValue: 'Medium EL' }),
+        elevation_high: t('next_passes.pass_tag_labels.elevation_high', { defaultValue: 'High EL' }),
+        elevation_overhead: t('next_passes.pass_tag_labels.elevation_overhead', { defaultValue: 'Overhead' }),
+    };
+    return labels[tag] || tag;
+};
+
+const getPassTagTooltip = (tag, t) => t(`next_passes.pass_tag_tooltips.${tag}`, {
+    defaultValue: {
+        north_crossing: 'The pass crosses north (0° azimuth).',
+        south_crossing: 'The pass crosses south (180° azimuth).',
+        direction_cw: 'The satellite moves clockwise across the sky.',
+        direction_ccw: 'The satellite moves counterclockwise across the sky.',
+        direction_mixed: 'The satellite changes direction during the pass.',
+        direction_e_to_w: 'The satellite travels from east to west.',
+        direction_w_to_e: 'The satellite travels from west to east.',
+        elevation_low: 'Maximum elevation is below 30°.',
+        elevation_medium: 'Maximum elevation is from 30° to below 60°.',
+        elevation_high: 'Maximum elevation is from 60° to below 80°.',
+        elevation_overhead: 'Maximum elevation is 80° or higher.',
+    }[tag] || tag,
+});
+
+// Keep pass-type colors consistent with the Earth View passes table.
+const getPassTagColor = (tag) => ({
+    north_crossing: '#1971C2',
+    south_crossing: '#C2255C',
+    direction_cw: '#5F3DC4',
+    direction_ccw: '#0B7285',
+    direction_mixed: '#E67700',
+    direction_e_to_w: '#1C7ED6',
+    direction_w_to_e: '#2B8A3E',
+    elevation_low: '#C92A2A',
+    elevation_medium: '#E67700',
+    elevation_high: '#2B8A3E',
+    elevation_overhead: '#5F3DC4',
+}[tag] || '#495057');
+
+const PassTypesCell = React.memo(function PassTypesCell({tags, t}) {
+    const tagList = Array.isArray(tags)
+        ? tags.filter(Boolean).filter((tag) => tag !== 'elevation_medium')
+        : [];
+    if (tagList.length === 0) {
+        return (
+            <Typography variant="caption" color="text.secondary">
+                -
+            </Typography>
+        );
+    }
+    return (
+        <Box
+            sx={{
+                display: 'flex',
+                width: '100%',
+                height: '100%',
+                alignItems: 'center',
+                justifyContent: 'center',
+            }}
+        >
+            <Box
+                sx={{
+                    display: 'flex',
+                    width: '100%',
+                    minWidth: 0,
+                    gap: 0.5,
+                    flexWrap: 'nowrap',
+                    justifyContent: 'flex-start',
+                    overflow: 'hidden',
+                    WebkitMaskImage: 'linear-gradient(to right, black 0%, black 88%, transparent 100%)',
+                    maskImage: 'linear-gradient(to right, black 0%, black 88%, transparent 100%)',
+                }}
+            >
+                {tagList.map((tag) => (
+                    <Tooltip key={tag} title={getPassTagTooltip(tag, t)}>
+                        <Chip
+                            label={getPassTagLabel(tag, t)}
+                            size="small"
+                            variant="filled"
+                            sx={{
+                                fontSize: '0.64rem',
+                                height: 20,
+                                flexShrink: 0,
+                                fontWeight: 700,
+                                backgroundColor: getPassTagColor(tag),
+                                color: 'common.white',
+                                border: '1px solid',
+                                borderColor: getPassTagColor(tag),
+                                '& .MuiChip-label': {px: 0.7},
+                            }}
+                        />
+                    </Tooltip>
+                ))}
+            </Box>
+        </Box>
     );
 });
 
 
 const MemoizedStyledDataGrid = React.memo(function MemoizedStyledDataGrid({
+    toolbarContainer,
     satellitePasses,
     passesLoading,
     columnVisibility,
@@ -286,7 +429,10 @@ const MemoizedStyledDataGrid = React.memo(function MemoizedStyledDataGrid({
     pageSize = 15,
     onPageSizeChange,
     sortModel,
-    onSortModelChange
+    onSortModelChange,
+    scheduledObservations,
+    satelliteId,
+    onRowContextMenu,
 }) {
     const apiRef = useGridApiRef();
     const { t, i18n } = useTranslation('target');
@@ -298,6 +444,11 @@ const MemoizedStyledDataGrid = React.memo(function MemoizedStyledDataGrid({
     const [nowMs, setNowMs] = useState(() => Date.now());
     const nowMsRef = useRef(nowMs);
     nowMsRef.current = nowMs;
+    const automaticallyObservedPassKeys = useMemo(() => new Set(
+        satellitePasses
+            .filter((pass) => isPassScheduledForAutomaticObservation(pass, scheduledObservations, satelliteId))
+            .map(getPassCurveKey),
+    ), [satelliteId, satellitePasses, scheduledObservations]);
 
     useEffect(() => {
         const intervalId = setInterval(() => {
@@ -311,14 +462,30 @@ const MemoizedStyledDataGrid = React.memo(function MemoizedStyledDataGrid({
     const columns = [
         {
             field: 'status',
-            minWidth: 100,
-            headerName: 'Status',
+            minWidth: 110,
+            headerName: t('next_passes.status', { defaultValue: 'Status' }),
             align: 'center',
             headerAlign: 'center',
             flex: 1,
+            cellClassName: 'passes-cell-status',
             valueGetter: (_value, row) => getPassStatus(row, new Date(nowMsRef.current)),
             sortComparator: (v1, v2) => getPassStatusPriority(v1) - getPassStatusPriority(v2),
-            renderCell: (params) => <PassStatusCell status={params.value} />
+            renderCell: (params) => (
+                <Box
+                    sx={{
+                        width: '100%',
+                        height: '100%',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                    }}
+                >
+                    <PassStatusCell
+                        status={params.value}
+                        isScheduledForAutomaticObservation={automaticallyObservedPassKeys.has(getPassCurveKey(params.row))}
+                    />
+                </Box>
+            )
         },
         {
             field: 'event_start',
@@ -326,6 +493,15 @@ const MemoizedStyledDataGrid = React.memo(function MemoizedStyledDataGrid({
             headerName: t('next_passes.start'),
             flex: 1,
             renderCell: (params) => <TimeFormatter value={params.value} nowMs={nowMs} />
+        },
+        {
+            field: 'pass_tags',
+            minWidth: 170,
+            headerName: t('next_passes.pass_types', { defaultValue: 'Pass Types' }),
+            flex: 1.5,
+            sortable: false,
+            cellClassName: 'passes-cell-tags',
+            renderCell: (params) => <PassTypesCell tags={params.value} t={t} />,
         },
         {
             field: 'event_end',
@@ -434,23 +610,6 @@ const MemoizedStyledDataGrid = React.memo(function MemoizedStyledDataGrid({
         },
     ];
 
-    const effectiveColumnVisibility = useMemo(() => {
-        const base = {
-            status: true,
-            ...columnVisibility,
-        };
-        if (!isCompactView) return base;
-        return {
-            ...base,
-            event_end: false,
-            distance_at_start: false,
-            distance_at_end: false,
-            distance_at_peak: false,
-            is_geostationary: false,
-            is_geosynchronous: false,
-        };
-    }, [columnVisibility, isCompactView]);
-
     const getPassesRowStyles = useCallback((param) => {
         if (param.row) {
             const now = new Date(nowMsRef.current);
@@ -466,16 +625,53 @@ const MemoizedStyledDataGrid = React.memo(function MemoizedStyledDataGrid({
         return "pointer-cursor";
     }, []);
 
+    // Attach the native context-menu event to DataGrid rows so right-clicking
+    // works consistently in every browser supported by the Earth View table.
+    const handleRowContextMenu = useCallback((event) => {
+        if (typeof onRowContextMenu !== 'function') {
+            return;
+        }
+
+        const rowId = event.currentTarget?.getAttribute?.('data-id');
+        if (rowId == null) return;
+        const row = apiRef.current?.getRow?.(rowId);
+        if (!row) return;
+
+        if (typeof apiRef.current?.selectRow === 'function') {
+            apiRef.current.selectRow(row.id, true, true);
+        } else if (typeof apiRef.current?.setRowSelectionModel === 'function') {
+            apiRef.current.setRowSelectionModel({ type: 'include', ids: new Set([row.id]) });
+        }
+
+        onRowContextMenu({ id: rowId, row }, event);
+    }, [apiRef, onRowContextMenu]);
+
     return (
         <StyledDataGrid
+            showToolbar
+            slots={{ toolbar: GridTableToolbar }}
             apiRef={apiRef}
             fullWidth={true}
             loading={passesLoading}
+            slotProps={{
+                toolbar: { container: toolbarContainer },
+                basePagination: {
+                    ActionsComponent: GridPaginationActions,
+                },
+                loadingOverlay: {
+                    variant: 'linear-progress',
+                    noRowsVariant: 'linear-progress',
+                },
+                row: {
+                    onContextMenu: handleRowContextMenu,
+                },
+            }}
             localeText={{
                 ...dataGridLocale.components.MuiDataGrid.defaultProps.localeText,
                 noRowsLabel: t('next_passes.no_satellite_selected')
             }}
             sx={{
+                ...compactGridFooterSx,
                 border: 0,
                 marginTop: 0,
                 [`& .${gridClasses.cell}:focus, & .${gridClasses.cell}:focus-within`]: {
@@ -495,7 +691,7 @@ const MemoizedStyledDataGrid = React.memo(function MemoizedStyledDataGrid({
             density={"compact"}
             rows={satellitePasses}
             pageSizeOptions={[5, 10, 15, 20]}
-            columnVisibilityModel={effectiveColumnVisibility}
+            columnVisibilityModel={columnVisibility}
             onColumnVisibilityModelChange={onColumnVisibilityChange}
             sortModel={sortModel}
             onSortModelChange={onSortModelChange}
@@ -516,11 +712,15 @@ const MemoizedStyledDataGrid = React.memo(function MemoizedStyledDataGrid({
     );
 }, (prevProps, nextProps) => {
     return (
+        prevProps.toolbarContainer === nextProps.toolbarContainer &&
         prevProps.satellitePasses === nextProps.satellitePasses &&
         prevProps.passesLoading === nextProps.passesLoading &&
         prevProps.columnVisibility === nextProps.columnVisibility &&
         prevProps.pageSize === nextProps.pageSize &&
-        prevProps.sortModel === nextProps.sortModel
+        prevProps.sortModel === nextProps.sortModel &&
+        prevProps.scheduledObservations === nextProps.scheduledObservations &&
+        prevProps.satelliteId === nextProps.satelliteId &&
+        prevProps.onRowContextMenu === nextProps.onRowContextMenu
     );
 });
 
@@ -529,16 +729,16 @@ const NextPassesIsland = React.memo(function NextPassesIsland() {
     const {socket} = useSocket();
     const dispatch = useDispatch();
     const { t } = useTranslation('target');
+    const { t: earthViewT } = useTranslation('earthview');
     const theme = useTheme();
     const isCompactHeader = useMediaQuery(theme.breakpoints.down('lg'));
     const isTightHeader = useMediaQuery(theme.breakpoints.down('md'));
     const trackerInstances = useSelector((state) => state.trackerInstances?.instances || []);
+    const scheduledObservations = useSelector((state) => state.scheduler?.observations || []);
     const trackingState = useSelector((state) => state.targetSatTrack?.trackingState || {});
     const satelliteDetails = useSelector((state) => state.targetSatTrack?.satelliteData?.details || {});
-    const celestialState = useSelector((state) => state.celestial || {});
     const monitoredRows = useSelector((state) => state.celestialMonitored?.monitored || []);
-    const [containerHeight, setContainerHeight] = useState(0);
-    const containerRef = useRef(null);
+    const [toolbarContainer, setToolbarContainer] = useState(null);
     const {
         passesLoading,
         satellitePasses,
@@ -549,7 +749,6 @@ const NextPassesIsland = React.memo(function NextPassesIsland() {
         passesTableColumnVisibility,
         passesTablePageSize,
         passesTableSortModel,
-        openPassesTableSettingsDialog
     } = useSelector(state => state.targetSatTrack);
     const hasTargets = trackerInstances.length > 0;
     const { location } = useSelector(state => state.location);
@@ -559,16 +758,21 @@ const NextPassesIsland = React.memo(function NextPassesIsland() {
         () => buildTargetKeyFromTrackingState(trackingState),
         [trackingState],
     );
+    const nonSatelliteSceneRequestKey = useMemo(
+        () => buildTargetSceneRequestKey({ trackingState, nextPassesHours }),
+        [nextPassesHours, trackingState],
+    );
+    const targetScene = useSelector((state) => (
+        state.celestial?.targetScenesByKey?.[nonSatelliteSceneRequestKey] || null
+    ));
     const nonSatelliteTargetName = useMemo(() => {
         return resolveTargetDisplayName({
             trackingState,
             satelliteDetails,
             monitoredRows,
-            celestialRows: celestialState?.celestialTracks?.celestial || [],
+            celestialRows: targetScene?.celestialTracks?.celestial || [],
         });
-    }, [celestialState?.celestialTracks?.celestial, monitoredRows, satelliteDetails, trackingState]);
-    const minHeight = 200;
-    const maxHeight = 400;
+    }, [monitoredRows, satelliteDetails, targetScene?.celestialTracks?.celestial, trackingState]);
     const hasLoadedFromStorageRef = useRef(false);
     const isLoadingRef = useRef(false);
     const curveCalcInFlightRef = useRef(false);
@@ -576,6 +780,30 @@ const NextPassesIsland = React.memo(function NextPassesIsland() {
     const attemptedCurvePassKeysRef = useRef(new Set());
     const [quickFilterPreset, setQuickFilterPreset] = useState('all');
     const [filterNowMs, setFilterNowMs] = useState(() => Date.now());
+    // Store the pass and pointer position together so actions always target the
+    // row that opened the menu, even while live pass data continues updating.
+    const [passContextMenu, setPassContextMenu] = useState(null);
+    const [satelliteEditDialogOpen, setSatelliteEditDialogOpen] = useState(false);
+    const [transmittersDialogOpen, setTransmittersDialogOpen] = useState(false);
+    const [contextSatelliteForDialogs, setContextSatelliteForDialogs] = useState(null);
+    const activeSatellite = useMemo(() => {
+        const details = satelliteData?.details || {};
+        const noradId = details.norad_id ?? satelliteId ?? trackingState?.norad_id ?? null;
+        return {
+            ...details,
+            norad_id: noradId,
+            name: details.name || trackingState?.target_name || (noradId != null ? `NORAD ${noradId}` : ''),
+            group_id: details.group_id || trackingState?.group_id || '',
+            transmitters: satelliteData?.transmitters || [],
+        };
+    }, [satelliteData?.details, satelliteData?.transmitters, satelliteId, trackingState?.group_id, trackingState?.norad_id, trackingState?.target_name]);
+    const {
+        setAsTarget,
+        dialog: rotatorSelectionDialog,
+    } = useSatelliteTargetAction({
+        satellite: contextSatelliteForDialogs || activeSatellite,
+        groupId: trackingState?.group_id || null,
+    });
     const nonSatellitePayload = useMemo(
         () => buildTargetCelestialPayload({
             trackingState,
@@ -586,20 +814,20 @@ const NextPassesIsland = React.memo(function NextPassesIsland() {
     );
     const nonSatellitePasses = useMemo(
         () => filterPassesForTargetWindow({
-            passes: celestialState?.celestialTracks?.celestial_passes || [],
+            passes: targetScene?.celestialTracks?.celestial_passes || [],
             targetKey,
             nextPassesHours,
             nowMs: filterNowMs,
         }),
-        [celestialState?.celestialTracks?.celestial_passes, filterNowMs, nextPassesHours, targetKey],
+        [filterNowMs, nextPassesHours, targetKey, targetScene?.celestialTracks?.celestial_passes],
     );
     const nonSatelliteTracks = useMemo(() => {
-        const rows = Array.isArray(celestialState?.celestialTracks?.celestial)
-            ? celestialState.celestialTracks.celestial
+        const rows = Array.isArray(targetScene?.celestialTracks?.celestial)
+            ? targetScene.celestialTracks.celestial
             : [];
         if (!targetKey) return [];
         return rows.filter((row) => String(row?.target_key || '').trim() === targetKey);
-    }, [celestialState?.celestialTracks?.celestial, targetKey]);
+    }, [targetKey, targetScene?.celestialTracks?.celestial]);
 
     // Load column visibility from localStorage on mount
     useEffect(() => {
@@ -616,7 +844,11 @@ const NextPassesIsland = React.memo(function NextPassesIsland() {
                 const stored = localStorage.getItem('target-passes-table-column-visibility');
                 if (stored) {
                     const parsedVisibility = JSON.parse(stored);
-                    dispatch(setPassesTableColumnVisibility(parsedVisibility));
+                    if (parsedVisibility && typeof parsedVisibility === 'object' && !Array.isArray(parsedVisibility)) {
+                        // Remove the retired column from existing browser preferences.
+                        delete parsedVisibility.transmitter_links;
+                        dispatch(setPassesTableColumnVisibility(parsedVisibility));
+                    }
                 }
             } catch (e) {
                 console.error('Failed to load target passes table column visibility:', e);
@@ -654,7 +886,7 @@ const NextPassesIsland = React.memo(function NextPassesIsland() {
             clearTimeout(curveCalcTimeoutRef.current);
             curveCalcTimeoutRef.current = null;
         }
-    }, [satelliteId, isSatelliteTarget]);
+    }, [satelliteId, isSatelliteTarget, satelliteData?.details?.orbit_payload]);
 
     const handleRefreshPasses = () => {
         if (isSatelliteTarget && satelliteId) {
@@ -667,10 +899,11 @@ const NextPassesIsland = React.memo(function NextPassesIsland() {
             return;
         }
         if (!isSatelliteTarget && nonSatellitePayload) {
-            Promise.all([
-                dispatch(fetchSolarSystemScene({ socket, payload: nonSatellitePayload })),
-                dispatch(fetchCelestialTracks({ socket, payload: nonSatellitePayload })),
-            ]);
+            dispatch(fetchTargetCelestialScene({
+                socket,
+                payload: nonSatellitePayload,
+                requestKey: nonSatelliteSceneRequestKey,
+            }));
         }
     };
 
@@ -687,7 +920,7 @@ const NextPassesIsland = React.memo(function NextPassesIsland() {
         if (!isLocationValid) {
             return undefined;
         }
-        if (!satelliteData?.details?.norad_id || !satelliteData?.details?.tle1 || !satelliteData?.details?.tle2) {
+        if (!satelliteData?.details?.norad_id) {
             return undefined;
         }
         if (!Array.isArray(satellitePasses) || satellitePasses.length === 0) {
@@ -712,11 +945,7 @@ const NextPassesIsland = React.memo(function NextPassesIsland() {
 
         const pendingPassKeys = pendingPasses.map((pass) => getPassCurveKey(pass)).filter(Boolean);
         const satelliteLookup = {
-            [satelliteData.details.norad_id]: {
-                norad_id: satelliteData.details.norad_id,
-                tle1: satelliteData.details.tle1,
-                tle2: satelliteData.details.tle2,
-            },
+            [satelliteData.details.norad_id]: satelliteData.details,
         };
         let cancelled = false;
 
@@ -790,21 +1019,11 @@ const NextPassesIsland = React.memo(function NextPassesIsland() {
         satelliteData?.details?.norad_id,
         satelliteData?.details?.tle1,
         satelliteData?.details?.tle2,
+        satelliteData?.details?.orbit_model_kind,
+        satelliteData?.details?.orbit_format,
+        satelliteData?.details?.orbit_payload,
         satellitePasses,
     ]);
-
-    useEffect(() => {
-        const target = containerRef.current;
-        const observer = new ResizeObserver((entries) => {
-            setContainerHeight(entries[0].contentRect.height);
-        });
-        if (target) {
-            observer.observe(target);
-        }
-        return () => {
-            observer.disconnect();
-        };
-    }, [containerRef]);
 
     const handleColumnVisibilityChange = (newModel) => {
         dispatch(setPassesTableColumnVisibility(newModel));
@@ -818,13 +1037,184 @@ const NextPassesIsland = React.memo(function NextPassesIsland() {
         dispatch(setPassesTableSortModel(newSortModel));
     }, [dispatch]);
 
-    const handleOpenSettings = () => {
-        dispatch(setOpenPassesTableSettingsDialog(true));
-    };
+    const copyTextToClipboard = useCallback(async (text) => {
+        if (navigator?.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+            return;
+        }
 
-    const handleCloseSettings = () => {
-        dispatch(setOpenPassesTableSettingsDialog(false));
-    };
+        const textArea = document.createElement('textarea');
+        textArea.value = text;
+        textArea.setAttribute('readonly', '');
+        textArea.style.position = 'absolute';
+        textArea.style.left = '-9999px';
+        document.body.appendChild(textArea);
+        textArea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textArea);
+    }, []);
+
+    const handleClosePassContextMenu = useCallback(() => {
+        setPassContextMenu(null);
+    }, []);
+
+    const handleSuppressNativeContextMenu = useCallback((event) => {
+        event.preventDefault();
+        if (typeof event.stopPropagation === 'function') {
+            event.stopPropagation();
+        }
+        setPassContextMenu(null);
+    }, []);
+
+    const handlePassRowContextMenu = useCallback((params, event) => {
+        if (!params?.row) {
+            return;
+        }
+        event.preventDefault();
+        if (typeof event.stopPropagation === 'function') {
+            event.stopPropagation();
+        }
+
+        // Target-page pass rows do not always repeat satellite metadata. Merge
+        // the active satellite into the clicked pass before exposing actions.
+        const contextRow = {
+            ...params.row,
+            ...activeSatellite,
+            event_start: params.row.event_start,
+            event_end: params.row.event_end,
+            peak_altitude: params.row.peak_altitude,
+        };
+        setContextSatelliteForDialogs(contextRow);
+        setPassContextMenu({
+            mouseX: event.clientX + 2,
+            mouseY: event.clientY - 6,
+            row: contextRow,
+        });
+    }, [activeSatellite]);
+
+    const buildSchedulerSatellitePayload = useCallback((row) => ({
+        norad_id: row?.norad_id ?? '',
+        name: row?.name || `NORAD ${row?.norad_id ?? ''}`,
+        group_id: row?.group_id || trackingState?.group_id || '',
+    }), [trackingState?.group_id]);
+
+    const handleScheduleObservation = useCallback((row) => {
+        const satellite = buildSchedulerSatellitePayload(row);
+        dispatch(setSelectedMonitoredSatellite(null));
+        dispatch(setMonitoredSatelliteDialogOpen(false));
+        dispatch(setSelectedObservation({
+            name: `${satellite.name} observation`,
+            enabled: true,
+            satellite,
+            pass: null,
+            sessions: [],
+            rotator: {
+                id: null,
+                tracking_enabled: false,
+                unpark_before_tracking: false,
+                park_after_observation: false,
+            },
+            rig: { id: null, doppler_correction: false, vfo: 'VFO_A' },
+        }));
+        dispatch(setDialogOpen(true));
+    }, [buildSchedulerSatellitePayload, dispatch]);
+
+    const handleMonitorSatellite = useCallback((row) => {
+        const satellite = buildSchedulerSatellitePayload(row);
+        dispatch(setSelectedObservation(null));
+        dispatch(setDialogOpen(false));
+        dispatch(setSelectedMonitoredSatellite({
+            enabled: true,
+            satellite,
+            sessions: [],
+            rotator: {
+                id: null,
+                tracking_enabled: false,
+                unpark_before_tracking: false,
+                park_after_observation: false,
+            },
+            rig: { id: null, doppler_correction: false, vfo: 'VFO_A' },
+            min_elevation: 20,
+            task_start_elevation: 10,
+            lookahead_hours: 24,
+        }));
+        dispatch(setMonitoredSatelliteDialogOpen(true));
+    }, [buildSchedulerSatellitePayload, dispatch]);
+
+    const handleSatelliteSaved = useCallback(() => {
+        const noradId = contextSatelliteForDialogs?.norad_id;
+        if (noradId == null || !socket) {
+            return;
+        }
+        dispatch(fetchSatellite({ socket, noradId }));
+    }, [contextSatelliteForDialogs?.norad_id, dispatch, socket]);
+
+    const handlePassMenuAction = useCallback(async (action) => {
+        const row = passContextMenu?.row;
+        if (!row) {
+            return;
+        }
+
+        try {
+            if (action === 'set-target') {
+                await setAsTarget();
+                return;
+            }
+            if (action === 'edit-properties') {
+                setSatelliteEditDialogOpen(true);
+                return;
+            }
+            if (action === 'edit-transmitters') {
+                setTransmittersDialogOpen(true);
+                return;
+            }
+            if (action === 'schedule-observation') {
+                handleScheduleObservation(row);
+                return;
+            }
+            if (action === 'monitor-satellite') {
+                handleMonitorSatellite(row);
+                return;
+            }
+            if (action === 'copy-norad') {
+                await copyTextToClipboard(String(row.norad_id ?? ''));
+                toast.success('NORAD ID copied to clipboard');
+                return;
+            }
+            if (action === 'copy-window') {
+                await copyTextToClipboard(`${row.event_start || '-'} -> ${row.event_end || '-'}`);
+                toast.success('Pass window copied to clipboard');
+                return;
+            }
+            if (action === 'copy-summary') {
+                const summary = `${row.name || '-'} | NORAD ${row.norad_id ?? '-'} | AOS ${row.event_start || '-'} | LOS ${row.event_end || '-'} | Peak ${row.peak_altitude ?? '-'}°`;
+                await copyTextToClipboard(summary);
+                toast.success('Pass summary copied to clipboard');
+            }
+        } catch (error) {
+            toast.error(`Failed to process menu action: ${error?.message || 'Unknown error'}`);
+        } finally {
+            setPassContextMenu(null);
+        }
+    }, [
+        copyTextToClipboard,
+        handleMonitorSatellite,
+        handleScheduleObservation,
+        passContextMenu,
+        setAsTarget,
+    ]);
+
+    const passContextMenuItems = useMemo(() => ([
+        { key: 'set-target', label: earthViewT('satellites_table.context_menu.set_as_target'), opensDialog: true, onClick: () => handlePassMenuAction('set-target') },
+        { key: 'edit-properties', label: earthViewT('satellites_table.context_menu.edit_properties'), opensDialog: true, onClick: () => handlePassMenuAction('edit-properties') },
+        { key: 'edit-transmitters', label: earthViewT('satellites_table.context_menu.edit_transmitters'), opensDialog: true, onClick: () => handlePassMenuAction('edit-transmitters') },
+        { key: 'schedule-observation', label: earthViewT('satellites_table.context_menu.schedule_observation'), opensDialog: true, onClick: () => handlePassMenuAction('schedule-observation') },
+        { key: 'monitor-satellite', label: earthViewT('satellites_table.context_menu.monitor_satellite'), opensDialog: true, onClick: () => handlePassMenuAction('monitor-satellite') },
+        { type: 'divider', key: 'divider-copy' },
+        { key: 'copy-norad', label: earthViewT('satellites_table.context_menu.copy_norad'), onClick: () => handlePassMenuAction('copy-norad') },
+        { key: 'copy-window', label: earthViewT('passes_table.context_menu.copy_pass_window'), onClick: () => handlePassMenuAction('copy-window') },
+        { key: 'copy-summary', label: earthViewT('passes_table.context_menu.copy_pass_summary'), onClick: () => handlePassMenuAction('copy-summary') },
+    ]), [earthViewT, handlePassMenuAction]);
 
     const applyDefaultSort = useCallback(() => {
         dispatch(setPassesTableSortModel([
@@ -896,19 +1286,22 @@ const NextPassesIsland = React.memo(function NextPassesIsland() {
             <CelestialPasses
                 passes={nonSatellitePasses}
                 tracks={nonSatelliteTracks}
-                loading={Boolean(celestialState?.tracksLoading)}
+                monitoredRows={monitoredRows}
+                loading={Boolean(targetScene?.loading)}
                 gridEditable={gridEditable}
                 onRefresh={handleRefreshPasses}
-                refreshDisabled={!socket || !nonSatellitePayload || Boolean(celestialState?.tracksLoading)}
+                refreshDisabled={!socket || !nonSatellitePayload || Boolean(targetScene?.loading)}
             />
         );
     }
 
     return (
         <>
+            {/* Let the table fill the island below its header, including after target switches. */}
+            <Box sx={{height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: 0}}>
             <TitleBar
                 className={getClassNamesBasedOnGridEditing(gridEditable, ["window-title-bar"])}
-                sx={islandTitleBarCompactSx}
+                sx={{...islandTitleBarCompactSx, flexShrink: 0}}
             >
                 <Box sx={{display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', height: '100%'}}>
                     <Box sx={{display: 'flex', alignItems: 'center', flex: 1, minWidth: 0, pr: 1}}>
@@ -928,70 +1321,60 @@ const NextPassesIsland = React.memo(function NextPassesIsland() {
                     </Box>
                     {hasTargets && (
                     <Box sx={{ display: 'flex', gap: 0.5, alignItems: 'center' }}>
-                        <Tooltip title="All passes (Alt+1)">
+                        <Tooltip title={t('next_passes.all_passes_alt_1', { defaultValue: 'All passes (Alt+1)' })}>
                             <span>
                                 <Button
                                     size="small"
                                     variant={quickFilterPreset === 'all' ? 'contained' : 'outlined'}
                                     onClick={() => handleQuickPreset('all')}
                                     sx={quickFilterButtonSx}
-                                    aria-label="All passes"
+                                    aria-label={t('next_passes.all_passes', { defaultValue: 'All passes' })}
                                 >
                                     {useIconQuickFilters ? <DoneAllIcon sx={{ fontSize: isTightHeader ? '0.82rem' : '0.9rem' }} /> : 'All'}
                                 </Button>
                             </span>
                         </Tooltip>
-                        <Tooltip title="Live passes (Alt+2)">
+                        <Tooltip title={t('next_passes.live_passes_alt_2', { defaultValue: 'Live passes (Alt+2)' })}>
                             <span>
                                 <Button
                                     size="small"
                                     variant={quickFilterPreset === 'live' ? 'contained' : 'outlined'}
                                     onClick={() => handleQuickPreset('live')}
                                     sx={quickFilterButtonSx}
-                                    aria-label="Live passes"
+                                    aria-label={t('next_passes.live_passes', { defaultValue: 'Live passes' })}
                                 >
                                     {useIconQuickFilters ? <RadioButtonCheckedIcon sx={{ fontSize: isTightHeader ? '0.82rem' : '0.9rem' }} /> : 'Live'}
                                 </Button>
                             </span>
                         </Tooltip>
-                        <Tooltip title="Live or next 30 minutes (Alt+3)">
+                        <Tooltip title={t('next_passes.live_or_next_30_minutes_alt_3', { defaultValue: 'Live or next 30 minutes (Alt+3)' })}>
                             <span>
                                 <Button
                                     size="small"
                                     variant={quickFilterPreset === 'next30' ? 'contained' : 'outlined'}
                                     onClick={() => handleQuickPreset('next30')}
                                     sx={quickFilterButtonSx}
-                                    aria-label="Next 30 minutes"
+                                    aria-label={t('next_passes.next_30_minutes', { defaultValue: 'Next 30 minutes' })}
                                 >
                                     {useIconQuickFilters ? <AccessTimeFilledIcon sx={{ fontSize: isTightHeader ? '0.82rem' : '0.9rem' }} /> : 'Next 30m'}
                                 </Button>
                             </span>
                         </Tooltip>
-                        <Tooltip title="Highest elevation first (Alt+4)">
+                        <Tooltip title={t('next_passes.highest_elevation_first_alt_4', { defaultValue: 'Highest elevation first (Alt+4)' })}>
                             <span>
                                 <Button
                                     size="small"
                                     variant={quickFilterPreset === 'highEl' ? 'contained' : 'outlined'}
                                     onClick={() => handleQuickPreset('highEl')}
                                     sx={quickFilterButtonSx}
-                                    aria-label="Highest elevation first"
+                                    aria-label={t('next_passes.highest_elevation_first', { defaultValue: 'Highest elevation first' })}
                                 >
                                     {useIconQuickFilters ? <ArrowUpwardRoundedIcon sx={{ fontSize: isTightHeader ? '0.82rem' : '0.9rem' }} /> : 'High El'}
                                 </Button>
                             </span>
                         </Tooltip>
-                        <Tooltip title={t('passes_table_settings.title')}>
-                            <span>
-                                <IconButton
-                                    size="small"
-                                    onClick={handleOpenSettings}
-                                    sx={titleIconButtonSx}
-                                >
-                                    <SettingsIcon fontSize="small" />
-                                </IconButton>
-                            </span>
-                        </Tooltip>
-                        <Tooltip title="Refresh passes (force recalculate)">
+                        <Box ref={setToolbarContainer} />
+                        <Tooltip title={t('next_passes.refresh_passes_force_recalculate', { defaultValue: 'Refresh passes (force recalculate)' })}>
                             <span>
                                 <IconButton
                                     size="small"
@@ -1007,13 +1390,13 @@ const NextPassesIsland = React.memo(function NextPassesIsland() {
                     )}
                 </Box>
             </TitleBar>
-            <div style={{ position: 'relative', display: 'block', height: '100%' }} ref={containerRef}>
-                <div style={{
-                    padding:'0rem 0rem 0rem 0rem',
+                <Box sx={{
                     display: 'flex',
                     flexDirection: 'column',
-                    height: containerHeight - 25,
-                    minHeight,
+                    flex: 1,
+                    minHeight: 0,
+                    minWidth: 0,
+                    overflow: 'hidden',
                 }}>
                     {!hasTargets && (
                         <Box
@@ -1038,16 +1421,17 @@ const NextPassesIsland = React.memo(function NextPassesIsland() {
                                 }}
                             >
                                 <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>
-                                    No targets configured
+                                    {t('next_passes.no_targets_configured', { defaultValue: 'No targets configured' })}
                                 </Typography>
                                 <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
-                                    Add a target to load upcoming passes and visibility windows.
+                                    {t('next_passes.add_a_target_to_load_upcoming_passes_and_visibility_wind', { defaultValue: 'Add a target to load upcoming passes and visibility windows.' })}
                                 </Typography>
                             </Box>
                         </Box>
                     )}
                     {hasTargets && (
                         <MemoizedStyledDataGrid
+                            toolbarContainer={toolbarContainer}
                             satellitePasses={filteredPasses}
                             passesLoading={passesLoading}
                             columnVisibility={passesTableColumnVisibility}
@@ -1056,13 +1440,42 @@ const NextPassesIsland = React.memo(function NextPassesIsland() {
                             onPageSizeChange={handlePageSizeChange}
                             sortModel={passesTableSortModel}
                             onSortModelChange={handleSortModelChange}
+                            scheduledObservations={scheduledObservations}
+                            satelliteId={satelliteId}
+                            onRowContextMenu={handlePassRowContextMenu}
                         />
                     )}
-                </div>
-            </div>
-            <TargetPassesTableSettingsDialog
-                open={openPassesTableSettingsDialog}
-                onClose={handleCloseSettings}
+                </Box>
+            </Box>
+            <RowContextMenu
+                open={Boolean(passContextMenu)}
+                onClose={handleClosePassContextMenu}
+                onSuppressNativeContextMenu={handleSuppressNativeContextMenu}
+                anchorPosition={
+                    passContextMenu
+                        ? { top: passContextMenu.mouseY, left: passContextMenu.mouseX }
+                        : undefined
+                }
+                title={passContextMenu?.row?.name || `NORAD ${passContextMenu?.row?.norad_id ?? '-'}`}
+                noradId={passContextMenu?.row?.norad_id}
+                items={passContextMenuItems}
+            />
+            {rotatorSelectionDialog}
+            <SatelliteEditDialog
+                open={satelliteEditDialogOpen}
+                onClose={() => setSatelliteEditDialogOpen(false)}
+                satelliteData={contextSatelliteForDialogs}
+                onSaved={handleSatelliteSaved}
+            />
+            <TransmittersDialog
+                open={transmittersDialogOpen}
+                onClose={() => setTransmittersDialogOpen(false)}
+                title={earthViewT('satellites_table.context_menu.edit_transmitters_title', {
+                    name: contextSatelliteForDialogs?.name || contextSatelliteForDialogs?.norad_id || '',
+                })}
+                satelliteData={contextSatelliteForDialogs}
+                variant="paper"
+                widthOffsetPx={20}
             />
         </>
     );

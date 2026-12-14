@@ -23,6 +23,7 @@ import logging
 import time
 from typing import Any, Dict, List, Optional, Set, TypedDict, cast
 
+from session.background import background_sessions
 from session.store import active_sdr_clients, get_sdr_session
 from vfos.state import VFOManager
 
@@ -37,6 +38,9 @@ class ClientMetadata(TypedDict, total=False):
     origin: Optional[str]
     referer: Optional[str]
     connected_at: Optional[float]
+    user_id: Optional[str]
+    username: Optional[str]
+    role: Optional[str]
 
 
 class SessionTracker:
@@ -120,6 +124,9 @@ class SessionTracker:
         origin: Optional[str] = None,
         referer: Optional[str] = None,
         connected_at: Optional[float] = None,
+        user_id: Optional[str] = None,
+        username: Optional[str] = None,
+        role: Optional[str] = None,
     ) -> None:
         """
         Set client metadata for a session.
@@ -131,6 +138,9 @@ class SessionTracker:
             origin: HTTP Origin header
             referer: HTTP Referer header
             connected_at: Unix timestamp of connection
+            user_id: Authenticated user UUID (string), when available
+            username: Authenticated username, when available
+            role: Authenticated role, when available
         """
         if session_id not in self._session_metadata:
             self._session_metadata[session_id] = {}
@@ -148,6 +158,12 @@ class SessionTracker:
             metadata["referer"] = referer
         if connected_at is not None:
             metadata["connected_at"] = connected_at
+        if user_id is not None:
+            metadata["user_id"] = user_id
+        if username is not None:
+            metadata["username"] = username
+        if role is not None:
+            metadata["role"] = role
 
         logger.debug(f"Updated metadata for session {session_id}: {metadata}")
 
@@ -327,7 +343,7 @@ class SessionTracker:
         Returns:
             SDR configuration dict or None if session not found
         """
-        return cast(Dict[str, Any] | None, get_sdr_session(session_id))
+        return get_sdr_session(session_id)
 
     def get_all_active_sdrs_with_config(self) -> Dict[str, Dict[str, Any]]:
         """
@@ -416,10 +432,12 @@ class SessionTracker:
                         "vad_close_delay_ms": vfo_state.vad_close_delay_ms,
                         "decoder": vfo_state.decoder,
                         "locked_transmitter_id": vfo_state.locked_transmitter_id,
+                        "doppler_status": vfo_state.doppler_status,
                         "transcription_enabled": vfo_state.transcription_enabled,
                         "transcription_provider": vfo_state.transcription_provider,
                         "transcription_language": vfo_state.transcription_language,
                         "transcription_translate_to": vfo_state.transcription_translate_to,
+                        "transcription_translation_backend": vfo_state.transcription_translation_backend,
                         "parameters_enabled": vfo_state.parameters_enabled,
                     }
 
@@ -430,6 +448,15 @@ class SessionTracker:
                 "metadata": metadata if metadata else {},
                 "is_internal": self.is_internal_session(sid),  # Flag for internal observations
                 "vfos": vfos_state,  # VFO state for all VFOs (1-4)
+                "background": (
+                    {
+                        "enabled": background_sessions.sessions[sid].enabled,
+                        "controller_connected": background_sessions.sessions[sid].controller
+                        is not None,
+                    }
+                    if sid in background_sessions.sessions
+                    else None
+                ),
             }
 
         # Query ProcessManager for process/consumer state

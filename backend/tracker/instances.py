@@ -13,12 +13,14 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+from collections import Counter
+
 from sqlalchemy import select
 
 from common.constants import SocketEvents
 from common.logger import logger
 from db import AsyncSessionLocal
-from db.models import TrackingState
+from db.models import SDRs, TrackingState
 from tracker.contracts import TRACKING_STATE_NAME_PREFIX
 from tracker.runner import (
     assign_rotator_to_tracker,
@@ -37,9 +39,15 @@ def _extract_tracker_id_from_state_name(name: str) -> str:
     return tracker_id
 
 
+def _is_observation_tracker_id(tracker_id: str) -> bool:
+    return tracker_id.startswith("obs-")
+
+
 async def restore_tracker_instances_from_db() -> list[str]:
-    """Restore tracker runtimes/assignments from persisted tracker-scoped tracking_state rows."""
+    """Restore persistent tracker runtimes/assignments from tracker-scoped state rows."""
     restored_tracker_ids: list[str] = []
+    skipped_observation_tracker_ids: list[str] = []
+    restore_candidates: list[tuple[str, dict | None]] = []
     prefix = f"{TRACKING_STATE_NAME_PREFIX}:%"
 
     async with AsyncSessionLocal() as dbsession:
@@ -47,14 +55,58 @@ async def restore_tracker_instances_from_db() -> list[str]:
         result = await dbsession.execute(stmt)
         rows = result.scalars().all()
 
-    for row in rows:
-        tracker_id = _extract_tracker_id_from_state_name(getattr(row, "name", ""))
-        if not tracker_id:
-            continue
+        candidate_rows = []
+        for row in rows:
+            tracker_id = _extract_tracker_id_from_state_name(getattr(row, "name", ""))
+            if not tracker_id:
+                continue
 
+            if _is_observation_tracker_id(tracker_id):
+                # Observation tracker slots are pass-scoped. If one is still persisted
+                # during process startup, the observation executor no longer owns the
+                # runtime context needed to stop it, so restoring it would create a
+                # stale extra tracker process.
+                await dbsession.delete(row)
+                skipped_observation_tracker_ids.append(tracker_id)
+                continue
+
+            value = getattr(row, "value", {}) or {}
+            restore_candidates.append((tracker_id, value if isinstance(value, dict) else None))
+            candidate_rows.append(row)
+
+        # Inspect the complete saved fleet before starting any producer. A
+        # conflicting old assignment must not choose a winner by database order.
+        sdr_ids = {str(identifier) for identifier in (await dbsession.scalars(select(SDRs.id)))}
+        changed = False
+        for kind in ("rotator", "rig"):
+            claims = Counter(
+                str(value[f"{kind}_id"])
+                for _, value in restore_candidates
+                if value
+                and value.get(f"{kind}_id") not in (None, "", "none")
+                and not (kind == "rig" and str(value[f"{kind}_id"]) in sdr_ids)
+            )
+            conflicts = {identifier for identifier, count in claims.items() if count > 1}
+            for index, (tracker_id, value) in enumerate(restore_candidates):
+                if value is None or str(value.get(f"{kind}_id")) not in conflicts:
+                    continue
+                logger.error(
+                    "Clearing conflicting saved %s %s assignment from %s; reassign explicitly",
+                    kind,
+                    value[f"{kind}_id"],
+                    tracker_id,
+                )
+                value = {**value, f"{kind}_id": "none", f"{kind}_state": "disconnected"}
+                candidate_rows[index].value = value
+                restore_candidates[index] = (tracker_id, value)
+                changed = True
+
+        if skipped_observation_tracker_ids or changed:
+            await dbsession.commit()
+
+    for tracker_id, value in restore_candidates:
         manager = get_tracker_manager(tracker_id)
-        value = getattr(row, "value", {}) or {}
-        if isinstance(value, dict):
+        if value is not None:
             assign_rotator_to_tracker(tracker_id, value.get("rotator_id"))
 
         await manager.sync_tracking_state_from_db()
@@ -68,6 +120,13 @@ async def restore_tracker_instances_from_db() -> list[str]:
         )
     else:
         logger.info("No persisted tracker instances found to restore")
+
+    if skipped_observation_tracker_ids:
+        logger.info(
+            "Removed %d stale observation tracker state row(s): %s",
+            len(skipped_observation_tracker_ids),
+            ", ".join(sorted(skipped_observation_tracker_ids)),
+        )
 
     return restored_tracker_ids
 

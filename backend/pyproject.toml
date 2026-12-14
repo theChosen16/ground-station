@@ -37,50 +37,51 @@ classifiers = [
 dependencies = [
     "aiofiles>=24.1.0",
     "aiohappyeyeballs>=2.6.1",
-    "aiohttp>=3.13.3",
+    "aiohttp>=3.14.5",
     "aiosignal>=1.4.0",
     "aiosqlite>=0.21.0",
     "alembic>=1.14.0",
     "annotated-types>=0.7.0",
     "apscheduler>=3.10.4",
-    "anyio>=4.8.0",
+    "anyio>=4.14.2",
     "attrs>=25.3.0",
     "bcrypt>=4.3.0",
     "bidict>=0.23.1",
-    "certifi>=2025.1.31",
+    "certifi>=2026.10.19",
     "cffi>=2.0.0",
     "charset-normalizer>=3.4.1",
     "click>=8.1.8",
     "colorlog>=6.9.0",
     "construct>=2.10.70",
-    "cryptography>=46.0.7",
+    "cryptography>=50.0.0",
     "fastapi>=0.135.3",
     "frozenlist>=1.6.0",
-    "google-genai>=1.62.0",
+    "google-genai>=2.28.0",
     "greenlet>=3.1.1",
     "h11>=0.16.0",
     "httpcore>=1.0.9",
     "httpx>=0.28.1",
-    "idna>=3.10",
+    "idna>=3.15",
     "ifaddr>=0.2.0",
     "jplephem>=2.22",
+    "kaitaistruct>=0.11",
     "langdetect>=1.0.9",
-    "Mako>=1.3.12",
+    "Mako>=1.4.2",
     "MarkupSafe>=3.0.2",
     "multidict>=6.4.3",
     "numpy>=2.3.1",
     "passlib>=1.7.4",
-    "Pillow>=12.2.0",
+    "Pillow>=13.0.0",
     "propcache>=0.3.1",
+    "protobuf>=6.33.6,<8",
     "psutil>=7.2.0",
     "pycparser>=2.22",
-    "pydantic>=2.10.6",
-    "pydantic_core>=2.27.2",
-    "PyJWT>=2.12.0",
+    "pydantic>=2.12.5",
+    "pydantic_core>=2.41.5",
+    "PyJWT>=2.15.0",
     "pyrtlsdr>=0.3.0",
-    "python-engineio>=4.11.2",
-    "python-socketio>=5.12.1",
-    "reedsolo>=1.7.0",
+    "python-engineio>=4.13.2",
+    "python-socketio>=5.16.2",
     "PyYAML>=6.0.2",
     "requests>=2.32.3",
     "scikit-learn>=1.6.1",
@@ -93,16 +94,17 @@ dependencies = [
     "sniffio>=1.3.1",
     "sounddevice>=0.5.2",
     "SQLAlchemy>=2.0.39",
-    "starlette>=0.49.1",
-    "typing_extensions>=4.12.2",
-    "urllib3>=2.7.0",
+    "starlette>=1.3.1",
+    "typing_extensions>=4.14.0",
+    "timezonefinder>=8.3.0",
+    "urllib3>=2.8.0",
     "uvicorn>=0.34.0",
     "webrtcvad-wheels>=2.0.14",
     "websocket-client>=1.8.0",
     "websockets>=14.0",
     "wsproto>=1.2.0",
-    "yarl>=1.20.0",
-    "zeroconf>=0.146.5",
+    "yarl>=1.25.1",
+    "zeroconf>=0.149.16",
 ]
 
 # Optional dependency groups
@@ -113,7 +115,7 @@ dev = [
     "pytest-asyncio>=0.24.0",
     "pytest-cov>=6.0.0",
     # Code quality
-    "black>=26.3.1",
+    "black>=26.10.1",
     "flake8>=7.1.1",
     "mypy>=1.14.0",
     "isort>=5.13.2",
@@ -141,6 +143,9 @@ ground-station = "app:main"
 where = ["."]
 include = ["*"]
 exclude = ["tests*", "venv*", ".venv*"]
+
+[tool.setuptools.package-data]
+fft = ["palettes.json"]
 
 [tool.black]
 line-length = 100
@@ -197,12 +202,27 @@ exclude = [
     "^tests/",
 ]
 explicit_package_bases = true
-mypy_path = "."
+# Keep module names consistent when pre-commit runs from the repository root.
+mypy_path = "$MYPY_CONFIG_FILE_DIR"
+
+[[tool.mypy.overrides]]
+module = "telemetry.parsers.gen.meshtastic"
+# Protoc builds message classes dynamically from the serialized descriptor.
+follow_imports = "skip"
 
 [[tool.mypy.overrides]]
 module = [
     "db",
     "db.*",
+]
+follow_imports = "skip"
+
+[[tool.mypy.overrides]]
+# The hook's environment has no alembic installed, and the migration scripts'
+# folder, also named alembic, would be taken for the package.
+module = [
+    "alembic",
+    "alembic.*",
 ]
 follow_imports = "skip"
 
@@ -226,7 +246,7 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 minversion = "8.0"
 testpaths = ["tests"]
-python_files = "test_*.py"
+python_files = ["test*.py"]
 python_classes = "Test*"
 python_functions = "test_*"
 asyncio_mode = "auto"

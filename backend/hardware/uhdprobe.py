@@ -9,6 +9,7 @@ import sys
 
 import yaml
 
+from common.errors import format_device_error
 from common.logconfig import resolve_log_config_path
 
 # Try to import UHD with path handling
@@ -80,6 +81,7 @@ def probe_local_uhd_usrp(sdr_details):
     capabilities = {
         "agc": {"supported_rx": False, "supported_tx": False, "settings": []},
         "bandwidths": {"rx": [], "tx": []},
+        "bandwidth_ranges": {"rx": [], "tx": []},
         "bias_t": {"supported": False, "keys": [], "value": None},
         "clock_rate": None,
         "clock_rates": [],
@@ -99,6 +101,7 @@ def probe_local_uhd_usrp(sdr_details):
     reply["log"].append(f"INFO: Connecting to local UHD/USRP device with details: {sdr_details}")
 
     usrp = None
+    stage = "preparing device selection"
     try:
         # Get device parameters
         base_device_args = sdr_details.get("device_args", "")
@@ -114,27 +117,38 @@ def probe_local_uhd_usrp(sdr_details):
             reply["log"].append(f"INFO: Looking for device with serial: {serial_number}")
 
             # Discover all USRP devices (no type filter)
+            stage = "discovering devices"
             discovered_devices = uhd.find("")
             reply["log"].append(f"INFO: Found {len(discovered_devices)} USRP device(s)")
 
             # Find the device matching the serial
+            stage = "selecting device"
             device_args = None
+            discovered_serials = []
             for dev in discovered_devices:
                 dev_string = dev.to_string()
                 reply["log"].append(f"INFO: Discovered: {dev_string}")
 
-                # Parse to check serial
-                if f"serial={serial_number}" in dev_string:
+                # Match the whole serial and retain discovered serials for the error reply.
+                parts = [part.strip() for part in dev_string.split(",")]
+                device_serials = [
+                    part.split("=", 1)[1] for part in parts if part.startswith("serial=")
+                ]
+                discovered_serials.extend(device_serials)
+                if str(serial_number) in device_serials:
                     # Use the discovery string but remove the serial key to avoid lookup failure
                     # Keep other identifiers like type, name, product, addr (for network devices)
-                    parts = dev_string.split(",")
                     filtered_parts = [p for p in parts if not p.startswith("serial=")]
                     device_args = ",".join(filtered_parts)
                     reply["log"].append(f"INFO: Matched device, using args: {device_args}")
                     break
 
             if not device_args:
-                raise Exception(f"Device with serial {serial_number} not found")
+                available = ", ".join(discovered_serials) if discovered_serials else "none reported"
+                raise LookupError(
+                    f"No matching USRP among {len(discovered_devices)} discovered device(s); "
+                    f"available serials: {available}"
+                )
         else:
             # No serial specified, use base_device_args or discover first device
             if base_device_args:
@@ -152,7 +166,9 @@ def probe_local_uhd_usrp(sdr_details):
         reply["log"].append(f"INFO: Final device args: '{device_args}', channel: {channel}")
 
         # Create the USRP device instance
+        stage = "opening device"
         usrp = uhd.usrp.MultiUSRP(device_args)
+        stage = "probing device capabilities"
 
         # Get device information
         device_info = usrp.get_pp_string()
@@ -167,7 +183,7 @@ def probe_local_uhd_usrp(sdr_details):
                     # Method 1: Try getting from mboard sensor
                     connected_serial = usrp.get_mboard_sensor("serial", 0).value
                     reply["log"].append(f"INFO: Connected device serial: {connected_serial}")
-                except:
+                except Exception:
                     # Method 2: Try getting from device args in pp_string
                     pp_string = usrp.get_pp_string()
                     if "serial=" in pp_string:
@@ -455,12 +471,26 @@ def probe_local_uhd_usrp(sdr_details):
         try:
             rx_bw_range = usrp.get_rx_bandwidth_range(channel)
             capabilities["bandwidths"]["rx"] = [rx_bw_range.start(), rx_bw_range.stop()]
+            capabilities["bandwidth_ranges"]["rx"] = [
+                {
+                    "min": rx_bw_range.start(),
+                    "max": rx_bw_range.stop(),
+                    "step": rx_bw_range.step(),
+                }
+            ]
         except Exception as e:
             reply["log"].append(f"INFO: RX bandwidth range not available: {e}")
 
         try:
             tx_bw_range = usrp.get_tx_bandwidth_range(channel)
             capabilities["bandwidths"]["tx"] = [tx_bw_range.start(), tx_bw_range.stop()]
+            capabilities["bandwidth_ranges"]["tx"] = [
+                {
+                    "min": tx_bw_range.start(),
+                    "max": tx_bw_range.stop(),
+                    "step": tx_bw_range.step(),
+                }
+            ]
         except Exception as e:
             reply["log"].append(f"INFO: TX bandwidth range not available: {e}")
 
@@ -545,9 +575,15 @@ def probe_local_uhd_usrp(sdr_details):
         reply["success"] = True
 
     except Exception as e:
-        reply["log"].append(f"ERROR: Error connecting to UHD/USRP device: {str(e)}")
+        error_message = format_device_error(
+            "UHD",
+            stage,
+            e,
+            serial=sdr_details.get("serial"),
+        )
+        reply["log"].append(f"ERROR: {error_message}")
         reply["success"] = False
-        reply["error"] = str(e)
+        reply["error"] = error_message
 
     finally:
         # Clean up - UHD handles device cleanup automatically

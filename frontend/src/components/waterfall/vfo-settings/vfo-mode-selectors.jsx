@@ -5,7 +5,7 @@
  */
 
 import React from 'react';
-import { Box, Typography, ToggleButtonGroup, ToggleButton, Link, Tooltip } from '@mui/material';
+import { Box, Button, Typography, ToggleButtonGroup, ToggleButton, Tooltip } from '@mui/material';
 import SettingsIcon from '@mui/icons-material/Settings';
 import { useTranslation } from 'react-i18next';
 import { BANDWIDTHS, STEP_SIZES } from './vfo-constants.js';
@@ -61,6 +61,56 @@ const toggleButtonStyles = {
         }
     }
 };
+
+// Both options dialogs use the same trigger so their layout and interaction states match.
+const OptionsDialogButton = ({ disabled, onClick, summary, ariaLabel, status }) => (
+    <Button
+        fullWidth
+        size="small"
+        variant="outlined"
+        disabled={disabled}
+        onClick={onClick}
+        aria-label={`${ariaLabel}: ${summary}${status ? `, ${status}` : ''}`}
+        sx={{
+            minHeight: 34,
+            px: 1.5,
+            py: 0.75,
+            borderRadius: 1,
+            borderColor: 'divider',
+            backgroundColor: 'action.hover',
+            color: 'text.secondary',
+            fontSize: '0.8rem',
+            fontWeight: 400,
+            textTransform: 'none',
+            '&:hover': {
+                borderColor: 'text.disabled',
+                backgroundColor: 'action.selected',
+            },
+            '&.Mui-focusVisible': {
+                outline: '2px solid',
+                outlineColor: 'primary.main',
+                outlineOffset: 2,
+            },
+            '&.Mui-disabled': {
+                borderColor: 'divider',
+                backgroundColor: 'action.disabledBackground',
+                opacity: 0.5,
+            },
+        }}
+    >
+        <Box sx={{ display: 'grid', gridTemplateColumns: '2.5rem minmax(0, 1fr) 2.5rem', alignItems: 'center', width: '100%' }}>
+            <SettingsIcon sx={{ fontSize: '1rem', justifySelf: 'start' }} />
+            <Box component="span" sx={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontFamily: 'monospace', textAlign: 'center' }}>
+                {summary}
+            </Box>
+            {status && (
+                <Box component="span" sx={{ justifySelf: 'end', px: 0.5, border: '1px solid', borderColor: 'divider', borderRadius: 0.5, fontSize: '0.7rem', lineHeight: 1.4 }}>
+                    {status}
+                </Box>
+            )}
+        </Box>
+    </Button>
+);
 
 /**
  * Step Size Selector Component
@@ -171,7 +221,9 @@ export const TranscriptionSelector = ({
         if (!vfo?.transcriptionEnabled) return '- no transcription -';
 
         const sourceLang = vfo.transcriptionLanguage || 'auto';
-        const translateTo = vfo.transcriptionTranslateTo || 'none';
+        const translateTo = vfo.transcriptionProvider !== 'gemini' && vfo.transcriptionTranslationBackend === 'none'
+            ? 'none'
+            : (vfo.transcriptionTranslateTo || 'none');
 
         const sourceFlag = flagMap[sourceLang] || '🏳️';
         const sourceDisplay = langMap[sourceLang] || sourceLang.toUpperCase();
@@ -192,7 +244,7 @@ export const TranscriptionSelector = ({
             <ToggleButtonGroup
                 value={currentValue}
                 exclusive
-                disabled={!vfoActive || (!geminiConfigured && !deepgramConfigured)}
+                disabled={!vfoActive}
                 onChange={(event, newValue) => {
                     if (newValue !== null && newValue !== currentValue) {
                         const newEnabled = newValue !== 'none';
@@ -209,56 +261,19 @@ export const TranscriptionSelector = ({
                 <ToggleButton value="deepgram" disabled={!deepgramConfigured}>
                     {t('vfo.transcription_modes.deepgram', 'Deepgram')}
                 </ToggleButton>
+                <ToggleButton value="parakeet">
+                    {t('vfo.transcription_modes.parakeet', 'Parakeet')}
+                </ToggleButton>
             </ToggleButtonGroup>
 
-            {/* API Key notifications */}
-            {!geminiConfigured && !deepgramConfigured && (
-                <Typography variant="caption" sx={{ mt: 0.5, display: 'block', color: 'text.disabled', fontSize: '0.7rem', fontStyle: 'italic' }}>
-                    {t('vfo.api_key_required', 'API key required in Settings')}
-                </Typography>
-            )}
-
-            {/* Transcription Parameters Link */}
+            {/* Transcription options */}
             <Box sx={{ mt: 1.5, width: '100%' }}>
-                <Link
-                    component="button"
-                    variant="body2"
-                    disabled={!vfoActive || !vfo?.transcriptionEnabled || !geminiConfigured}
+                <OptionsDialogButton
+                    disabled={!vfoActive || !vfo?.transcriptionEnabled}
                     onClick={onOpenParamsDialog}
-                    sx={{
-                        width: '100%',
-                        fontSize: '0.8rem',
-                        color: 'text.primary',
-                        textDecoration: 'none',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 0.75,
-                        py: 0.75,
-                        px: 1.5,
-                        borderRadius: 1,
-                        backgroundColor: 'rgba(255, 255, 255, 0.05)',
-                        border: '1px solid rgba(255, 255, 255, 0.1)',
-                        transition: 'all 0.2s ease',
-                        '&:hover:not(.Mui-disabled)': {
-                            backgroundColor: 'rgba(255, 255, 255, 0.08)',
-                            borderColor: 'rgba(255, 255, 255, 0.2)',
-                        },
-                        '&.Mui-disabled': {
-                            backgroundColor: 'rgba(255, 255, 255, 0.02)',
-                            borderColor: 'rgba(255, 255, 255, 0.05)',
-                            color: 'rgba(255, 255, 255, 0.3)',
-                            opacity: 0.5,
-                            cursor: 'not-allowed',
-                        },
-                        cursor: 'pointer',
-                    }}
-                >
-                    <SettingsIcon sx={{ fontSize: '1rem', color: 'text.secondary', flexShrink: 0 }} />
-                    <Box component="span" sx={{ fontFamily: 'monospace', color: 'text.secondary', flex: 1, textAlign: 'center' }}>
-                        {getTranscriptionSummary()}
-                    </Box>
-                </Link>
+                    summary={getTranscriptionSummary()}
+                    ariaLabel={t('vfo.transcription_options', { defaultValue: 'Transcription options' })}
+                />
             </Box>
         </Box>
     );
@@ -293,11 +308,15 @@ export const DataDecoderSelector = ({
                 const updates = { decoder: newValue, mode: 'none' };
 
                 // Set bandwidth based on decoder type
-                if (newValue === 'sstv') updates.bandwidth = 3300;
-                else if (newValue === 'apt') updates.bandwidth = 40000;
+                // The decoder receives RF IQ; its FM channel must include the audio sidebands.
+                if (newValue === 'sstv') updates.bandwidth = 12500;
+                else if (newValue === 'geoscanimage') updates.bandwidth = 20000;
                 else if (newValue === 'lora') updates.bandwidth = 500000;
+                else if (newValue === 'gnss') updates.bandwidth = 2000000;
                 else if (newValue === 'morse') updates.bandwidth = 2500;
-                else if (newValue === 'afsk') updates.bandwidth = 3300;
+                else if (newValue === 'aprs') updates.bandwidth = 12500;
+                else if (newValue === 'radiosonde') updates.bandwidth = 20000;
+                else if (newValue === 'adsb') updates.bandwidth = 2000000;
                 else if (['gmsk', 'gfsk', 'bpsk'].includes(newValue)) {
                     const lockedTransmitterTrackerId = vfo?.lockedTransmitterTrackerId;
                     const lockedTransmitter = vfo?.lockedTransmitterId
@@ -332,7 +351,7 @@ export const DataDecoderSelector = ({
                 {t('vfo.data_decoders', 'Data Decoders')}
             </Typography>
             <Typography variant="caption" sx={{ mb: 1, display: 'block', color: 'text.disabled', fontSize: '0.7rem' }}>
-                {t('vfo.data_decoders_help', 'An internal FM or SSB demodulator will be spun up as needed to decode some modes')}
+                {t('vfo.data_decoders_help', 'Extract data from the signal.')}
             </Typography>
             <ToggleButtonGroup
                 value={decoder || 'none'}
@@ -350,7 +369,10 @@ export const DataDecoderSelector = ({
                     { value: 'gmsk', label: t('vfo.decoders_modes.gmsk', 'GMSK') },
                     { value: 'gfsk', label: t('vfo.decoders_modes.gfsk', 'GFSK') },
                     { value: 'bpsk', label: t('vfo.decoders_modes.bpsk', 'BPSK') },
-                    { value: 'afsk', label: t('vfo.decoders_modes.afsk', 'AFSK') }
+                    { value: 'aprs', label: t('vfo.decoders_modes.aprs', 'APRS') },
+                    { value: 'radiosonde', label: t('vfo.decoders_modes.radiosonde', 'Radiosonde') },
+                    { value: 'adsb', label: 'ADS-B' },
+                    { value: 'gnss', label: t('vfo.decoders_modes.gnss', 'GNSS') }
                 ].map(({ value, label }) => {
                     const supported = isDecoderSupported(value);
                     const button = (
@@ -373,57 +395,19 @@ export const DataDecoderSelector = ({
                 })}
             </ToggleButtonGroup>
 
-            {/* Decoder Parameters Link */}
+            {/* Decoder options */}
             <Box sx={{ mt: 1.5, width: '100%' }}>
-                <Link
-                    component="button"
-                    variant="body2"
+                <OptionsDialogButton
                     disabled={!vfoActive || !decoder || decoder === 'none'}
                     onClick={onOpenParamsDialog}
-                    sx={{
-                        width: '100%',
-                        fontSize: '0.8rem',
-                        color: 'text.primary',
-                        textDecoration: 'none',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        gap: 0.75,
-                        py: 0.75,
-                        px: 1.5,
-                        borderRadius: 1,
-                        backgroundColor: vfo?.parametersEnabled ? 'rgba(33, 150, 243, 0.08)' : 'rgba(255, 255, 255, 0.05)',
-                        border: vfo?.parametersEnabled ? '1px solid rgba(33, 150, 243, 0.3)' : '1px solid rgba(255, 255, 255, 0.1)',
-                        transition: 'all 0.2s ease',
-                        '&:hover:not(.Mui-disabled)': {
-                            backgroundColor: vfo?.parametersEnabled ? 'rgba(33, 150, 243, 0.12)' : 'rgba(255, 255, 255, 0.08)',
-                            borderColor: vfo?.parametersEnabled ? 'rgba(33, 150, 243, 0.4)' : 'rgba(255, 255, 255, 0.2)',
-                        },
-                        '&.Mui-disabled': {
-                            backgroundColor: 'rgba(255, 255, 255, 0.02)',
-                            borderColor: 'rgba(255, 255, 255, 0.05)',
-                            color: 'rgba(255, 255, 255, 0.3)',
-                            opacity: 0.5,
-                            cursor: 'not-allowed',
-                        },
-                        cursor: 'pointer',
-                    }}
-                >
-                    <SettingsIcon sx={{ fontSize: '1rem', color: vfo?.parametersEnabled ? 'primary.main' : 'text.secondary' }} />
-                    <Box
-                        component="span"
-                        sx={{
-                            fontFamily: 'monospace',
-                            color: 'text.secondary',
-                            flex: 1,
-                            textDecoration: decoder && decoder !== 'none' && !vfo?.parametersEnabled ? 'line-through' : 'none',
-                        }}
-                    >
-                        {decoder === 'none' || !decoder
-                            ? '- no decoder -'
-                            : (formatDecoderParamsSummary(vfo) || 'Decoder Parameters')}
-                    </Box>
-                </Link>
+                    summary={decoder === 'none' || !decoder
+                        ? '- no decoder -'
+                        : (formatDecoderParamsSummary(vfo) || 'Decoder Parameters')}
+                    ariaLabel={t('vfo.decoder_options', { defaultValue: 'Decoder options' })}
+                    status={decoder && decoder !== 'none' && vfo?.parametersEnabled === false
+                        ? t('vfo.decoder_parameters_off', { defaultValue: 'Off' })
+                        : null}
+                />
             </Box>
         </Box>
     );

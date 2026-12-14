@@ -22,6 +22,7 @@ import { Handle, Position } from 'reactflow';
 import { Paper, Box, Typography, Chip, Divider, Stack, Tooltip } from '@mui/material';
 import { useUserTimeSettings } from '../../hooks/useUserTimeSettings.jsx';
 import { formatDateTime } from '../../utils/date-time.js';
+import { useTranslation } from 'react-i18next';
 
 const formatRate = (rate) => {
     if (rate === null || rate === undefined) return 'N/A';
@@ -77,7 +78,7 @@ const truncateId = (id, length = 8) => {
     return id.substring(0, length) + '...';
 };
 
-const MetricRow = ({ label, value, unit }) => (
+const MetricRow = ({ label, value, unit, valueColor = 'text.primary' }) => (
     <Box sx={{ display: 'flex', justifyContent: 'space-between', my: 0.2, alignItems: 'baseline' }}>
         <Typography 
             variant="caption" 
@@ -98,6 +99,7 @@ const MetricRow = ({ label, value, unit }) => (
                 letterSpacing: '0.02em',
                 minWidth: '60px',
                 textAlign: 'right',
+                color: valueColor,
             }}
         >
             {value} {unit && <span style={{ fontSize: '0.85em', opacity: 0.6, fontFamily: 'inherit' }}>{unit}</span>}
@@ -105,7 +107,90 @@ const MetricRow = ({ label, value, unit }) => (
     </Box>
 );
 
+const formatMilliseconds = (milliseconds) => {
+    if (milliseconds === null || milliseconds === undefined) return 'N/A';
+    if (milliseconds >= 1000) return `${(milliseconds / 1000).toFixed(2)}s`;
+    if (milliseconds >= 100) return `${milliseconds.toFixed(0)}ms`;
+    return `${milliseconds.toFixed(1)}ms`;
+};
+
+const getTimingStages = (component) => (
+    component?.timing?.stages || component?.stats?.timing?.stages || {}
+);
+
+const getProcessingColor = (rtf) => {
+    if (rtf === undefined) return 'text.primary';
+    if (rtf >= 1) return 'error.main';
+    if (rtf >= 0.5) return 'warning.main';
+    return 'success.main';
+};
+
+const getLatencyColor = (milliseconds) => {
+    if (milliseconds === undefined) return 'text.primary';
+    if (milliseconds >= 500) return 'error.main';
+    if (milliseconds >= 100) return 'warning.main';
+    return 'success.main';
+};
+
+const getInputQueueAge = (component) => {
+    const stages = getTimingStages(component);
+    return stages.queue_age || stages.source_queue_age;
+};
+
+const ProcessingMetrics = ({ component }) => {
+    const { t } = useTranslation('common');
+    const stages = getTimingStages(component);
+    // Broadcasters have fan-out work rather than a DSP processing stage.
+    const processing = stages.processing || stages.fanout;
+    const pipelineAge = stages.pipeline_age;
+
+    if (!processing && !pipelineAge) return null;
+
+    const rtf = processing?.p95_rtf;
+    const processingColor = getProcessingColor(rtf);
+    const details = Object.entries(stages)
+        .map(([name, summary]) => {
+            const rtfSuffix = summary.p95_rtf === undefined ? '' : `, RTF ${summary.p95_rtf.toFixed(2)}`;
+            return `${name}: p95 ${formatMilliseconds(summary.p95_ms)}${rtfSuffix}`;
+        })
+        .join('\n');
+
+    return (
+        <Box>
+            <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{details}</span>} arrow>
+                <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em', cursor: 'help' }}>
+                    {t('flow_node.processing', { defaultValue: 'Processing' })}
+                </Typography>
+            </Tooltip>
+            <Stack spacing={0.25}>
+                {processing && (
+                    <MetricRow
+                        label={t('flow_node.p95', { defaultValue: 'P95' })}
+                        value={formatMilliseconds(processing.p95_ms)}
+                        valueColor={processingColor}
+                    />
+                )}
+                {rtf !== undefined && (
+                    <MetricRow
+                        label={t('flow_node.p95_rtf', { defaultValue: 'P95 RTF' })}
+                        value={rtf.toFixed(2)}
+                        valueColor={processingColor}
+                    />
+                )}
+                {pipelineAge && (
+                    <MetricRow
+                        label={t('flow_node.e2e', { defaultValue: 'E2E' })}
+                        value={formatMilliseconds(pipelineAge.p95_ms)}
+                        valueColor={getLatencyColor(pipelineAge.p95_ms)}
+                    />
+                )}
+            </Stack>
+        </Box>
+    );
+};
+
 const CpuMemoryBars = ({ cpuPercent, memoryMb, memoryPercent }) => {
+    const { t } = useTranslation('common');
     const hasCpu = cpuPercent !== null && cpuPercent !== undefined;
     const hasMemory = memoryMb !== undefined && memoryPercent !== undefined;
     const cappedCpuPercent = Math.min(cpuPercent || 0, 100);
@@ -128,7 +213,7 @@ const CpuMemoryBars = ({ cpuPercent, memoryMb, memoryPercent }) => {
         return (
             <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', minHeight: '80px' }}>
                 <Typography variant="caption" sx={{ color: 'text.secondary', opacity: 0.5, fontSize: '0.65rem' }}>
-                    No metrics
+                    {t('flow_node.no_metrics', { defaultValue: 'No metrics' })}
                 </Typography>
             </Box>
         );
@@ -140,7 +225,7 @@ const CpuMemoryBars = ({ cpuPercent, memoryMb, memoryPercent }) => {
             {hasCpu && (
                 <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
                     <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', mb: 0.5, fontSize: '0.65rem', opacity: 0.7 }}>
-                        CPU
+                        {t('flow_node.cpu', { defaultValue: 'CPU' })}
                     </Typography>
                     <Box sx={{
                         flex: 1,
@@ -174,7 +259,7 @@ const CpuMemoryBars = ({ cpuPercent, memoryMb, memoryPercent }) => {
             {hasMemory && (
                 <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
                     <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', mb: 0.5, fontSize: '0.65rem', opacity: 0.7 }}>
-                        MEM
+                        {t('flow_node.mem', { defaultValue: 'MEM' })}
                     </Typography>
                     <Box sx={{
                         flex: 1,
@@ -208,6 +293,7 @@ const CpuMemoryBars = ({ cpuPercent, memoryMb, memoryPercent }) => {
 };
 
 export const ComponentNode = ({ data }) => {
+    const { t } = useTranslation('common');
     const { component, type, inputCount = 1, outputCount = 1 } = data;
     const { timezone, locale } = useUserTimeSettings();
 
@@ -216,6 +302,14 @@ export const ComponentNode = ({ data }) => {
     const isTracker = type === 'tracker';
     const isIQBroadcaster = type === 'broadcaster' && component.broadcaster_type === 'iq';
     const isAudioBroadcaster = type === 'broadcaster' && component.broadcaster_type === 'audio';
+    const timingStages = getTimingStages(component);
+    const hasProcessingMetrics = (
+        ['broadcaster', 'fft', 'demodulator', 'streamer'].includes(type)
+        && Boolean(timingStages.processing || timingStages.fanout || timingStages.pipeline_age)
+    );
+    const hasInputQueueAge = Boolean(getInputQueueAge(component));
+    // The Airspy workers report their device's loss as dropped_samples.
+    const receiverLoss = component.stats?.lost_samples ?? component.stats?.dropped_samples;
     const isIQDecoder = (
         type === 'decoder' && (
             component.type === 'BPSKDecoder' ||
@@ -268,7 +362,9 @@ export const ComponentNode = ({ data }) => {
                 elevation={1}
                 sx={{
                     p: 0,
-                    minWidth: (type === 'fft' || type === 'worker' || type === 'tracker' || type === 'decoder') ? 380 : 280,
+                    minWidth: hasProcessingMetrics
+                        ? (type === 'fft' ? 500 : 390)
+                        : (type === 'fft' || type === 'worker' || type === 'tracker' || type === 'decoder') ? 380 : 280,
                     backgroundColor: (theme) => theme.palette.background?.paper || theme.palette.background.paper,
                     // Remove outside border entirely
                     border: 0,
@@ -309,7 +405,7 @@ export const ComponentNode = ({ data }) => {
                         {(type === 'decoder' || type === 'demodulator') && component?.stats?.is_sleeping && (
                             <Chip
                                 size="small"
-                                label="Sleeping"
+                                label={t('flow_node.sleeping', { defaultValue: 'Sleeping' })}
                                 color="warning"
                                 variant="filled"
                                 sx={{
@@ -358,10 +454,16 @@ export const ComponentNode = ({ data }) => {
 
                 <Divider sx={{ opacity: 0.6 }} />
 
-                {/* Metrics - Two or Three column layout with dividers */}
+                {/* Processing timing gets its own column between pipeline input and output. */}
                 <Box sx={{
                     display: 'grid',
-                    gridTemplateColumns: (type === 'fft' || type === 'worker' || type === 'tracker' || type === 'decoder') ? 'minmax(85px, 1fr) auto 90px auto minmax(85px, 1fr)' : '1fr auto 1fr',
+                    gridTemplateColumns: hasProcessingMetrics
+                        ? (type === 'fft'
+                            ? 'minmax(85px, 1fr) auto minmax(95px, 1fr) auto 90px auto minmax(85px, 1fr)'
+                            : 'minmax(85px, 1fr) auto minmax(95px, 1fr) auto minmax(85px, 1fr)')
+                        : (type === 'fft' || type === 'worker' || type === 'tracker' || type === 'decoder')
+                            ? 'minmax(85px, 1fr) auto 90px auto minmax(85px, 1fr)'
+                            : '1fr auto 1fr',
                     gap: 0.75,
                     p: 1,
                     backgroundColor: (theme) => theme.palette.background?.paper || theme.palette.background.paper,
@@ -372,20 +474,20 @@ export const ComponentNode = ({ data }) => {
                             {/* Left column - Processing */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    Processing
+                                    {t('flow_node.processing', { defaultValue: 'Processing' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Cycles"
+                                        label={t('flow_node.cycles', { defaultValue: 'Cycles' })}
                                         value={formatNumber(component.stats?.tracking_cycles)}
                                     />
                                     <MetricRow
-                                        label="Rate"
+                                        label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                         value={formatRate(component.rates?.tracking_cycles_per_sec)}
                                         unit="/s"
                                     />
                                     <MetricRow
-                                        label="DB Queries"
+                                        label={t('flow_node.db_queries', { defaultValue: 'DB Queries' })}
                                         value={formatNumber(component.stats?.db_queries)}
                                     />
                                 </Stack>
@@ -405,20 +507,20 @@ export const ComponentNode = ({ data }) => {
                             {/* Right column - Output */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    Output
+                                    {t('flow_node.output', { defaultValue: 'Output' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Updates"
+                                        label={t('flow_node.updates', { defaultValue: 'Updates' })}
                                         value={formatNumber(component.stats?.updates_sent)}
                                     />
                                     <MetricRow
-                                        label="Rate"
+                                        label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                         value={formatRate(component.rates?.updates_per_sec)}
                                         unit="/s"
                                     />
                                     <MetricRow
-                                        label="Commands"
+                                        label={t('flow_node.commands', { defaultValue: 'Commands' })}
                                         value={formatNumber(component.stats?.commands_processed)}
                                     />
                                 </Stack>
@@ -432,22 +534,35 @@ export const ComponentNode = ({ data }) => {
                             {/* Left column - Empty (no input) */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    SDR
+                                    {t('flow_node.sdr', { defaultValue: 'SDR' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Samples"
+                                        label={t('flow_node.samples', { defaultValue: 'Samples' })}
                                         value={formatNumber(component.stats?.samples_read)}
                                     />
                                     <MetricRow
-                                        label="Rate"
+                                        label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                         value={formatRate(component.rates?.samples_per_sec)}
                                         unit="/s"
                                     />
                                     <MetricRow
-                                        label="Errors"
+                                        label={t('flow_node.errors', { defaultValue: 'Errors' })}
                                         value={formatNumber(component.stats?.read_errors)}
                                     />
+                                    {/* Loss at the receiver, for workers that count it. */}
+                                    {component.stats?.overflows !== undefined && (
+                                        <MetricRow
+                                            label={t('flow_node.overflows', { defaultValue: 'Overflows' })}
+                                            value={formatNumber(component.stats.overflows)}
+                                        />
+                                    )}
+                                    {receiverLoss !== undefined && (
+                                        <MetricRow
+                                            label={t('flow_node.lost', { defaultValue: 'Lost' })}
+                                            value={formatNumber(receiverLoss)}
+                                        />
+                                    )}
                                 </Stack>
                             </Box>
                             {/* Vertical divider */}
@@ -465,20 +580,20 @@ export const ComponentNode = ({ data }) => {
                             {/* Right column - Output */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    Output
+                                    {t('flow_node.output', { defaultValue: 'Output' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="IQ Chunks"
+                                        label={t('flow_node.iq_chunks', { defaultValue: 'IQ Chunks' })}
                                         value={formatNumber(component.stats?.iq_chunks_out)}
                                     />
                                     <MetricRow
-                                        label="Rate"
+                                        label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                         value={formatRate(component.rates?.iq_chunks_per_sec)}
                                         unit="/s"
                                     />
                                     <MetricRow
-                                        label="Drops"
+                                        label={t('flow_node.drops', { defaultValue: 'Drops' })}
                                         value={formatNumber(component.stats?.queue_drops)}
                                     />
                                 </Stack>
@@ -492,19 +607,26 @@ export const ComponentNode = ({ data }) => {
                             {/* Left column - Input */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    Input
+                                    {t('flow_node.input', { defaultValue: 'Input' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Queue"
+                                        label={t('flow_node.queue', { defaultValue: 'Queue' })}
                                         value={formatQueueSize(component.source_queue_size, component.source_queue_maxsize)}
                                     />
+                                    {hasInputQueueAge && (
+                                        <MetricRow
+                                            label={t('flow_node.queue_age', { defaultValue: 'Queue age' })}
+                                            value={formatMilliseconds(getInputQueueAge(component).p95_ms)}
+                                            valueColor={getLatencyColor(getInputQueueAge(component).p95_ms)}
+                                        />
+                                    )}
                                     <MetricRow
-                                        label="Msgs"
+                                        label={t('flow_node.msgs', { defaultValue: 'Msgs' })}
                                         value={formatNumber(component.stats?.messages_in || component.stats?.messages_received)}
                                     />
                                     <MetricRow
-                                        label="Rate"
+                                        label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                         value={formatRate(component.rates?.messages_in_per_sec || component.rates?.messages_received_per_sec)}
                                         unit="/s"
                                     />
@@ -512,25 +634,37 @@ export const ComponentNode = ({ data }) => {
                             </Box>
                             {/* Vertical divider */}
                             <Divider orientation="vertical" flexItem sx={{ opacity: 0.4 }} />
+                            {hasProcessingMetrics && (
+                                <>
+                                    <ProcessingMetrics component={component} />
+                                    <Divider orientation="vertical" flexItem sx={{ opacity: 0.4 }} />
+                                </>
+                            )}
                             {/* Right column - Output */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    Output
+                                    {t('flow_node.output', { defaultValue: 'Output' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Subscribers"
+                                        label={t('flow_node.subscribers', { defaultValue: 'Subscribers' })}
                                         value={component.subscriber_count || 0}
                                     />
                                     <MetricRow
-                                        label="Msgs"
+                                        label={t('flow_node.msgs', { defaultValue: 'Msgs' })}
                                         value={formatNumber(component.stats?.messages_broadcast)}
                                     />
                                     <MetricRow
-                                        label="Rate"
+                                        label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                         value={formatRate(component.rates?.messages_broadcast_per_sec)}
                                         unit="/s"
                                     />
+                                    {component.stats?.messages_dropped !== undefined && (
+                                        <MetricRow
+                                            label={t('flow_node.drops', { defaultValue: 'Drops' })}
+                                            value={formatNumber(component.stats.messages_dropped)}
+                                        />
+                                    )}
                                 </Stack>
                             </Box>
                         </>
@@ -542,19 +676,26 @@ export const ComponentNode = ({ data }) => {
                             {/* Left column - Input */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    Input
+                                    {t('flow_node.input', { defaultValue: 'Input' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Queue"
+                                        label={t('flow_node.queue', { defaultValue: 'Queue' })}
                                         value={formatQueueSize(component.input_queue_size, component.input_queue_maxsize)}
                                     />
+                                    {hasInputQueueAge && (
+                                        <MetricRow
+                                            label={t('flow_node.queue_age', { defaultValue: 'Queue age' })}
+                                            value={formatMilliseconds(getInputQueueAge(component).p95_ms)}
+                                            valueColor={getLatencyColor(getInputQueueAge(component).p95_ms)}
+                                        />
+                                    )}
                                     <MetricRow
                                         label="IQ"
                                         value={formatNumber(component.stats?.iq_chunks_in)}
                                     />
                                     <MetricRow
-                                        label="Rate"
+                                        label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                         value={formatRate(component.rates?.iq_chunks_per_sec)}
                                         unit="/s"
                                     />
@@ -562,6 +703,12 @@ export const ComponentNode = ({ data }) => {
                             </Box>
                             {/* Vertical divider */}
                             <Divider orientation="vertical" flexItem sx={{ opacity: 0.4 }} />
+                            {hasProcessingMetrics && (
+                                <>
+                                    <ProcessingMetrics component={component} />
+                                    <Divider orientation="vertical" flexItem sx={{ opacity: 0.4 }} />
+                                </>
+                            )}
                             {/* Middle column - CPU & Memory Bars */}
                             <Box>
                                 <CpuMemoryBars
@@ -575,19 +722,19 @@ export const ComponentNode = ({ data }) => {
                             {/* Right column - Output */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    Output
+                                    {t('flow_node.output', { defaultValue: 'Output' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Queue"
+                                        label={t('flow_node.queue', { defaultValue: 'Queue' })}
                                         value={formatQueueSize(component.output_queue_size, component.output_queue_maxsize)}
                                     />
                                     <MetricRow
-                                        label="FFT"
+                                        label={t('flow_node.fft', { defaultValue: 'FFT' })}
                                         value={formatNumber(component.stats?.fft_results_out)}
                                     />
                                     <MetricRow
-                                        label="Rate"
+                                        label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                         value={formatRate(component.rates?.fft_results_per_sec)}
                                         unit="/s"
                                     />
@@ -602,33 +749,40 @@ export const ComponentNode = ({ data }) => {
                             {/* Left column - Input */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    Input
+                                    {t('flow_node.input', { defaultValue: 'Input' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Queue"
+                                        label={t('flow_node.queue', { defaultValue: 'Queue' })}
                                         value={formatQueueSize(component.input_queue_size, component.input_queue_maxsize)}
                                     />
+                                    {hasInputQueueAge && (
+                                        <MetricRow
+                                            label={t('flow_node.queue_age', { defaultValue: 'Queue age' })}
+                                            value={formatMilliseconds(getInputQueueAge(component).p95_ms)}
+                                            valueColor={getLatencyColor(getInputQueueAge(component).p95_ms)}
+                                        />
+                                    )}
                                     <MetricRow
                                         label="IQ"
                                         value={formatNumber(component.stats?.iq_chunks_in)}
                                     />
                                     <MetricRow
-                                        label="Rate"
+                                        label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                         value={formatRate(component.rates?.iq_chunks_in_per_sec)}
                                         unit="/s"
                                     />
                                     {/* Ingest-side rate from demodulator stats (available even when skipping processing) */}
                                     {component.stats?.ingest_samples_per_sec !== undefined && (
                                         <MetricRow
-                                            label="Ingest"
+                                            label={t('flow_node.ingest', { defaultValue: 'Ingest' })}
                                             value={`${(component.stats.ingest_samples_per_sec/1000).toFixed(1)}`}
                                             unit="kS/s"
                                         />
                                     )}
                                     {component.stats?.ingest_chunks_per_sec !== undefined && (
                                         <MetricRow
-                                            label="Chunks"
+                                            label={t('flow_node.chunks', { defaultValue: 'Chunks' })}
                                             value={component.stats.ingest_chunks_per_sec.toFixed(2)}
                                             unit="/s"
                                         />
@@ -637,25 +791,37 @@ export const ComponentNode = ({ data }) => {
                             </Box>
                             {/* Vertical divider */}
                             <Divider orientation="vertical" flexItem sx={{ opacity: 0.4 }} />
+                            {hasProcessingMetrics && (
+                                <>
+                                    <ProcessingMetrics component={component} />
+                                    <Divider orientation="vertical" flexItem sx={{ opacity: 0.4 }} />
+                                </>
+                            )}
                             {/* Right column - Output */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    Output
+                                    {t('flow_node.output', { defaultValue: 'Output' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Queue"
+                                        label={t('flow_node.queue', { defaultValue: 'Queue' })}
                                         value={formatQueueSize(component.output_queue_size, component.output_queue_maxsize)}
                                     />
                                     <MetricRow
-                                        label="Audio"
+                                        label={t('flow_node.audio', { defaultValue: 'Audio' })}
                                         value={formatNumber(component.stats?.audio_chunks_out)}
                                     />
                                     <MetricRow
-                                        label="Rate"
+                                        label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                         value={formatRate(component.rates?.audio_chunks_out_per_sec)}
                                         unit="/s"
                                     />
+                                    {component.stats?.pending_emits !== undefined && (
+                                        <MetricRow
+                                            label={t('flow_node.pending', { defaultValue: 'Pending' })}
+                                            value={formatNumber(component.stats.pending_emits)}
+                                        />
+                                    )}
                                 </Stack>
                             </Box>
                         </>
@@ -667,11 +833,11 @@ export const ComponentNode = ({ data }) => {
                             {/* Left column - Input */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    Input
+                                    {t('flow_node.input', { defaultValue: 'Input' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Queue"
+                                        label={t('flow_node.queue', { defaultValue: 'Queue' })}
                                         value={formatQueueSize(component.input_queue_size, component.input_queue_maxsize)}
                                     />
                                     <MetricRow
@@ -679,7 +845,7 @@ export const ComponentNode = ({ data }) => {
                                         value={formatNumber(component.stats?.iq_chunks_in)}
                                     />
                                     <MetricRow
-                                        label="Rate"
+                                        label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                         value={formatRate(component.rates?.iq_chunks_in_per_sec)}
                                         unit="/s"
                                     />
@@ -690,17 +856,30 @@ export const ComponentNode = ({ data }) => {
                             {/* Right column - Output */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    Output
+                                    {t('flow_node.output', { defaultValue: 'Output' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Written"
+                                        label={t('flow_node.written', { defaultValue: 'Written' })}
                                         value={formatNumber(component.stats?.samples_written)}
                                     />
                                     <MetricRow
-                                        label="Rate"
+                                        label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                         value={formatRate(component.rates?.samples_written_per_sec)}
                                         unit="/s"
+                                    />
+                                    {/* Loss the recorder saw in the stream, receiver and queues together. */}
+                                    <MetricRow
+                                        label={t('flow_node.gaps', { defaultValue: 'Gaps' })}
+                                        value={formatNumber(component.stats?.sample_gap_events)}
+                                    />
+                                    <MetricRow
+                                        label={t('flow_node.missing', { defaultValue: 'Missing' })}
+                                        value={formatNumber(component.stats?.missing_samples)}
+                                    />
+                                    <MetricRow
+                                        label={t('flow_node.missing_chunks', { defaultValue: 'Missing chunks' })}
+                                        value={formatNumber(component.stats?.missing_chunks)}
                                     />
                                 </Stack>
                             </Box>
@@ -713,19 +892,19 @@ export const ComponentNode = ({ data }) => {
                             {/* Left column - Input */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    Input
+                                    {t('flow_node.input', { defaultValue: 'Input' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Queue"
+                                        label={t('flow_node.queue', { defaultValue: 'Queue' })}
                                         value={formatQueueSize(component.input_queue_size, component.input_queue_maxsize)}
                                     />
                                     <MetricRow
-                                        label="Audio"
+                                        label={t('flow_node.audio', { defaultValue: 'Audio' })}
                                         value={formatNumber(component.stats?.audio_chunks_in)}
                                     />
                                     <MetricRow
-                                        label="Rate"
+                                        label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                         value={formatRate(component.rates?.audio_chunks_in_per_sec)}
                                         unit="/s"
                                     />
@@ -736,20 +915,20 @@ export const ComponentNode = ({ data }) => {
                             {/* Right column - Output */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    Output
+                                    {t('flow_node.output', { defaultValue: 'Output' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Written"
+                                        label={t('flow_node.written', { defaultValue: 'Written' })}
                                         value={formatNumber(component.stats?.samples_written)}
                                     />
                                     <MetricRow
-                                        label="Rate"
+                                        label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                         value={formatRate(component.rates?.samples_written_per_sec)}
                                         unit="/s"
                                     />
                                     <MetricRow
-                                        label="Bytes"
+                                        label={t('flow_node.bytes', { defaultValue: 'Bytes' })}
                                         value={formatNumber(component.stats?.bytes_written)}
                                     />
                                 </Stack>
@@ -763,11 +942,11 @@ export const ComponentNode = ({ data }) => {
                             {/* Left column - Input */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    Input
+                                    {t('flow_node.input', { defaultValue: 'Input' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Queue"
+                                        label={t('flow_node.queue', { defaultValue: 'Queue' })}
                                         value={formatQueueSize(component.input_queue_size, component.input_queue_maxsize)}
                                     />
                                     {/* IQ-based decoders (BPSK, FSK-family, LoRa, SSTVDecoder) receive IQ samples, others receive audio */}
@@ -778,21 +957,21 @@ export const ComponentNode = ({ data }) => {
                                                 value={formatNumber(component.stats?.iq_chunks_in || component.stats?.samples_in)}
                                             />
                                             <MetricRow
-                                                label="Rate"
+                                                label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                                 value={formatRate(component.rates?.iq_chunks_in_per_sec || component.rates?.samples_in_per_sec)}
                                                 unit="/s"
                                             />
                                             {/* Ingest-side rate from decoder stats (available even when skipping processing) */}
                                             {component.stats?.ingest_samples_per_sec !== undefined && (
                                                 <MetricRow
-                                                    label="Ingest"
+                                                    label={t('flow_node.ingest', { defaultValue: 'Ingest' })}
                                                     value={`${(component.stats.ingest_samples_per_sec/1000).toFixed(1)}`}
                                                     unit="kS/s"
                                                 />
                                             )}
                                             {component.stats?.ingest_chunks_per_sec !== undefined && (
                                                 <MetricRow
-                                                    label="Chunks"
+                                                    label={t('flow_node.chunks', { defaultValue: 'Chunks' })}
                                                     value={component.stats.ingest_chunks_per_sec.toFixed(2)}
                                                     unit="/s"
                                                 />
@@ -801,11 +980,11 @@ export const ComponentNode = ({ data }) => {
                                     ) : (
                                         <>
                                             <MetricRow
-                                                label="Audio"
+                                                label={t('flow_node.audio', { defaultValue: 'Audio' })}
                                                 value={formatNumber(component.stats?.audio_chunks_in)}
                                             />
                                             <MetricRow
-                                                label="Rate"
+                                                label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                                 value={formatRate(component.rates?.audio_chunks_in_per_sec)}
                                                 unit="/s"
                                             />
@@ -828,27 +1007,27 @@ export const ComponentNode = ({ data }) => {
                             {/* Right column - Output */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    Output
+                                    {t('flow_node.output', { defaultValue: 'Output' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Data"
+                                        label={t('flow_node.data', { defaultValue: 'Data' })}
                                         value={formatNumber(component.stats?.data_messages_out)}
                                     />
                                     <MetricRow
-                                        label="Rate"
+                                        label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                         value={formatRate(component.rates?.data_messages_out_per_sec)}
                                         unit="/s"
                                     />
                                     {component.stats?.images_decoded !== undefined && (
                                         <MetricRow
-                                            label="Images"
+                                            label={t('flow_node.images', { defaultValue: 'Images' })}
                                             value={formatNumber(component.stats.images_decoded)}
                                         />
                                     )}
                                     {component.stats?.packets_decoded !== undefined && (
                                         <MetricRow
-                                            label="Packets"
+                                            label={t('flow_node.packets', { defaultValue: 'Packets' })}
                                             value={formatNumber(component.stats.packets_decoded)}
                                         />
                                     )}
@@ -863,19 +1042,26 @@ export const ComponentNode = ({ data }) => {
                             {/* Left column - Input */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    Input
+                                    {t('flow_node.input', { defaultValue: 'Input' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Queue"
+                                        label={t('flow_node.queue', { defaultValue: 'Queue' })}
                                         value={component.input_queue_size || 0}
                                     />
+                                    {hasInputQueueAge && (
+                                        <MetricRow
+                                            label={t('flow_node.queue_age', { defaultValue: 'Queue age' })}
+                                            value={formatMilliseconds(getInputQueueAge(component).p95_ms)}
+                                            valueColor={getLatencyColor(getInputQueueAge(component).p95_ms)}
+                                        />
+                                    )}
                                     <MetricRow
-                                        label="Audio"
+                                        label={t('flow_node.audio', { defaultValue: 'Audio' })}
                                         value={formatNumber(component.stats?.audio_chunks_in)}
                                     />
                                     <MetricRow
-                                        label="Rate"
+                                        label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                         value={formatRate(component.rates?.audio_chunks_in_per_sec)}
                                         unit="/s"
                                     />
@@ -883,29 +1069,47 @@ export const ComponentNode = ({ data }) => {
                             </Box>
                             {/* Vertical divider */}
                             <Divider orientation="vertical" flexItem sx={{ opacity: 0.4 }} />
+                            {hasProcessingMetrics && (
+                                <>
+                                    <ProcessingMetrics component={component} />
+                                    <Divider orientation="vertical" flexItem sx={{ opacity: 0.4 }} />
+                                </>
+                            )}
                             {/* Right column - Output */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    Output
+                                    {t('flow_node.output', { defaultValue: 'Output' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Msgs"
+                                        label={t('flow_node.msgs', { defaultValue: 'Msgs' })}
                                         value={formatNumber(component.stats?.messages_emitted)}
                                     />
                                     <MetricRow
-                                        label="Rate"
+                                        label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                         value={formatRate(component.rates?.messages_emitted_per_sec)}
                                         unit="/s"
                                     />
+                                    {component.stats?.pending_emits !== undefined && (
+                                        <MetricRow
+                                            label={t('flow_node.pending', { defaultValue: 'Pending' })}
+                                            value={formatNumber(component.stats.pending_emits)}
+                                        />
+                                    )}
+                                    {component.stats?.emit_errors !== undefined && (
+                                        <MetricRow
+                                            label={t('flow_node.emit_errors', { defaultValue: 'Emit errors' })}
+                                            value={formatNumber(component.stats.emit_errors)}
+                                        />
+                                    )}
                                 </Stack>
                             </Box>
                             {/* Active sessions - full width */}
                             {component.active_sessions && Object.keys(component.active_sessions).length > 0 && (
-                                <Box sx={{ gridColumn: '1 / 4', mt: 1 }}>
+                                <Box sx={{ gridColumn: '1 / -1', mt: 1 }}>
                                     <Divider sx={{ mb: 0.5 }} />
                                     <Typography variant="caption" sx={{ fontWeight: 'bold', color: 'text.secondary', display: 'block', mb: 0.5 }}>
-                                        Active Sessions
+                                        {t('flow_node.active_sessions', { defaultValue: 'Active Sessions' })}
                                     </Typography>
                                     <Stack spacing={0.25}>
                                         {Object.entries(component.active_sessions).map(([sessionId, session]) => (
@@ -930,19 +1134,19 @@ export const ComponentNode = ({ data }) => {
                             {/* Left column - Input */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    Input
+                                    {t('flow_node.input', { defaultValue: 'Input' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Queue"
+                                        label={t('flow_node.queue', { defaultValue: 'Queue' })}
                                         value={formatQueueSize(component.input_queue_size, component.input_queue_maxsize)}
                                     />
                                     <MetricRow
-                                        label="Audio"
+                                        label={t('flow_node.audio', { defaultValue: 'Audio' })}
                                         value={formatNumber(component.stats?.audio_chunks_in)}
                                     />
                                     <MetricRow
-                                        label="Rate"
+                                        label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                         value={formatRate(component.rates?.audio_chunks_in_per_sec)}
                                         unit="/s"
                                     />
@@ -953,28 +1157,28 @@ export const ComponentNode = ({ data }) => {
                             {/* Right column - Output */}
                             <Box>
                                 <Typography variant="caption" sx={{ fontWeight: 600, color: 'text.secondary', display: 'block', mb: 0.5, fontSize: '0.7rem', opacity: 0.75, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                                    Gemini API
+                                    {t('flow_node.gemini_api', { defaultValue: 'Gemini API' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Status"
+                                        label={t('flow_node.status', { defaultValue: 'Status' })}
                                         value={component.stats?.is_connected ? 'Connected' : 'Disconnected'}
                                     />
                                     <MetricRow
-                                        label="Sent"
+                                        label={t('flow_node.sent', { defaultValue: 'Sent' })}
                                         value={formatNumber(component.stats?.transcriptions_sent)}
                                     />
                                     <MetricRow
-                                        label="Received"
+                                        label={t('flow_node.received', { defaultValue: 'Received' })}
                                         value={formatNumber(component.stats?.transcriptions_received)}
                                     />
                                     <MetricRow
-                                        label="Attempts"
+                                        label={t('flow_node.attempts', { defaultValue: 'Attempts' })}
                                         value={formatNumber(component.stats?.connection_attempts)}
                                     />
                                     {component.stats?.connection_failures > 0 && (
                                         <MetricRow
-                                            label="Failures"
+                                            label={t('flow_node.failures', { defaultValue: 'Failures' })}
                                             value={formatNumber(component.stats?.connection_failures)}
                                         />
                                     )}
@@ -986,15 +1190,15 @@ export const ComponentNode = ({ data }) => {
                     {/* Browser metrics */}
                     {type === 'browser' && (
                         <>
-                            <Box sx={{ gridColumn: '1 / 4' }}>
+                            <Box sx={{ gridColumn: '1 / -1' }}>
                                 <Typography variant="caption" sx={{ fontWeight: 'bold', color: 'text.secondary', display: 'block', mb: 0.5 }}>
-                                    Connection Info
+                                    {t('flow_node.connection_info', { defaultValue: 'Connection Info' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <Tooltip title={component.session_id || 'N/A'} arrow>
                                         <Box sx={{ display: 'flex', justifyContent: 'space-between', my: 0.25 }}>
                                             <Typography variant="caption" color="text.secondary">
-                                                Session:
+                                                {t('flow_node.session', { defaultValue: 'Session:' })}
                                             </Typography>
                                             <Typography variant="caption" fontWeight="medium">
                                                 {truncateId(component.session_id)}
@@ -1002,13 +1206,13 @@ export const ComponentNode = ({ data }) => {
                                         </Box>
                                     </Tooltip>
                                     <MetricRow
-                                        label="IP"
+                                        label={t('flow_node.ip', { defaultValue: 'IP' })}
                                         value={component.client_ip || 'unknown'}
                                     />
                                     {component.user_agent && component.user_agent !== 'unknown' && (
                                         <Box sx={{ display: 'flex', justifyContent: 'space-between', my: 0.25 }}>
                                             <Typography variant="caption" color="text.secondary">
-                                                User Agent:
+                                                {t('flow_node.user_agent', { defaultValue: 'User Agent:' })}
                                             </Typography>
                                             <Typography
                                                 variant="caption"
@@ -1028,26 +1232,26 @@ export const ComponentNode = ({ data }) => {
                                     )}
                                 </Stack>
                             </Box>
-                            <Box sx={{ gridColumn: '1 / 4', mt: 1 }}>
+                            <Box sx={{ gridColumn: '1 / -1', mt: 1 }}>
                                 <Divider sx={{ mb: 0.5 }} />
                                 <Typography variant="caption" sx={{ fontWeight: 'bold', color: 'text.secondary', display: 'block', mb: 0.5 }}>
-                                    Received
+                                    {t('flow_node.received', { defaultValue: 'Received' })}
                                 </Typography>
                                 <Stack spacing={0.25}>
                                     <MetricRow
-                                        label="Audio"
+                                        label={t('flow_node.audio', { defaultValue: 'Audio' })}
                                         value={formatNumber(component.stats?.audio_chunks_in)}
                                     />
                                     <MetricRow
-                                        label="Samples"
+                                        label={t('flow_node.samples', { defaultValue: 'Samples' })}
                                         value={formatNumber(component.stats?.audio_samples_in)}
                                     />
                                     <MetricRow
-                                        label="Messages"
+                                        label={t('flow_node.messages', { defaultValue: 'Messages' })}
                                         value={formatNumber(component.stats?.messages_emitted)}
                                     />
                                     <MetricRow
-                                        label="Rate"
+                                        label={t('flow_node.rate', { defaultValue: 'Rate' })}
                                         value={formatRate(component.rates?.messages_emitted_per_sec)}
                                         unit="/s"
                                     />
@@ -1058,10 +1262,10 @@ export const ComponentNode = ({ data }) => {
 
                     {/* Show errors if any - full width */}
                     {component.stats?.errors > 0 && (
-                        <Box sx={{ gridColumn: (type === 'fft' || type === 'worker' || type === 'tracker' || type === 'decoder') ? '1 / 6' : '1 / 4' }}>
+                        <Box sx={{ gridColumn: '1 / -1' }}>
                             <Divider sx={{ my: 0.5 }} />
                             <MetricRow
-                                label="Errors"
+                                label={t('flow_node.errors', { defaultValue: 'Errors' })}
                                 value={formatNumber(component.stats.errors)}
                             />
                         </Box>

@@ -18,8 +18,10 @@
  */
 
 import React, { useEffect, useMemo, useState } from 'react';
+import CapsButton from '../common/capsbutton.jsx';
 import { useDispatch, useSelector } from 'react-redux';
-import { DataGrid, gridClasses } from '@mui/x-data-grid';
+import { useTranslation } from 'react-i18next';
+import { DataGrid } from '@mui/x-data-grid';
 import {
     Box,
     Chip,
@@ -46,8 +48,8 @@ import {
     Settings as SettingsIcon,
     Folder as FolderIcon,
 } from '@mui/icons-material';
-import { alpha } from '@mui/material/styles';
 import { useSocket } from '../common/socket.jsx';
+import { schedulerTableSx } from './scheduler-table-styles.js';
 import {
     fetchScheduledObservations,
     deleteScheduledObservations,
@@ -89,6 +91,37 @@ const getStatusColor = (status) => {
     }
 };
 
+// Terminal observations should look visually completed in the grid.
+const isTerminalStatus = (status) => ['completed', 'failed', 'cancelled', 'missed'].includes(status);
+
+const ObservationStatusChip = React.memo(function ObservationStatusChip({ observation }) {
+    const { t } = useTranslation('common');
+    const [, setTick] = useState(0);
+    const { enabled, status } = observation;
+
+    useEffect(() => {
+        if (!enabled || status !== 'scheduled') return;
+
+        // Update the label as the start approaches, even without a server event.
+        const interval = setInterval(() => setTick((tick) => tick + 1), 1000);
+        return () => clearInterval(interval);
+    }, [enabled, status]);
+
+    const untilStart = Date.parse(observation.task_start || observation.pass?.event_start) - Date.now();
+    // This is a display hint; preserve the stored status for filters and actions.
+    const startingSoon = enabled && status === 'scheduled' && untilStart > 0 && untilStart < 120000;
+
+    return (
+        <Chip
+            label={startingSoon
+                ? t('scheduler_banner.starting_soon')
+                : t(`scheduler_tables.shared.statuses.${status}`, { defaultValue: status })}
+            color={startingSoon ? 'warning' : getStatusColor(status)}
+            size="small"
+        />
+    );
+});
+
 // Time formatter component that updates every second
 const TimeFormatter = React.memo(function TimeFormatter({ value }) {
     const [, setForceUpdate] = useState(0);
@@ -109,8 +142,38 @@ const TimeFormatter = React.memo(function TimeFormatter({ value }) {
     return `${getTimeFromISO(value, timezone, locale)} (${humanizeFutureDateInMinutes(value)})`;
 });
 
+// Pass-window formatter matching passes-table style (relative first, absolute second).
+const PassWindowTimeFormatter = React.memo(function PassWindowTimeFormatter({ value }) {
+    const [tick, setTick] = useState(0);
+    const { timezone, locale } = useUserTimeSettings();
+    const relativeTime = useMemo(() => humanizeFutureDateInMinutes(value), [value, tick]);
+
+    useEffect(() => {
+        const interval = setInterval(() => {
+            setTick((prev) => prev + 1);
+        }, 1000);
+        return () => clearInterval(interval);
+    }, []);
+
+    if (!value || value === '-') {
+        return '-';
+    }
+
+    return (
+        <Box sx={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            <Typography component="span" variant="caption" sx={{ fontWeight: 700, color: 'text.primary' }}>
+                {relativeTime}
+            </Typography>
+            <Typography component="span" variant="caption" sx={{ color: 'text.secondary', ml: 0.5 }}>
+                · {getTimeFromISO(value, timezone, locale)}
+            </Typography>
+        </Box>
+    );
+});
+
 const ObservationsTable = () => {
     const dispatch = useDispatch();
+    const { t } = useTranslation('common');
     const { socket } = useSocket();
     const [openDeleteConfirm, setOpenDeleteConfirm] = useState(false);
     const [openStopConfirm, setOpenStopConfirm] = useState(false);
@@ -139,12 +202,6 @@ const ObservationsTable = () => {
 
     // Filter observations based on status filters
     const observations = allObservations.filter(obs => statusFilters[obs.status]);
-
-    useEffect(() => {
-        if (socket) {
-            dispatch(fetchScheduledObservations({ socket }));
-        }
-    }, [socket, dispatch]);
 
     // Load column visibility from localStorage on mount
     useEffect(() => {
@@ -198,7 +255,7 @@ const ObservationsTable = () => {
         const { id, created_at, updated_at, status, ...observationData } = observation;
         const clonedObservation = {
             ...observationData,
-            name: `${observation.name} (Copy)`,
+            name: `${observation.name} (${t('scheduler_tables.shared.copy_suffix')})`,
         };
         dispatch(setSelectedObservation(clonedObservation));
         dispatch(setDialogOpen(true));
@@ -271,10 +328,14 @@ const ObservationsTable = () => {
         });
     };
 
+    const getStatusLabel = (status) => (
+        t(`scheduler_tables.shared.statuses.${status}`, { defaultValue: status })
+    );
+
     const columns = [
         {
             field: 'enabled',
-            headerName: 'Enabled',
+            headerName: t('scheduler_tables.shared.columns.enabled'),
             width: 80,
             renderCell: (params) => (
                 <Switch
@@ -288,14 +349,14 @@ const ObservationsTable = () => {
         },
         {
             field: 'satellite',
-            headerName: 'Satellite',
+            headerName: t('scheduler_tables.shared.columns.satellite'),
             flex: 1.1,
             minWidth: 150,
             valueGetter: (value, row) => row.satellite?.name || '-',
         },
         {
             field: 'peak_elevation',
-            headerName: 'Peak Elevation',
+            headerName: t('scheduler_tables.shared.columns.peak_elevation'),
             width: 120,
             align: 'center',
             headerAlign: 'center',
@@ -307,18 +368,18 @@ const ObservationsTable = () => {
         },
         {
             field: 'pass_start',
-            headerName: 'AOS',
+            headerName: t('scheduler_tables.shared.columns.aos'),
             flex: 1.2,
             minWidth: 180,
             valueGetter: (value, row) => row.pass?.event_start || '-',
             renderCell: (params) => {
-                if (!params.row.pass) return 'Geostationary';
-                return <TimeFormatter value={params.value} />;
+                if (!params.row.pass) return t('scheduler_tables.observations.geostationary');
+                return <PassWindowTimeFormatter value={params.value} />;
             },
         },
         {
             field: 'task_start',
-            headerName: 'Task Start',
+            headerName: t('scheduler_tables.shared.columns.task_start'),
             flex: 1.2,
             minWidth: 180,
             valueGetter: (value, row) => row.task_start || row.pass?.event_start || '-',
@@ -329,7 +390,7 @@ const ObservationsTable = () => {
         },
         {
             field: 'task_end',
-            headerName: 'Task End',
+            headerName: t('scheduler_tables.shared.columns.task_end'),
             flex: 1.2,
             minWidth: 180,
             valueGetter: (value, row) => row.task_end || row.pass?.event_end || '-',
@@ -340,18 +401,18 @@ const ObservationsTable = () => {
         },
         {
             field: 'pass_end',
-            headerName: 'LOS',
+            headerName: t('scheduler_tables.shared.columns.los'),
             flex: 1.2,
             minWidth: 180,
             valueGetter: (value, row) => row.pass?.event_end || '-',
             renderCell: (params) => {
-                if (!params.row.pass) return 'Always visible';
-                return <TimeFormatter value={params.value} />;
+                if (!params.row.pass) return t('scheduler_tables.observations.always_visible');
+                return <PassWindowTimeFormatter value={params.value} />;
             },
         },
         {
             field: 'sdr',
-            headerName: 'SDR',
+            headerName: t('scheduler_tables.shared.columns.sdr'),
             flex: 1.8,
             minWidth: 220,
             renderCell: (params) => {
@@ -362,7 +423,7 @@ const ObservationsTable = () => {
                     const freqMHz = sdr.center_frequency ? (sdr.center_frequency / 1000000).toFixed(2) : '?';
                     const gain = (sdr.gain !== undefined && sdr.gain !== null && sdr.gain !== '') ? sdr.gain : '?';
                     const antenna = sdr.antenna_port || '?';
-                    return `${sdr.name || 'SDR'} • ${freqMHz}MHz • ${gain}dB • ${antenna}`;
+                    return `${sdr.name || t('scheduler_tables.shared.sdr_default_name')} • ${freqMHz}MHz • ${gain}dB • ${antenna}`;
                 };
 
                 if (sdrs.length === 1) {
@@ -386,7 +447,7 @@ const ObservationsTable = () => {
         },
         {
             field: 'tracker_assignment',
-            headerName: 'Rotator',
+            headerName: t('scheduler_tables.shared.columns.rotator'),
             minWidth: 190,
             flex: 1.2,
             sortable: false,
@@ -395,10 +456,18 @@ const ObservationsTable = () => {
                 const rotator = params.row?.rotator || {};
                 const rotatorId = rotator?.id || '';
                 const rotatorName = rotator?.name || (rotatorId ? rotatorNameById[String(rotatorId)] : '');
-                const primaryLabel = rotatorName || (rotatorId ? 'Configured rotator' : 'No rotator');
+                const primaryLabel = rotatorName || (
+                    rotatorId
+                        ? t('scheduler_tables.shared.rotator_configured')
+                        : t('scheduler_tables.shared.rotator_none')
+                );
                 const secondaryLabel = rotatorId
-                    ? (rotator?.tracking_enabled ? 'Tracking enabled' : 'Tracking disabled')
-                    : 'Not configured';
+                    ? (
+                        rotator?.tracking_enabled
+                            ? t('scheduler_tables.shared.tracking_enabled')
+                            : t('scheduler_tables.shared.tracking_disabled')
+                    )
+                    : t('scheduler_tables.shared.not_configured');
                 return (
                     <Stack
                         direction="row"
@@ -422,66 +491,77 @@ const ObservationsTable = () => {
         },
         {
             field: 'tasks',
-            headerName: 'Tasks',
+            headerName: t('scheduler_tables.shared.columns.tasks'),
             flex: 1.2,
             minWidth: 180,
+            cellClassName: 'scheduler-tasks-cell',
             renderCell: (params) => {
                 const tasks = getFlattenedTasks(params.row);
                 if (tasks.length === 0) return '-';
                 return (
-                    <Stack direction="row" spacing={0.5} flexWrap="wrap" sx={{ py: 0.5 }}>
-                        {tasks.map((task, idx) => {
-                            let label = '';
-                            let color = 'default';
+                    <Box sx={{ display: 'flex', width: '100%', height: '100%', alignItems: 'center' }}>
+                        <Box
+                            sx={{
+                                display: 'flex',
+                                width: '100%',
+                                minWidth: 0,
+                                gap: 0.5,
+                                flexWrap: 'nowrap',
+                                overflow: 'hidden',
+                                WebkitMaskImage: 'linear-gradient(to right, black 0%, black 88%, transparent 100%)',
+                                maskImage: 'linear-gradient(to right, black 0%, black 88%, transparent 100%)',
+                            }}
+                        >
+                            {tasks.map((task, idx) => {
+                                let label = '';
+                                let color = 'default';
 
-                            if (task.type === 'decoder') {
-                                const decoderType = task.config.decoder_type || 'unknown';
-                                const typeMap = {
-                                    'lora': 'LoRa',
-                                    'none': 'No Decoder'
-                                };
-                                label = typeMap[decoderType] || decoderType.toUpperCase();
-                                color = 'primary';
-                            } else if (task.type === 'audio_recording') {
-                                label = 'Audio';
-                                color = 'secondary';
-                            } else if (task.type === 'transcription') {
-                                label = 'Transcription';
-                                color = 'info';
-                            } else if (task.type === 'iq_recording') {
-                                label = 'IQ';
-                                color = 'default';
-                            }
+                                if (task.type === 'decoder') {
+                                    const decoderType = task.config.decoder_type || 'unknown';
+                                    const typeMap = {
+                                        lora: t('scheduler_tables.shared.tasks.lora'),
+                                        none: t('scheduler_tables.shared.tasks.no_decoder'),
+                                    };
+                                    label = typeMap[decoderType] || decoderType.toUpperCase();
+                                    color = 'primary';
+                                } else if (task.type === 'audio_recording') {
+                                    label = t('scheduler_tables.shared.tasks.audio');
+                                    color = 'secondary';
+                                } else if (task.type === 'transcription') {
+                                    label = t('scheduler_tables.shared.tasks.transcription');
+                                    color = 'info';
+                                } else if (task.type === 'iq_recording') {
+                                    label = t('scheduler_tables.shared.tasks.iq');
+                                    color = 'default';
+                                }
 
-                            return (
-                                <Chip
-                                    key={idx}
-                                    label={label}
-                                    size="small"
-                                    color={color}
-                                    variant="filled"
-                                />
-                            );
-                        })}
-                    </Stack>
+                                return (
+                                    <Chip
+                                        key={idx}
+                                        label={label}
+                                        size="small"
+                                        color={color}
+                                        variant="filled"
+                                        sx={{ flexShrink: 0 }}
+                                    />
+                                );
+                            })}
+                        </Box>
+                    </Box>
                 );
             },
         },
         {
             field: 'status',
-            headerName: 'Status',
-            width: 120,
+            headerName: t('scheduler_tables.shared.columns.status'),
+            width: 140,
             renderCell: (params) => (
-                <Chip
-                    label={params.value}
-                    color={getStatusColor(params.value)}
-                    size="small"
-                />
+                <ObservationStatusChip observation={params.row} />
             ),
         },
         {
             field: 'actions',
-            headerName: 'Actions',
+            headerName: t('scheduler_tables.shared.columns.actions'),
             width: 120,
             align: 'right',
             headerAlign: 'right',
@@ -489,7 +569,7 @@ const ObservationsTable = () => {
             filterable: false,
             renderCell: (params) => (
                 <Stack direction="row" spacing={0.5} justifyContent="flex-end">
-                    <Tooltip title="Edit">
+                    <Tooltip title={t('edit')}>
                         <IconButton
                             size="small"
                             onClick={(e) => {
@@ -500,7 +580,7 @@ const ObservationsTable = () => {
                             <EditIcon fontSize="small" />
                         </IconButton>
                     </Tooltip>
-                    <Tooltip title="View Downloaded Data">
+                    <Tooltip title={t('scheduler_tables.observations.view_downloaded_data')}>
                         <IconButton
                             size="small"
                             onClick={(e) => {
@@ -526,10 +606,10 @@ const ObservationsTable = () => {
             {/* Title and Status Filters */}
             <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mt: 2, mb: 2, flexWrap: 'wrap', gap: 1 }}>
                 <Typography variant="h6" sx={{ fontWeight: 700, color: 'text.primary' }}>
-                    Scheduled Observations
+                    {t('scheduler_tables.observations.title')}
                 </Typography>
                 <Stack direction="row" spacing={1} flexWrap="wrap" alignItems="center">
-                    <Tooltip title="Table Settings">
+                    <Tooltip title={t('scheduler_tables.observations.table_settings')}>
                         <IconButton
                             size="small"
                             onClick={handleOpenSettings}
@@ -541,7 +621,7 @@ const ObservationsTable = () => {
                     {Object.entries(statusFilters).map(([status, enabled]) => (
                         <Chip
                             key={status}
-                            label={status.charAt(0).toUpperCase() + status.slice(1)}
+                            label={getStatusLabel(status)}
                             color={enabled ? getStatusColor(status) : 'default'}
                             variant={enabled ? 'filled' : 'outlined'}
                             onClick={() => dispatch(toggleStatusFilter(status))}
@@ -560,12 +640,12 @@ const ObservationsTable = () => {
                     severity="error"
                     sx={{ mb: 2, flexShrink: 0 }}
                     action={
-                        <Button color="inherit" size="small" onClick={() => socket && dispatch(fetchScheduledObservations({ socket }))}>
-                            Retry
-                        </Button>
+                        <CapsButton color="inherit" size="small" onClick={() => socket && dispatch(fetchScheduledObservations({ socket }))}>
+                            {t('scheduler_tables.shared.retry')}
+                        </CapsButton>
                     }
                 >
-                    Could not load scheduled observations. Check backend connection and retry.
+                    {t('scheduler_tables.observations.load_error')}
                 </Alert>
             )}
 
@@ -574,20 +654,22 @@ const ObservationsTable = () => {
                     severity="info"
                     sx={{ mb: 2, flexShrink: 0 }}
                     action={
-                        <Button color="inherit" size="small" onClick={handleShowAllStatuses}>
-                            Show all
-                        </Button>
+                        <CapsButton color="inherit" size="small" onClick={handleShowAllStatuses}>
+                            {t('scheduler_tables.shared.show_all')}
+                        </CapsButton>
                     }
                 >
-                    All rows are hidden by status filters.
+                    {t('scheduler_tables.observations.all_rows_hidden')}
                 </Alert>
             )}
 
-            <Box sx={{ flexGrow: 1, width: '100%', minHeight: 0, minWidth: 0, overflowX: 'auto', WebkitOverflowScrolling: 'touch' }}>
+            <Box sx={{ flexGrow: 1, width: '100%', minHeight: 0, minWidth: 0 }}>
                 <DataGrid
+                    autoHeight
                     rows={observations}
                     columns={columns}
                     loading={loading}
+                    getRowClassName={(params) => (isTerminalStatus(params.row?.status) ? 'observation-row-terminal' : '')}
                     checkboxSelection
                     disableRowSelectionExcludeModel
                     rowSelectionModel={rowSelectionModel}
@@ -605,49 +687,20 @@ const ObservationsTable = () => {
                             sortModel: [{ field: 'pass_start', sort: 'asc' }],
                         },
                     }}
-                    pageSizeOptions={[10, 25, 50, {value: -1, label: 'All'}]}
+                    pageSizeOptions={[10, 25, 50, {value: -1, label: t('scheduler_tables.shared.all')} ]}
                     localeText={{
-                        noRowsLabel: 'No scheduled observations'
+                        noRowsLabel: t('scheduler_tables.observations.no_rows')
                     }}
                     sx={{
-                        border: 0,
-                        width: '100%',
-                        '& .MuiDataGrid-main': {
-                            overflowX: 'auto',
-                        },
-                        '& .MuiDataGrid-virtualScroller': {
-                            overflowX: 'auto',
-                            touchAction: 'pan-x pan-y',
-                        },
-                        [`& .${gridClasses.cell}:focus, & .${gridClasses.cell}:focus-within`]: {
-                            outline: 'none',
-                        },
-                        [`& .${gridClasses.columnHeader}:focus, & .${gridClasses.columnHeader}:focus-within`]: {
-                            outline: 'none',
-                        },
-                        '& .MuiDataGrid-columnHeaders': {
-                            backgroundColor: (theme) => alpha(
-                                theme.palette.primary.main,
-                                theme.palette.mode === 'dark' ? 0.18 : 0.10
-                            ),
-                            borderBottom: (theme) => `2px solid ${alpha(theme.palette.primary.main, 0.45)}`,
-                        },
-                        '& .MuiDataGrid-columnHeader': {
-                            backgroundColor: 'transparent',
-                        },
-                        '& .MuiDataGrid-columnHeaderTitle': {
-                            fontSize: '0.8125rem',
-                            fontWeight: 700,
-                            letterSpacing: '0.02em',
-                        },
-                        '& .MuiDataGrid-overlay': {
-                            fontSize: '0.875rem',
-                            fontStyle: 'italic',
-                            color: 'text.secondary',
-                        },
-                        '& .MuiDataGrid-cell': {
-                            display: 'flex',
+                        ...schedulerTableSx,
+                        '& .scheduler-tasks-cell': {
                             alignItems: 'center',
+                        },
+                        '& .observation-row-terminal .MuiDataGrid-cell': {
+                            textDecoration: 'line-through',
+                            textDecorationThickness: '1px',
+                            textDecorationColor: 'currentColor',
+                            color: 'text.secondary',
                         },
                     }}
                 />
@@ -655,7 +708,7 @@ const ObservationsTable = () => {
 
             {/* Actions below table */}
             <Stack direction="row" spacing={1} sx={{ marginTop: '15px', flexShrink: 0, flexWrap: 'wrap' }}>
-                <Button
+                <CapsButton
                     variant="contained"
                     onClick={handleAdd}
                     sx={{
@@ -666,10 +719,10 @@ const ObservationsTable = () => {
                     <AddIcon sx={{ display: { xs: 'block', md: 'none' } }} />
                     <Box sx={{ display: { xs: 'none', md: 'flex' }, alignItems: 'center' }}>
                         <AddIcon sx={{ mr: 1 }} />
-                        Add
+                        {t('add')}
                     </Box>
-                </Button>
-                <Button
+                </CapsButton>
+                <CapsButton
                     variant="contained"
                     onClick={() => {
                         if (selectedIds.length === 1) {
@@ -686,10 +739,10 @@ const ObservationsTable = () => {
                     <EditIcon sx={{ display: { xs: 'block', md: 'none' } }} />
                     <Box sx={{ display: { xs: 'none', md: 'flex' }, alignItems: 'center' }}>
                         <EditIcon sx={{ mr: 1 }} />
-                        Edit
+                        {t('edit')}
                     </Box>
-                </Button>
-                <Button
+                </CapsButton>
+                <CapsButton
                     variant="contained"
                     color="secondary"
                     onClick={() => {
@@ -707,10 +760,10 @@ const ObservationsTable = () => {
                     <ContentCopyIcon sx={{ display: { xs: 'block', md: 'none' } }} />
                     <Box sx={{ display: { xs: 'none', md: 'flex' }, alignItems: 'center' }}>
                         <ContentCopyIcon sx={{ mr: 1 }} />
-                        Duplicate
+                        {t('scheduler_tables.shared.duplicate')}
                     </Box>
-                </Button>
-                <Button
+                </CapsButton>
+                <CapsButton
                     variant="contained"
                     color="success"
                     onClick={handleBulkEnable}
@@ -728,10 +781,10 @@ const ObservationsTable = () => {
                     <EnableIcon sx={{ display: { xs: 'block', md: 'none' } }} />
                     <Box sx={{ display: { xs: 'none', md: 'flex' }, alignItems: 'center' }}>
                         <EnableIcon sx={{ mr: 1 }} />
-                        Enable
+                        {t('scheduler_tables.shared.enable')}
                     </Box>
-                </Button>
-                <Button
+                </CapsButton>
+                <CapsButton
                     variant="contained"
                     color="secondary"
                     onClick={handleBulkDisable}
@@ -749,10 +802,10 @@ const ObservationsTable = () => {
                     <DisableIcon sx={{ display: { xs: 'block', md: 'none' } }} />
                     <Box sx={{ display: { xs: 'none', md: 'flex' }, alignItems: 'center' }}>
                         <DisableIcon sx={{ mr: 1 }} />
-                        Disable
+                        {t('scheduler_tables.shared.disable')}
                     </Box>
-                </Button>
-                <Button
+                </CapsButton>
+                <CapsButton
                     variant="contained"
                     color="warning"
                     onClick={() => setOpenStopConfirm(true)}
@@ -773,10 +826,10 @@ const ObservationsTable = () => {
                     <StopIcon sx={{ display: { xs: 'block', md: 'none' } }} />
                     <Box sx={{ display: { xs: 'none', md: 'flex' }, alignItems: 'center' }}>
                         <StopIcon sx={{ mr: 1 }} />
-                        Cancel
+                        {t('cancel')}
                     </Box>
-                </Button>
-                <Button
+                </CapsButton>
+                <CapsButton
                     variant="contained"
                     color="error"
                     onClick={() => setOpenDeleteConfirm(true)}
@@ -789,9 +842,9 @@ const ObservationsTable = () => {
                     <DeleteIcon sx={{ display: { xs: 'block', md: 'none' } }} />
                     <Box sx={{ display: { xs: 'none', md: 'flex' }, alignItems: 'center' }}>
                         <DeleteIcon sx={{ mr: 1 }} />
-                        Delete
+                        {t('delete')}
                     </Box>
-                </Button>
+                </CapsButton>
             </Stack>
 
             {/* Delete Confirmation Dialog */}
@@ -836,14 +889,25 @@ const ObservationsTable = () => {
                     >
                         !
                     </Box>
-                    Confirm Deletion
+                    {t('scheduler_tables.shared.confirm_deletion')}
                 </DialogTitle>
-                <DialogContent sx={{ px: 3, pt: 3, pb: 3 }}>
+                <DialogContent
+                    sx={{
+                        bgcolor: (theme) => (
+                            theme.palette.mode === 'dark'
+                                ? theme.palette.background.elevated
+                                : theme.palette.background.paper
+                        ),
+                        px: 3,
+                        pt: 3,
+                        pb: 3,
+                    }}
+                >
                     <Typography variant="body1" sx={{ mt: 2, mb: 2, color: 'text.primary' }}>
-                        Are you sure you want to delete {selectedIds.length} observation(s)? This action cannot be undone.
+                        {t('scheduler_tables.observations.delete_confirm_message', { count: selectedIds.length })}
                     </Typography>
                     <Typography variant="body2" sx={{ mb: 2, fontWeight: 600, color: 'text.secondary' }}>
-                        {selectedIds.length === 1 ? 'Observation to be deleted:' : `${selectedIds.length} Observations to be deleted:`}
+                        {t('scheduler_tables.observations.delete_list_title', { count: selectedIds.length })}
                     </Typography>
                     <Box sx={{
                         maxHeight: 300,
@@ -868,20 +932,20 @@ const ObservationsTable = () => {
                                     </Typography>
                                     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.5 }}>
                                         <Typography variant="body2" sx={{ fontSize: '0.813rem', color: 'text.secondary' }}>
-                                            Satellite: <Typography component="span" sx={{ fontSize: '0.813rem', color: 'text.primary', fontWeight: 500 }}>{obs.satellite?.name || obs.satellite_name}</Typography>
+                                            {t('scheduler_tables.shared.columns.satellite')}: <Typography component="span" sx={{ fontSize: '0.813rem', color: 'text.primary', fontWeight: 500 }}>{obs.satellite?.name || obs.satellite_name}</Typography>
                                         </Typography>
                                         <Typography variant="body2" sx={{ fontSize: '0.813rem', color: 'text.secondary' }}>
-                                            Start: <Typography component="span" sx={{ fontSize: '0.813rem', color: 'text.primary', fontWeight: 500 }}>{obs.pass?.event_start ? formatDateTime(obs.pass.event_start, { timezone, locale }) : 'N/A'}</Typography>
+                                            {t('scheduler_tables.observations.start_label')}: <Typography component="span" sx={{ fontSize: '0.813rem', color: 'text.primary', fontWeight: 500 }}>{obs.pass?.event_start ? formatDateTime(obs.pass.event_start, { timezone, locale }) : t('not_available')}</Typography>
                                         </Typography>
                                         <Typography variant="body2" sx={{ fontSize: '0.813rem', color: 'text.secondary' }}>
-                                            End: <Typography component="span" sx={{ fontSize: '0.813rem', color: 'text.primary', fontWeight: 500 }}>{obs.pass?.event_end ? formatDateTime(obs.pass.event_end, { timezone, locale }) : 'N/A'}</Typography>
+                                            {t('scheduler_tables.observations.end_label')}: <Typography component="span" sx={{ fontSize: '0.813rem', color: 'text.primary', fontWeight: 500 }}>{obs.pass?.event_end ? formatDateTime(obs.pass.event_end, { timezone, locale }) : t('not_available')}</Typography>
                                         </Typography>
                                         <Typography variant="body2" sx={{ fontSize: '0.813rem', color: 'text.secondary' }}>
-                                            Status: <Typography component="span" sx={{ fontSize: '0.813rem', color: 'text.primary', fontWeight: 500 }}>{obs.status}</Typography>
+                                            {t('scheduler_tables.shared.columns.status')}: <Typography component="span" sx={{ fontSize: '0.813rem', color: 'text.primary', fontWeight: 500 }}>{getStatusLabel(obs.status)}</Typography>
                                         </Typography>
                                         {obs.pass?.peak_altitude && (
                                             <Typography variant="body2" sx={{ fontSize: '0.813rem', color: 'text.secondary' }}>
-                                                Max Elevation: <Typography component="span" sx={{ fontSize: '0.813rem', color: 'text.primary', fontWeight: 500 }}>{Math.round(obs.pass.peak_altitude)}°</Typography>
+                                                {t('scheduler_tables.observations.max_elevation_label')}: <Typography component="span" sx={{ fontSize: '0.813rem', color: 'text.primary', fontWeight: 500 }}>{Math.round(obs.pass.peak_altitude)}°</Typography>
                                             </Typography>
                                         )}
                                     </Box>
@@ -899,63 +963,71 @@ const ObservationsTable = () => {
                         gap: 1.5,
                     }}
                 >
-                    <Button
+                    <CapsButton
                         onClick={() => setOpenDeleteConfirm(false)}
                         variant="outlined"
                         color="inherit"
                         sx={{
                             minWidth: 100,
-                            textTransform: 'none',
                             fontWeight: 500,
                         }}
                     >
-                        Cancel
-                    </Button>
-                    <Button
+                        {t('cancel')}
+                    </CapsButton>
+                    <CapsButton
                         variant="contained"
                         onClick={handleDelete}
                         color="error"
                         sx={{
                             minWidth: 100,
-                            textTransform: 'none',
                             fontWeight: 600,
                         }}
                     >
-                        Delete
-                    </Button>
+                        {t('delete')}
+                    </CapsButton>
                 </DialogActions>
             </Dialog>
 
             {/* Cancel Confirmation Dialog */}
             <Dialog open={openStopConfirm} onClose={() => setOpenStopConfirm(false)}>
-                <DialogTitle>Cancel Observation{selectedIds.length > 1 ? 's' : ''}</DialogTitle>
-                <DialogContent>
+                <DialogTitle>{t('scheduler_tables.observations.cancel_title', { count: selectedIds.length })}</DialogTitle>
+                <DialogContent
+                    sx={{
+                        bgcolor: (theme) => (
+                            theme.palette.mode === 'dark'
+                                ? theme.palette.background.elevated
+                                : theme.palette.background.paper
+                        ),
+                    }}
+                >
                     {selectedIds.length === 1 ? (
                         (() => {
                             const obs = allObservations.find(o => o.id === selectedIds[0]);
                             return obs ? (
                                 <>
-                                    Are you sure you want to cancel the observation <strong>{obs.satellite?.name || 'Unknown'}</strong>?
+                                    {t('scheduler_tables.observations.cancel_single_question', {
+                                        name: obs.satellite?.name || t('unknown'),
+                                    })}
                                     <br /><br />
-                                    This will immediately cancel the observation and remove all scheduled jobs.
+                                    {t('scheduler_tables.observations.cancel_single_warning')}
                                 </>
                             ) : null;
                         })()
                     ) : (
                         <>
-                            Are you sure you want to cancel {selectedIds.length} observation(s)?
+                            {t('scheduler_tables.observations.cancel_multiple_question', { count: selectedIds.length })}
                             <br /><br />
-                            This will immediately cancel all selected observations and remove their scheduled jobs.
+                            {t('scheduler_tables.observations.cancel_multiple_warning')}
                         </>
                     )}
                 </DialogContent>
                 <DialogActions>
-                    <Button onClick={() => setOpenStopConfirm(false)} variant="outlined">
-                        Close
-                    </Button>
-                    <Button variant="contained" onClick={handleStop} color="warning">
-                        Cancel
-                    </Button>
+                    <CapsButton onClick={() => setOpenStopConfirm(false)} variant="outlined">
+                        {t('close')}
+                    </CapsButton>
+                    <CapsButton variant="contained" onClick={handleStop} color="warning">
+                        {t('cancel')}
+                    </CapsButton>
                 </DialogActions>
             </Dialog>
 

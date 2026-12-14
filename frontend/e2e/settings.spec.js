@@ -6,7 +6,7 @@ import { test, expect } from '@playwright/test';
 
 test.describe('Preferences Settings', () => {
   test.beforeEach(async ({ page }) => {
-    await page.goto('/settings/preferences');
+    await page.goto('/preferences');
     await page.waitForLoadState('domcontentloaded');
   });
 
@@ -31,32 +31,47 @@ test.describe('Preferences Settings', () => {
 
 test.describe('Location Settings', () => {
   test.beforeEach(async ({ page }) => {
-    await page.goto('/settings/location');
+    await page.goto('/admin/system/location');
     await page.waitForLoadState('domcontentloaded');
   });
 
 
-  test('should have latitude and longitude fields', async ({ page }) => {
-    await page.waitForTimeout(2000);
+  test('saves manually entered coordinates and altitude', async ({ page }) => {
+    const enterCoordinatesButton = page.getByRole('button', { name: /enter coordinates/i });
+    await expect(enterCoordinatesButton).toBeVisible({ timeout: 15000 });
+    await enterCoordinatesButton.click();
 
-    // Look for latitude/longitude labels or inputs
-    const latLonText = page.getByText(/latitude|longitude|lat|lon|coordinates/i);
-    await expect(latLonText.first()).toBeVisible({ timeout: 10000 });
+    const coordinatesDialog = page.getByRole('dialog').filter({
+      has: page.getByRole('button', { name: /apply coordinates/i }),
+    }).first();
+    await expect(coordinatesDialog).toBeVisible();
+    // The setup-wizard project persists Athens at 37.9838, 23.7275 and 257m.
+    // Use a different complete location here so this test exercises an actual edit.
+    await coordinatesDialog.getByLabel(/latitude/i).fill('37.9848');
+    await coordinatesDialog.getByLabel(/longitude/i).fill('23.7285');
+    await coordinatesDialog.getByLabel(/^altitude$/i).fill('258');
+    await coordinatesDialog.getByRole('button', { name: /apply coordinates/i }).click();
+    await expect(coordinatesDialog).toBeHidden();
+
+    const saveButton = page.getByRole('button', { name: /save location/i });
+    await expect(saveButton).toBeEnabled({ timeout: 10000 });
+    await saveButton.click();
+    await expect(page.getByText('Location set successfully')).toBeVisible({ timeout: 10000 });
+    await page.reload();
+    await page.waitForLoadState('domcontentloaded');
+    await expect(page.getByText('258m ASL').first()).toBeVisible({ timeout: 15000 });
   });
 });
 
 test.describe('Maintenance Settings', () => {
   test.beforeEach(async ({ page }) => {
-    await page.goto('/settings/maintenance');
+    await page.goto('/admin/system/maintenance');
     await page.waitForLoadState('domcontentloaded');
   });
 
   test('should display maintenance page', async ({ page }) => {
-    // Wait for page to load
-    await page.waitForTimeout(2000);
-
-    // Page should be loaded (basic check)
-    expect(page.url()).toContain('/settings/maintenance');
+    await expect(page).toHaveURL(/\/admin\/system\/maintenance\/updates$/);
+    await expect(page.getByRole('tab', { name: 'Updates', exact: true })).toHaveAttribute('aria-selected', 'true');
   });
 
   test('should have maintenance controls or information', async ({ page }) => {
@@ -71,8 +86,9 @@ test.describe('Maintenance Settings', () => {
   });
 
   test('should display time drift diagnostics card', async ({ page }) => {
-    await page.goto('/settings/maintenance?mtab=diagnostics');
+    await page.goto('/admin/system/maintenance?mtab=diagnostics');
     await page.waitForLoadState('domcontentloaded');
+    await expect(page).toHaveURL(/\/admin\/system\/maintenance\/diagnostics$/);
     await expect(page.getByText(/Frontend vs Backend Time/i)).toBeVisible({ timeout: 10000 });
     await expect(page.getByText(/Frontend Time/i)).toBeVisible({ timeout: 10000 });
     await expect(page.getByText(/^Backend Time/i)).toBeVisible({ timeout: 10000 });
@@ -81,7 +97,7 @@ test.describe('Maintenance Settings', () => {
 
 test.describe('About Page', () => {
   test.beforeEach(async ({ page }) => {
-    await page.goto('/settings/about');
+    await page.goto('/admin/system/about');
     await page.waitForLoadState('domcontentloaded');
   });
 
@@ -90,7 +106,7 @@ test.describe('About Page', () => {
     await page.waitForTimeout(2000);
 
     // Should be on the about page
-    expect(page.url()).toContain('/settings/about');
+    expect(page.url()).toContain('/admin/system/about');
   });
 
   test('should display application information', async ({ page }) => {
@@ -105,30 +121,30 @@ test.describe('About Page', () => {
 test.describe('Settings Navigation Flow', () => {
   test('should navigate between different settings pages', async ({ page }) => {
     // Start at preferences
-    await page.goto('/settings/preferences');
+    await page.goto('/preferences');
     await page.waitForLoadState('networkidle');
-    expect(page.url()).toContain('/settings/preferences');
+    expect(page.url()).toContain('/preferences');
 
     // Navigate to location
-    await page.goto('/settings/location');
+    await page.goto('/admin/system/location');
     await page.waitForLoadState('networkidle');
-    expect(page.url()).toContain('/settings/location');
+    expect(page.url()).toContain('/admin/system/location');
 
     // Navigate to maintenance
-    await page.goto('/settings/maintenance');
+    await page.goto('/admin/system/maintenance');
     await page.waitForLoadState('networkidle');
-    expect(page.url()).toContain('/settings/maintenance');
+    expect(page.url()).toContain('/admin/system/maintenance');
 
     // Navigate to about
-    await page.goto('/settings/about');
+    await page.goto('/admin/system/about');
     await page.waitForLoadState('networkidle');
-    expect(page.url()).toContain('/settings/about');
+    expect(page.url()).toContain('/admin/system/about');
   });
 });
 
 test.describe('Preferences Persistence', () => {
   test('should persist theme preference after refresh', async ({ page }) => {
-    await page.goto('/settings/preferences');
+    await page.goto('/preferences');
     await page.waitForLoadState('domcontentloaded');
 
     const themeSelect = page.locator('#theme-selector');

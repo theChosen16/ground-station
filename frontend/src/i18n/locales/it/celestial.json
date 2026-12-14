@@ -1,0 +1,882 @@
+{
+  "common": {
+    "body": "Corpo",
+    "mission": "Missione",
+    "error": "Errore",
+    "stale": "Stanco",
+    "ok": "OK",
+    "yes": "SÌ",
+    "no": "NO",
+    "unknown": "Sconosciuto",
+    "never": "Mai",
+    "loading": "Caricamento..."
+  },
+  "units": {
+    "deg": "grado",
+    "au": "AU",
+    "km_per_s": "km/s",
+    "min": "min"
+  },
+  "errors": {
+    "unknown_error": "Errore sconosciuto"
+  },
+  "statusbar": {
+    "planets": "Pianeti",
+    "moons": "Lune",
+    "tracked": "Seguito"
+  },
+  "toolbar": {
+    "fit_all": "Adatto a tutti",
+    "zoom_in": "Ingrandisci",
+    "zoom_out": "Rimpicciolisci",
+    "reset_zoom": "Reimposta lo zoom",
+    "center_on_sun": "Centro sul sole",
+    "refresh_scene": "Aggiorna la scena celeste",
+    "show_labels": "Mostra etichette",
+    "scroll_left": "Scorri la barra degli strumenti a sinistra",
+    "scroll_right": "Scorri la barra degli strumenti a destra",
+    "layout_options": "Opzioni di layout",
+    "table_settings": "Impostazioni della tabella",
+    "go_fullscreen": "Vai a schermo intero",
+    "exit_fullscreen": "Esci dallo schermo intero"
+  },
+  "main_layout": {
+    "planetarium_title": "Planetario",
+    "solar_system_layout_title": "Disposizione del sistema solare",
+    "monitored_title": "Celeste monitorato",
+    "loading": "Caricamento...",
+    "loading_planetarium_vectors": "Caricamento vettori planetario...",
+    "loading_solar_vectors": "Caricamento vettori del sistema solare...",
+    "updating": "Aggiornamento..."
+  },
+  "layout_options": {
+    "title": "Opzioni di layout del sistema solare",
+    "apply": "Applica",
+    "reset_defaults": "Ripristina le impostazioni predefinite",
+    "view_mode": {
+      "title": "Modalità di visualizzazione",
+      "subtitle": "Scegli la visualizzazione celeste principale per quest'isola.",
+      "label": "Visualizzazione",
+      "solar_system": "Sistema solare",
+      "planetarium": "Planetario"
+    },
+    "map_interaction": {
+      "title": "Interazione con la mappa",
+      "solar_subtitle": "Abilita la panoramica e lo zoom basati sui gesti sulla mappa del sistema solare.",
+      "planetarium_subtitle": "Abilita la panoramica e lo zoom basati sui gesti nella finestra del planetario."
+    },
+    "sections": {
+      "solar_scene_elements": {
+        "title": "Elementi di scena",
+        "subtitle": "Strati ed etichette del sistema solare primario."
+      },
+      "solar_tracked_targets": {
+        "title": "Obiettivi tracciati",
+        "subtitle": "Oggetti tracciati e loro sovrapposizioni di orbita/etichetta."
+      },
+      "solar_astronomy_background": {
+        "title": "Sfondo di astronomia",
+        "subtitle": "Livelli di riferimento dietro la mappa."
+      },
+      "solar_guides_and_metadata": {
+        "title": "Guide e metadati",
+        "subtitle": "Marcatori contestuali, etichette e metadati della scena."
+      },
+      "planetarium_sky_layers": {
+        "title": "Strati del cielo",
+        "subtitle": "Sovrapposizioni primarie per la finestra del planetario."
+      },
+      "planetarium_target_overlays": {
+        "title": "Sovrapposizioni di destinazione",
+        "subtitle": "Monitoraggio di sovrapposizioni ed etichette per pianeti e obiettivi."
+      }
+    },
+    "options": {
+      "enable_map_dragging": {
+        "label": "Abilita il trascinamento della mappa",
+        "description": "Consenti la panoramica facendo clic e trascinando sulla mappa. Quando è spento, usa i controlli."
+      },
+      "enable_map_zooming": {
+        "label": "Abilita lo zoom della mappa",
+        "description": "Consenti i gesti di zoom con rotella e pizzicamento. Quando è disattivato, utilizzare i pulsanti dello zoom."
+      },
+      "show_grid": {
+        "label": "Mostra griglia",
+        "description": "Visualizza una griglia di riferimento per un rapido orientamento spaziale."
+      },
+      "show_planets": {
+        "label": "Mostra pianeti",
+        "description": "Rendering dei pianeti e dei principali corpi del sistema solare nella finestra."
+      },
+      "show_planet_labels": {
+        "label": "Mostra le etichette dei pianeti",
+        "description": "Mostra i nomi dei corpi accanto ai pianeti visibili."
+      },
+      "show_planet_labels_for_planetarium": {
+        "description": "Mostra le etichette per i corpi planetari."
+      },
+      "show_planet_orbits": {
+        "label": "Mostra le orbite dei pianeti",
+        "description": "Disegna anelli/percorsi orbitali per il contesto del movimento planetario."
+      },
+      "show_tracked_objects": {
+        "label": "Mostra oggetti tracciati",
+        "description": "Visualizza gli indicatori di missione/corpo attualmente tracciati."
+      },
+      "show_tracked_orbits": {
+        "label": "Mostra le orbite tracciate",
+        "description": "Sovrapponi i percorsi delle traiettorie campionate per i bersagli tracciati."
+      },
+      "show_tracked_labels": {
+        "label": "Mostra etichette tracciate",
+        "description": "Mostra etichette e contesto di telemetria per gli obiettivi monitorati."
+      },
+      "show_bright_star_field": {
+        "label": "Mostra il campo stellare luminoso",
+        "description": "Rendering di una proiezione eclittica vettoriale dal catalogo Bright Star."
+      },
+      "show_asteroid_zones": {
+        "label": "Mostra le zone degli asteroidi",
+        "description": "Visualizza le sovrapposizioni delle principali regioni della cintura degli asteroidi."
+      },
+      "show_asteroid_zone_labels": {
+        "label": "Mostra le etichette delle zone degli asteroidi",
+        "description": "Annota le regioni degli asteroidi con i nomi delle zone."
+      },
+      "show_resonance_markers": {
+        "label": "Mostra i marcatori di risonanza",
+        "description": "Renderizzare i principali marcatori di riferimento della risonanza orbitale."
+      },
+      "show_epoch_label": {
+        "label": "Mostra l'etichetta dell'epoca",
+        "description": "Mostra il timestamp della scena utilizzato per le posizioni correnti."
+      },
+      "show_scale_label": {
+        "label": "Mostra etichetta scala",
+        "description": "Mostra il riferimento della scala della distanza della finestra corrente."
+      },
+      "show_gesture_hint": {
+        "label": "Mostra suggerimento gesto",
+        "description": "Mostra un breve suggerimento di aiuto per i controlli di interazione della mappa."
+      },
+      "show_sky_grid": {
+        "label": "Mostra la griglia del cielo",
+        "description": "Disegna le linee guida di azimut/elevazione."
+      },
+      "show_horizon_compass": {
+        "label": "Mostra la bussola dell'orizzonte",
+        "description": "Disegna la linea dell'orizzonte con i segni di spunta N/E/S/O."
+      },
+      "show_star_field": {
+        "label": "Mostra il campo stellare",
+        "description": "Rendi le stelle luminose dal catalogo del cielo caricato."
+      },
+      "show_star_names": {
+        "label": "Mostra i nomi delle stelle",
+        "description": "Etichetta le stelle luminose con nome quando lo zoom lo consente."
+      },
+      "show_constellation_labels": {
+        "label": "Mostra le etichette delle costellazioni",
+        "description": "Restituisci i nomi delle costellazioni sullo sfondo del cielo."
+      },
+      "show_pass_curves": {
+        "label": "Mostra le curve di passaggio",
+        "description": "Disegna archi di passaggio previsti per bersagli visibili."
+      },
+      "show_target_labels": {
+        "label": "Mostra etichette di destinazione",
+        "description": "Mostra etichette per i target monitorati."
+      },
+      "show_rotator_crosshair": {
+        "label": "Mostra il mirino dei rotatori",
+        "description": "Visualizza il mirino dei rotatori live quando disponibile."
+      },
+      "show_hud_labels": {
+        "label": "Mostra le etichette dell'HUD",
+        "description": "Mostra le letture del viewport e dell'osservatore/timestamp."
+      },
+      "show_unfocused_labels": {
+        "label": "Mostra etichette non evidenziate",
+        "description": "Mostra le etichette degli oggetti non selezionati."
+      }
+    }
+  },
+  "topbar": {
+    "projection": {
+      "past": "Passato",
+      "future": "Futuro",
+      "now": "Ora"
+    },
+    "actions": {
+      "manage": "Maneggio",
+      "refresh": "Aggiorna",
+      "refresh_all": "Aggiorna tutto",
+      "enable_target": "Abilita destinazione",
+      "disable_target": "Disabilita destinazione",
+      "clear_color": "Chiaro"
+    },
+    "dialogs": {
+      "add_title": "Aggiungi bersaglio celeste monitorato",
+      "manage_title": "Gestisci i bersagli celesti monitorati",
+      "delete_title": "Elimina target monitorato",
+      "edit_title": "Modifica bersaglio celeste monitorato"
+    },
+    "fields": {
+      "target_type": "Tipo di obiettivo",
+      "mission_spacecraft": "Missione/Veicolo spaziale",
+      "solar_body": "Corpo Solare",
+      "target": "Bersaglio",
+      "target_placeholder": "Digita il comando o seleziona dal catalogo",
+      "target_body": "Corpo bersaglio",
+      "horizons_command": "Comando Orizzonti",
+      "display_name": "Nome da visualizzare",
+      "color": "Colore",
+      "color_placeholder": "#06D6A0",
+      "pick_color": "Scegli il colore",
+      "parent": "Corpo padre"
+    },
+    "helper": {
+      "using_static_catalog": "Utilizzo della voce di catalogo statico.",
+      "using_exact_command": "Utilizzando il comando Orizzonti esatti.",
+      "selected_mission_not_active": "La missione selezionata non è attiva; I dati di Horizons potrebbero essere limitati.",
+      "loading_spacecraft_catalog": "Caricamento del catalogo dei veicoli spaziali...",
+      "loading_body_catalog": "Caricamento catalogo carrozzerie..."
+    },
+    "labels": {
+      "already_monitored": "Già monitorato",
+      "static_body": "Corpo statico"
+    },
+    "table": {
+      "type": "Tipo",
+      "mission": "Missione",
+      "last_refresh": "Ultimo aggiornamento"
+    },
+    "delete": {
+      "confirm": "Sei sicuro di voler eliminare questo target monitorato?",
+      "unknown_target": "Obiettivo sconosciuto"
+    },
+    "empty": {
+      "no_targets": "Nessun bersaglio celeste ancora monitorato."
+    },
+    "errors": {
+      "failed_load_spacecraft_catalog": "Impossibile caricare il catalogo dei veicoli spaziali.",
+      "failed_load_body_catalog": "Impossibile caricare il catalogo dei corpi celesti.",
+      "socket_unavailable": "La connessione tramite presa non è disponibile.",
+      "display_name_command_required": "Il nome visualizzato e il comando sono obbligatori.",
+      "command_already_monitored": "Questo comando è già nell'elenco monitorato.",
+      "select_body_target": "Seleziona un bersaglio corporeo.",
+      "body_already_monitored": "Questo organismo è già nell'elenco monitorato.",
+      "display_name_required": "Il nome visualizzato è obbligatorio.",
+      "command_required_for_mission": "Il comando è richiesto per gli obiettivi della missione.",
+      "body_required_for_body_target": "Il target corporeo è obbligatorio per i target corporei.",
+      "invalid_hex_color": "Il colore deve essere un valore esadecimale valido come #1A2B3C.",
+      "failed_update_target": "Impossibile aggiornare la destinazione monitorata."
+    },
+    "feedback": {
+      "added_mission": "Aggiunto \"{{name}}\" utilizzando il comando \"{{command}}\".",
+      "added_body": "Aggiunto target corpo \"{{name}}\"."
+    },
+    "mission_status": {
+      "active": "Attivo",
+      "completed": "Completato",
+      "failed": "Fallito"
+    },
+    "fallback": {
+      "target": "bersaglio"
+    }
+  },
+  "passes": {
+    "title": "Passaggi celesti",
+    "count_label_single": "passaggio",
+    "count_label_plural": "passa",
+    "table_settings": "Impostazioni della tabella",
+    "refresh": "Aggiorna i pass",
+    "timeline_default_target_name": "Bersaglio celeste",
+    "status": {
+      "visible": "Visibile",
+      "passed": "Superato",
+      "upcoming": "Prossimamente",
+      "projection_expired": "Proiezione scaduta"
+    },
+    "columns": {
+      "status": "Stato",
+      "name": "Nome",
+      "type": "Tipo",
+      "peak_elevation": "Elevazione del picco",
+      "progress": "Progressi",
+      "duration": "Durata",
+      "start": "Inizio",
+      "end": "FINE",
+      "start_azimuth": "Avvia Azimut",
+      "end_azimuth": "Fine Azimut",
+      "peak_azimuth": "Azimut di picco",
+      "cache": "Cache",
+      "stale": "Stanco",
+      "source": "Fonte"
+    },
+    "summary": {
+      "start": "Inizio",
+      "end": "FINE"
+    },
+    "quick_filters": {
+      "all_tooltip": "Tutti i passaggi (Alt+1)",
+      "all_aria": "Tutto passa",
+      "all_short": "Tutto",
+      "live_tooltip": "Passaggi live (Alt+2)",
+      "live_aria": "Passaggi dal vivo",
+      "live_short": "Vivere",
+      "next_30_tooltip": "Dal vivo o nei prossimi 30 minuti (Alt+3)",
+      "next_30_aria": "Prossimi 30 minuti",
+      "next_30_short": "Prossimi 30 m",
+      "highest_elevation_tooltip": "Prima l'elevazione più alta (Alt+4)",
+      "highest_elevation_aria": "Prima la quota più alta",
+      "high_el_short": "Alto El"
+    },
+    "settings": {
+      "title": "Impostazioni della tabella dei Passi Celesti",
+      "rows_per_page": "Righe per pagina",
+      "reset_values": "Reimposta valori",
+      "close": "Vicino",
+      "categories": {
+        "basic": "Di base",
+        "time": "Tempo",
+        "metrics": "Metrica",
+        "source": "Fonte"
+      }
+    },
+    "projection_limit": "Limite di proiezione",
+    "projection_expired": "Proiezione scaduta",
+    "projection_time_remaining": "Tempo rimanente prima del limite di proiezione",
+    "projection_window_progress": "Avanzamento della finestra di proiezione"
+  },
+  "monitored": {
+    "no_color": "Nessun colore",
+    "columns": {
+      "name": "Nome",
+      "type": "Tipo",
+      "target_id": "Identificazione dell'obiettivo",
+      "source": "Fonte",
+      "source_mode": "Modalità sorgente",
+      "elevation": "Altitudine (gradi)",
+      "azimuth": "Azimut (gradi)",
+      "distance_from_sun_au": "Distanza dal sole (AU)",
+      "speed_km_s": "Velocità (km/s)",
+      "light_time_min": "Tempo di luce (min)",
+      "last_refresh": "Ultimo aggiornamento",
+      "refresh_age": "Aggiorna età",
+      "projection_span": "Durata della proiezione",
+      "cache": "Cache",
+      "stale": "Stanco",
+      "samples": "Campioni",
+      "last_error": "Ultimo errore"
+    },
+    "settings": {
+      "title": "Impostazioni della tavola celeste monitorate",
+      "rows_per_page": "Righe per pagina",
+      "reset_values": "Reimposta valori",
+      "close": "Vicino",
+      "categories": {
+        "identity": "Identità",
+        "state": "Stato",
+        "metrics": "Metrica",
+        "projection": "Proiezione"
+      }
+    },
+    "summary": {
+      "source": "Fonte",
+      "mode": "Modalità"
+    },
+    "projection": {
+      "title": "Proiezione temporale",
+      "edit_title": "Modifica proiezione",
+      "description": "Scegli fino a quanto calcolare prima e dopo l'istante attuale.",
+      "exact_settings": "Impostazioni esatte",
+      "past": "Durata passata",
+      "future": "Durata futura",
+      "step": "Intervallo di campionamento",
+      "help": "Intervalli più piccoli producono tracce più fitte. Le finestre molto lunghe sono limitate a 1.000 campioni."
+    }
+  },
+  "info": {
+    "title": "Informazioni celesti",
+    "empty_hint": "Seleziona un corpo o una missione da Celestiali monitorati o Passaggi celesti.",
+    "edit_transmitters": "Modifica trasmettitori",
+    "no_upcoming_pass": "Nessun passaggio imminente",
+    "status": {
+      "visible": "Visibile",
+      "below_horizon": "Sotto l'orizzonte"
+    },
+    "sections": {
+      "earth_relative": "Rispetto alla Terra",
+      "pass_window": "Finestra di passaggio",
+      "data_source": "Origine dati"
+    },
+    "metrics": {
+      "target_type": "Tipo di obiettivo",
+      "body_id": "Identificazione del corpo",
+      "mission_command": "Comando della missione",
+      "elevation": "Elevazione",
+      "azimuth": "Azimut",
+      "distance_from_sun_au": "Distanza dal sole",
+      "distance_from_sun_km": "Distanza dal sole (km)",
+      "speed": "Velocità eliocentrica",
+      "light_time": "Tempo luce dal Sole",
+      "distance_from_earth": "Distanza dalla Terra",
+      "relative_speed": "Velocità relativa",
+      "range_rate": "Velocità radiale",
+      "motion": "Movimento",
+      "one_way_light_time": "Tempo luce di sola andata",
+      "round_trip_light_time": "Tempo luce di andata e ritorno",
+      "doppler_per_ghz": "Doppler per GHz",
+      "closest_approach": "Massimo avvicinamento nella finestra",
+      "closest_approach_time": "Ora del massimo avvicinamento",
+      "total_passes": "Passaggi totali",
+      "active_pass": "Passaggio attivo",
+      "active_since": "Attivo da",
+      "next_start": "Prossimo inizio",
+      "ends": "Finisce",
+      "next_peak": "Il prossimo picco",
+      "source": "Fonte",
+      "cache": "Cache",
+      "stale": "Stanco",
+      "last_refresh": "Ultimo aggiornamento"
+    },
+    "motion": {
+      "approaching": "In avvicinamento",
+      "receding": "In allontanamento",
+      "steady": "Quasi stabile"
+    }
+  },
+  "context": {
+    "copy_body_id": "Copia l'ID del corpo",
+    "copy_mission_command": "Copia il comando della missione",
+    "copy_target_key": "Copia la chiave di destinazione",
+    "copy_target_summary": "Copia riepilogo destinazione",
+    "copy_pass_summary": "Copia il riepilogo del passaggio"
+  },
+  "time": {
+    "relative": {
+      "in_less_than_minute": "tra <1m",
+      "less_than_minute_ago": "<1 milione fa",
+      "in_minutes": "tra {{count}}m",
+      "minutes_ago": "{{count}}m fa",
+      "in_hours": "tra {{count}}h",
+      "hours_ago": "{{count}}h fa",
+      "in_days": "tra {{count}}d",
+      "days_ago": "{{count}}d fa"
+    },
+    "duration": {
+      "minutes_seconds": "{{minutes}}m {{seconds}}s"
+    },
+    "age": {
+      "seconds": "{{count}}s",
+      "minutes": "{{count}}m",
+      "hours": "{{count}}h",
+      "days": "{{count}}d"
+    },
+    "projection_span": "{{past}}h / {{future}}h @ {{step}}m"
+  },
+  "canvas": {
+    "solar": {
+      "anchor_sun": "Sole",
+      "anchor_earth": "Terra",
+      "anchor_galactic_center": "Centro Galattico",
+      "anchor_galactic_center_short": "Centro Galattico",
+      "no_epoch": "Nessuna epoca",
+      "epoch": "Epoca: {{timestamp}}",
+      "scale": "Scala: {{value}} / quadrato",
+      "touch_pan": "Padella a 2 dita",
+      "touch_pan_zoom": "Panoramica/zoom con 2 dita",
+      "touch_pinch_zoom": "zoom con le dita",
+      "mouse_drag": "lagna",
+      "mouse_wheel": "ruota",
+      "mouse_drag_plus_wheel": "trascina + ruota",
+      "gesture_hint": "Tocca: {{touch}} | Mouse: {{mouse}}",
+      "gesture_disabled": "Gesti della mappa disabilitati; utilizzare i controlli della barra degli strumenti."
+    },
+    "planetarium": {
+      "aria_label": "Mappa del cielo del planetario",
+      "configure_location": "Configura la posizione di una stazione di terra per eseguire il rendering del cielo locale.",
+      "fallback_target": "Bersaglio",
+      "target_below_horizon": "Obiettivo sotto l'orizzonte",
+      "hud_view_label": "Az {{az}} / El {{el}} / FOV {{fov}}",
+      "cardinal": {
+        "north": "N",
+        "east": "E",
+        "south": "S",
+        "west": "W"
+      }
+    },
+    "moon_phase": {
+      "new_moon": "Luna Nuova",
+      "waxing_crescent": "Mezzaluna ceretta",
+      "first_quarter": "Primo quarto",
+      "waxing_gibbous": "Gibbosa ceretta",
+      "full_moon": "Luna piena",
+      "waning_gibbous": "Gibbous calante",
+      "last_quarter": "Ultimo quarto",
+      "waning_crescent": "Mezzaluna calante",
+      "fallback": "Fase lunare",
+      "description": "{{label}}, {{percent}}% illuminato"
+    }
+  },
+  "admin": {
+    "common": {
+      "no_backend_connection": "Nessuna connessione attiva al backend.",
+      "unknown_error": "Errore sconosciuto",
+      "unknown_target": "Obiettivo sconosciuto",
+      "not_available": "N/D",
+      "cancel": "Annulla",
+      "save": "Salva",
+      "command_failed": "Il comando {{command}} non è riuscito."
+    },
+    "ephemeris": {
+      "title": "Sincronizza effemeridi celesti",
+      "subtitle": "Aggiorna i vettori celesti da {{provider}}.",
+      "actions": {
+        "synchronize_now": "Sincronizza ora",
+        "prune_expired": "Elimina cronologia scaduta"
+      },
+      "labels": {
+        "status": "Stato",
+        "last_update": "Ultimo aggiornamento: {{value}}",
+        "synchronization_progress": "Avanzamento sincronizzazione",
+        "cache_freshness": "Validità cache",
+        "preparing": "Preparazione…",
+        "output": "Output:",
+        "cause": "Causa:",
+        "next_connection_attempt": "Prossimo tentativo di connessione:",
+        "last_failed_attempt": "Ultimo tentativo fallito:",
+        "failed_targets_one": "Bersagli falliti ({{count}})",
+        "failed_targets_other": "Bersagli falliti ({{count}})",
+        "provider_fetched": "Recuperati dal fornitore: {{count}}",
+        "cache_reused": "Cache riutilizzata: {{count}}",
+        "stale_fallback": "Fallback obsoleto: {{count}}"
+      },
+      "status": {
+        "running": "In corso",
+        "completed": "Completato",
+        "action_required": "Azione richiesta",
+        "idle": "Inattivo"
+      },
+      "periodic": {
+        "disabled": "Disattivato",
+        "enabled": "Attivo",
+        "title": "Sincronizzazione periodica",
+        "interval": "Intervallo",
+        "every_minutes_one": "Ogni {{count}} minuto",
+        "every_minutes_other": "Ogni {{count}} minuti",
+        "past_projection": "Proiezione passata",
+        "hours_one": "{{count}} ora",
+        "hours_other": "{{count}} ore",
+        "next_cache_expiry": "Prossima scadenza cache",
+        "last_failure": "Ultimo errore",
+        "effective_projection": "Proiezione effettiva",
+        "next_provider_refresh": "Prossimo aggiornamento dal fornitore",
+        "next_scheduler_run": "Prossimo controllo del pianificatore"
+      },
+      "output": {
+        "processed_target": "Elaborato {{target}} ({{processed}}/{{total}})",
+        "processing_target": "Elaborazione di {{target}} ({{processed}}/{{total}})",
+        "preparing_sync": "Preparazione della sincronizzazione delle effemeridi celesti…",
+        "stopped_with_errors": "Sincronizzazione interrotta con errori. Vedi i dettagli qui sotto.",
+        "cache_ready": "La cache delle effemeridi è pronta.",
+        "using_cached_data": "Usa i dati delle effemeridi dalla cache mentre Horizons non è disponibile.",
+        "ready": "Pronto per sincronizzare i dati delle effemeridi.",
+        "pruned_one": "Rimosso {{count}} istantanea scaduta.",
+        "pruned_other": "Rimossi {{count}} istantanee scadute."
+      },
+      "horizons_unavailable": {
+        "title": "NASA JPL Horizons non è disponibile",
+        "detail": "{{cause}} I dati nella cache restano disponibili. Prossima verifica automatica: {{value}}."
+      },
+      "metrics": {
+        "stored_snapshots": "Istantanee archiviate",
+        "targets_one": "{{count}} bersaglio",
+        "targets_other": "{{count}} bersagli",
+        "fresh_snapshots": "Istantanee recenti",
+        "newest": "Più recente: {{value}}",
+        "expired_snapshots": "Istantanee scadute",
+        "with_errors_one": "{{count}} con errori",
+        "with_errors_other": "{{count}} con errori",
+        "ready_targets": "Bersagli pronti",
+        "refresh_due_one": "{{count}} aggiornamento necessario",
+        "refresh_due_other": "{{count}} aggiornamento necessario"
+      },
+      "targets": {
+        "title": "Ispezione della cache dei bersagli"
+      },
+      "failure": {
+        "default_summary": "La sincronizzazione delle effemeridi non è stata completata.",
+        "count_summary": "{{refreshed}} di {{total}} bersagli aggiornati; {{failed}} falliti. Le istantanee esistenti nella cache sono rimaste disponibili.",
+        "connection_title": "Impossibile raggiungere NASA JPL Horizons",
+        "incomplete_title": "Sincronizzazione delle effemeridi incompleta",
+        "reasons": {
+          "default": "NASA JPL Horizons non ha potuto completare la richiesta.",
+          "unavailable": "NASA JPL Horizons non è disponibile temporaneamente.",
+          "connect_timeout": "La connessione a NASA JPL Horizons è scaduta.",
+          "read_timeout": "NASA JPL Horizons non ha risposto prima della scadenza della richiesta.",
+          "dns_failure": "Il backend non è riuscito a risolvere ssd.jpl.nasa.gov.",
+          "connection_failure": "Il backend non è riuscito a stabilire una connessione di rete a ssd.jpl.nasa.gov.",
+          "tls_failure": "Non è stato possibile stabilire la connessione sicura a NASA JPL Horizons.",
+          "rate_limited": "NASA JPL Horizons sta temporaneamente limitando il numero di richieste.",
+          "server_error": "NASA JPL Horizons ha restituito un errore del server.",
+          "invalid_response": "NASA JPL Horizons ha restituito una risposta non valida.",
+          "invalid_target": "Uno o più bersagli non hanno un comando Horizons valido.",
+          "target_error": "NASA JPL Horizons non ha restituito dati di effemeridi utilizzabili per uno o più bersagli."
+        }
+      }
+    },
+    "catalog": {
+      "custom": "Obiettivo personalizzato",
+      "columns": {
+        "name": "Nome",
+        "type": "Tipo",
+        "agency_parent": "Agenzia / Corpo principale",
+        "status": "Stato",
+        "catalog_status": "Stato del catalogo",
+        "identifier": "Comando Horizons / ID",
+        "monitoring": "Monitoraggio",
+        "actions": "Azioni"
+      },
+      "monitoring": {
+        "monitored": "Monitorato",
+        "enabled": "Attivo",
+        "disabled": "Disattivato",
+        "not_monitored": "Non monitorato"
+      },
+      "actions": {
+        "working": "Elaborazione…",
+        "monitor": "Monitora",
+        "monitor_target": "Monitora {{name}}",
+        "unmonitor": "Interrompi monitoraggio",
+        "unmonitor_target": "Interrompi monitoraggio di {{name}}"
+      },
+      "filters": {
+        "catalog": "Catalogo",
+        "all_entries": "Tutte le voci",
+        "solar_bodies": "Corpi del sistema solare",
+        "spacecraft": "Veicoli spaziali",
+        "status": "Stato",
+        "all_statuses": "Tutti gli stati",
+        "monitoring": "Monitoraggio",
+        "all_monitoring": "Tutti gli stati di monitoraggio",
+        "monitored": "Monitorato",
+        "enabled": "Attivo",
+        "disabled": "Disattivato",
+        "not_monitored": "Non monitorato",
+        "clear_search": "Cancella ricerca",
+        "clear_all": "Cancella tutto",
+        "results_one": "{{count}} risultato",
+        "results_other": "{{count}} risultati",
+        "search": "Cerca nel catalogo"
+      },
+      "empty": "Nessuna voce corrisponde ai filtri.",
+      "info": {
+        "title": "Catalogo celeste",
+        "description": "Esplora i corpi del sistema solare e i veicoli spaziali, quindi scegli cosa monitorare."
+      },
+      "confirm": {
+        "title": "Conferma interruzione monitoraggio",
+        "question": "Interrompere il monitoraggio di {{target}}?",
+        "this_target": "questo obiettivo",
+        "description": "Non apparirà più nella vista del Sistema Solare e potrà essere monitorato nuovamente in seguito."
+      },
+      "bodies": {
+        "earth": "Terra",
+        "sun": "Sole",
+        "mercury": "Mercurio",
+        "venus": "Venere",
+        "moon": "Luna",
+        "mars": "Marte",
+        "ceres": "Cerere",
+        "jupiter": "Giove",
+        "io": "Io",
+        "europa": "Europa",
+        "ganymede": "Ganimede",
+        "callisto": "Callisto",
+        "saturn": "Saturno",
+        "enceladus": "Encelado",
+        "rhea": "Rea",
+        "titan": "Titano",
+        "iapetus": "Giapeto",
+        "uranus": "Urano",
+        "miranda": "Miranda",
+        "ariel": "Ariele",
+        "umbriel": "Umbriele",
+        "titania": "Titania",
+        "oberon": "Oberone",
+        "neptune": "Nettuno",
+        "triton": "Tritone",
+        "nereid": "Nereide",
+        "proteus": "Proteo",
+        "pluto": "Plutone",
+        "charon": "Caronte",
+        "haumea": "Haumea",
+        "makemake": "Makemake",
+        "eris": "Eris"
+      },
+      "parent_sun": "Sole",
+      "status": {
+        "active": "Attivo",
+        "completed": "Completato",
+        "custom": "Personalizzato",
+        "failed": "Fallito",
+        "unknown": "Sconosciuto",
+        "available": "Disponibile"
+      },
+      "types": {
+        "spacecraft": "Veicoli spaziali",
+        "star": "Stella",
+        "planet": "Pianeta",
+        "moon": "Luna",
+        "dwarf-planet": "Pianeta nano",
+        "body": "Corpo solare"
+      },
+      "unknown_agency": "Ente sconosciuto",
+      "feedback": {
+        "first_refresh_failed": "{{name}} è monitorato, ma il primo aggiornamento dei dati non è riuscito: {{error}}",
+        "monitor_failed": "Impossibile monitorare {{name}}: {{error}}",
+        "monitored": "{{name}} è ora monitorato e i suoi dati sono stati aggiornati.",
+        "unmonitored": "{{name}} non è più monitorato."
+      },
+      "summary": "{{entries}} voci mostrate · {{monitored}} monitorati"
+    },
+    "targets": {
+      "columns": {
+        "target": "Monitorato",
+        "type": "Tipo",
+        "enabled": "Attivo",
+        "last_refresh": "Ultimo aggiornamento",
+        "status": "Stato"
+      },
+      "status": {
+        "refreshing": "Aggiornamento",
+        "refreshed": "Aggiornato",
+        "refresh_failed": "Aggiornamento non riuscito",
+        "ready": "Pronto",
+        "not_fetched": "Non recuperato"
+      },
+      "actions": {
+        "refresh": "Aggiorna",
+        "edit": "Modifica",
+        "edit_properties": "Modifica proprietà",
+        "delete": "Elimina",
+        "refresh_selected": "Aggiorna selezionati",
+        "enable": "Attiva",
+        "disable": "Disattiva",
+        "vector_details": "Dettagli dei vettori"
+      },
+      "search": "Cerca elementi monitorati",
+      "empty": "Nessun elemento monitorato trovato.",
+      "selected_count_one": "{{count}} selezionato",
+      "selected_count_other": "{{count}} selezionati",
+      "info": {
+        "title": "Oggetti celesti monitorati",
+        "description": "Gestisci i corpi e i veicoli spaziali usati nella vista del Sistema Solare."
+      },
+      "edit": {
+        "title": "Modifica oggetto celeste monitorato",
+        "display_name": "Nome visualizzato",
+        "body_id": "ID corpo",
+        "horizons_command": "Comando Horizons",
+        "color": "Colore",
+        "pick_color": "Scegli il colore dell'oggetto celeste"
+      },
+      "delete": {
+        "title": "Conferma eliminazione del monitorato",
+        "remove_count_one": "Questo oggetto celeste verrà rimosso dall'elenco monitorato.",
+        "remove_count_other": "{{count}} oggetti celesti verranno rimossi dall'elenco monitorato.",
+        "description": "Gli oggetti celesti eliminati non appariranno più nella vista del Sistema Solare."
+      },
+      "vectors": {
+        "close": "Vicino",
+        "now": "Ora",
+        "retry": "Riprova",
+        "latest": "Ultimo",
+        "title": "Dati vettoriali · {{name}}",
+        "target_type": "Tipo di corpo celeste",
+        "identifier": "Identificatore Horizons",
+        "server_time": "Ora attuale del server",
+        "load_failed": "Impossibile caricare la cronologia dei vettori.",
+        "empty": "Non sono ancora disponibili vettori Horizons salvati per questo corpo celeste monitorato.",
+        "available": "Dati vettoriali disponibili",
+        "cache": "Cache del database",
+        "fresh": "Aggiornata",
+        "expired": "Scaduta",
+        "current_time_covered": "Ora attuale coperta",
+        "requested_window_covered": "Finestra richiesta coperta",
+        "timeline": "Cronologia di copertura e validità",
+        "timeline_aria": "Cronologia della copertura dei campioni vettoriali, delle finestre richieste, della sincronizzazione, della scadenza della cache e dell'ora attuale",
+        "snapshot_number": "Istantanea {{number}}",
+        "samples": "campioni",
+        "synced": "Sincronizzato",
+        "history": "Istantanee salvate ({{count}})",
+        "latest_snapshot": "Ultima istantanea",
+        "coverage": "Copertura dei campioni",
+        "legend": {
+          "current_time": "Ora attuale del server",
+          "samples": "Copertura dei campioni Horizons",
+          "requested": "Finestra di proiezione richiesta",
+          "fresh_cache": "Durata della cache aggiornata",
+          "expired_cache": "Durata della cache scaduta",
+          "synchronized": "Orario di sincronizzazione",
+          "expiry": "Scadenza cache"
+        },
+        "required_window": "Finestra richiesta ora",
+        "provider_envelope": "Involucro del fornitore",
+        "cache_expiry": "Scadenza cache",
+        "delete_snapshot": "Elimina istantanea",
+        "clear_expired": "Cancella scadute",
+        "clear_all": "Cancella tutte le istantanee",
+        "delete_failed": "Impossibile eliminare le istantanee vettoriali selezionate.",
+        "confirm_delete_title": "Eliminare l'istantanea?",
+        "confirm_delete_message": "Eliminare l'istantanea sincronizzata alle {{time}}? Eliminare l'ultima istantanea utilizzabile può rendere questo corpo celeste monitorato non disponibile fino al suo aggiornamento.",
+        "confirm_clear_expired_title": "Cancellare le istantanee scadute?",
+        "confirm_clear_expired_message": "Eliminare i record di istantanee scadute ({{count}}) per {{name}}? Le istantanee aggiornate verranno mantenute.",
+        "confirm_clear_all_title": "Cancellare tutte le istantanee?",
+        "confirm_clear_all_message": "Eliminare tutte le istantanee ({{count}}) per {{name}}? Questo corpo celeste monitorato può diventare non disponibile fino al suo aggiornamento.",
+        "diagnosis": {
+          "current_missing": "L'ultima istantanea non copre l'ora attuale del server. I calcoli con l'osservatore attuale non possono usare questo vettore celeste.",
+          "window_short": "L'ora attuale è coperta, ma i campioni non coprono l'intera finestra richiesta ora. Il tracciamento o i calcoli dei passaggi possono rifiutare questa istantanea.",
+          "cache_expired": "La finestra dei campioni è sufficiente, ma la cache del database è scaduta e attende un aggiornamento riuscito.",
+          "target_ready": "L'istantanea monitorata è aggiornata e copre l'intera finestra richiesta ora."
+        }
+      },
+      "feedback": {
+        "updated": "Corpo celeste monitorato aggiornato."
+      },
+      "errors": {
+        "name_identifier_required": "Il nome e l'identificatore celeste sono obbligatori."
+      }
+    }
+  },
+  "horizons": {
+    "unavailable_title": "NASA JPL Horizons non disponibile",
+    "service_message": "Le richieste automatiche a Horizons sono sospese fino al nuovo tentativo.",
+    "offline_message_one": "Mostra una posizione offline approssimativa per un corpo. I passaggi e il tracciamento celeste richiedono i dati di Horizons.",
+    "offline_message_other": "Mostra posizioni offline approssimative per {{count}} corpi. I passaggi e il tracciamento celeste richiedono i dati di Horizons.",
+    "cached_message_one": "Mostra dati della cache non aggiornati per un corpo.",
+    "cached_message_other": "Mostra dati della cache non aggiornati per {{count}} corpi.",
+    "missing_message_one": "Nessun dato utilizzabile disponibile per un corpo.",
+    "missing_message_other": "Nessun dato utilizzabile disponibile per {{count}} corpi.",
+    "retry_now": "Riprova ora",
+    "details": "Dettagli",
+    "reason": "Motivo",
+    "last_success": "Ultimo aggiornamento riuscito",
+    "next_retry": "Prossimo tentativo automatico",
+    "affected": "Corpi interessati",
+    "unknown_time": "sconosciuto",
+    "reasons": {
+      "unavailable": "servizio non disponibile",
+      "connect_timeout": "connessione scaduta",
+      "read_timeout": "risposta scaduta",
+      "dns_failure": "ricerca DNS non riuscita",
+      "connection_failure": "connessione fallita",
+      "tls_failure": "connessione sicura fallita",
+      "rate_limited": "limite di richieste del servizio raggiunto",
+      "server_error": "errore del servizio",
+      "invalid_response": "risposta del servizio non valida"
+    }
+  }
+}

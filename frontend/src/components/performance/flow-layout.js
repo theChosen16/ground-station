@@ -131,6 +131,21 @@ const getEdgeColor = (dataType, queueUtilization = 0, isAnimated = true) => {
 };
 
 /**
+ * Apply fresh metric data without discarding positions the user set manually.
+ * Nodes which appear for the first time retain their generated default position.
+ */
+export const preserveNodePositions = (nextNodes, currentNodes) => {
+    const positionsByNodeId = new Map(
+        currentNodes.map(({ id, position }) => [id, position])
+    );
+
+    return nextNodes.map((node) => {
+        const position = positionsByNodeId.get(node.id);
+        return position ? { ...node, position } : node;
+    });
+};
+
+/**
  * Apply Dagre layout with rank constraints to organize nodes hierarchically
  * @param {Array} nodes - ReactFlow nodes
  * @param {Array} edges - ReactFlow edges
@@ -955,9 +970,12 @@ export const createFlowFromMetrics = (metrics) => {
                 });
             });
 
-            // Implicit edge: Decoders -> Browser (by session)
+            // Match backend routing: observation events reach every browser;
+            // user decoder events reach only their owning session.
             const decodersBySession = nodeMap.get('decoders-by-session') || {};
-            const sessionDecoders = decodersBySession[sessionId] || [];
+            const sessionDecoders = Object.entries(decodersBySession)
+                .filter(([decoderSessionId]) => decoderSessionId === sessionId || decoderSessionId.startsWith('internal:'))
+                .flatMap(([, decoders]) => decoders);
             sessionDecoders.forEach(({ nodeId: decoderNodeId, decoder }) => {
                 const isAnimated = hasPositiveOutputRate(decoder);
                 edges.push({

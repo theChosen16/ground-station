@@ -18,8 +18,20 @@
 from typing import Any, Dict, Optional, Union
 
 import crud
+from common.timezones import timezone_for_coordinates
 from db import AsyncSessionLocal
 from tracker.runner import get_all_tracker_managers
+
+
+async def get_location_timezone(sio: Any, data: Optional[Dict], logger: Any, sid: str) -> Dict:
+    """Preview the station timezone without saving a location during setup."""
+    if not isinstance(data, dict):
+        return {"success": False, "error": "Latitude and longitude are required."}
+    try:
+        timezone = timezone_for_coordinates(data.get("lat"), data.get("lon"))
+        return {"success": True, "data": {"timezone": timezone}}
+    except ValueError as exc:
+        return {"success": False, "error": str(exc)}
 
 
 async def get_locations(
@@ -45,7 +57,7 @@ async def get_locations(
 
 async def submit_location(
     sio: Any, data: Optional[Dict], logger: Any, sid: str
-) -> Dict[str, Union[bool, None]]:
+) -> Dict[str, Union[bool, str, None]]:
     """
     Add a new location.
 
@@ -58,13 +70,20 @@ async def submit_location(
     Returns:
         Dictionary with success status
     """
+    # An empty payload has defaults in CRUD; missing data must still fail.
+    if data is None:
+        return {"success": False, "data": None, "error": "Location data is required"}
     async with AsyncSessionLocal() as dbsession:
         logger.debug(f"Adding location, data: {data}")
         add_reply = await crud.locations.add_location(dbsession, data)
         if add_reply.get("success"):
             for manager in get_all_tracker_managers().values():
                 await manager.notify_locations_changed()
-        return {"success": add_reply["success"], "data": None}
+        return {
+            "success": add_reply["success"],
+            "data": add_reply.get("data"),
+            "error": add_reply.get("error"),
+        }
 
 
 async def edit_location(
@@ -84,15 +103,19 @@ async def edit_location(
     """
     async with AsyncSessionLocal() as dbsession:
         logger.debug(f"Editing location, data: {data}")
-        edit_reply = await crud.locations.edit_location(dbsession, data)
+        edit_reply = await crud.locations.edit_location(dbsession, data or {})
         if edit_reply.get("success"):
             for manager in get_all_tracker_managers().values():
                 await manager.notify_locations_changed()
-        return {"success": edit_reply["success"], "data": None}
+        return {
+            "success": edit_reply["success"],
+            "data": edit_reply.get("data"),
+            "error": edit_reply.get("error"),
+        }
 
 
 async def delete_location(
-    sio: Any, data: Optional[Dict], logger: Any, sid: str
+    sio: Any, data: str, logger: Any, sid: str
 ) -> Dict[str, Union[bool, None]]:
     """
     Delete a location.
@@ -119,9 +142,10 @@ def register_handlers(registry):
     """Register location handlers with the command registry."""
     registry.register_batch(
         {
-            "get-locations": (get_locations, "data_request"),
-            "submit-location": (submit_location, "data_submission"),
-            "edit-location": (edit_location, "data_submission"),
-            "delete-location": (delete_location, "data_submission"),
+            "get-locations": (get_locations, "api_call"),
+            "get-location-timezone": (get_location_timezone, "api_call"),
+            "submit-location": (submit_location, "api_call"),
+            "edit-location": (edit_location, "api_call"),
+            "delete-location": (delete_location, "api_call"),
         }
     )

@@ -23,30 +23,51 @@ import {createSlice, createAsyncThunk} from '@reduxjs/toolkit';
 import { toast } from '../../utils/toast-with-timestamp.jsx';
 import {getMaidenhead} from '../common/common.jsx';
 
+const STATION_TYPE_STATIONARY = 'stationary';
+const STATION_TYPE_MOBILE = 'mobile';
+
+const normalizeStationType = (value) => (
+    String(value || '').trim().toLowerCase() === STATION_TYPE_MOBILE
+        ? STATION_TYPE_MOBILE
+        : STATION_TYPE_STATIONARY
+);
+
+const normalizeHorizonMask = (value) => {
+    const parsed = Number.parseFloat(String(value ?? 0));
+    if (!Number.isFinite(parsed)) return 0;
+    return Math.max(0, Math.min(90, parsed));
+};
+
+const normalizeLocationPayload = (payload) => ({
+    ...payload,
+    station_type: normalizeStationType(payload?.station_type),
+    horizon_mask: normalizeHorizonMask(payload?.horizon_mask),
+});
+
 
 export const fetchLocationForUserId = createAsyncThunk(
     'location/fetchLocationForUser',
-    async ({socket}, {rejectWithValue}) => {
+    async ({socket, suppressNotFoundWarning = false}, {rejectWithValue}) => {
         return new Promise((resolve, reject) => {
-            socket.emit(
-                'data_request',
-                'get-locations',
-                null,
-                (response) => {
-                    if (response.success) {
-                        if (response.data && response.data.length > 0) {
-                            // Return the first location from the list
-                            resolve(response.data[0]);
-                        } else {
-                            toast.warning('No location found in the backend, please set one');
-                            resolve(null); // or resolve({}) if no data
-                        }
-                    } else {
-                        toast.error('Failed to get location from backend');
-                        reject(rejectWithValue('Failed to get location'));
-                    }
-                }
-            );
+            socket.emit("api.call", {
+  cmd: 'get-locations',
+  data: null
+}, response => {
+  if (response.success) {
+    if (response.data && response.data.length > 0) {
+      // Return the first location from the list
+      resolve(response.data[0]);
+    } else {
+      if (!suppressNotFoundWarning) {
+        toast.warning('No location found in the backend, please set one');
+      }
+      resolve(null); // or resolve({}) if no data
+    }
+  } else {
+    toast.error('Failed to get location from backend');
+    reject(rejectWithValue('Failed to get location'));
+  }
+});
         });
     }
 );
@@ -57,20 +78,49 @@ export const storeLocation = createAsyncThunk(
     async ({socket, location, altitude, locationId}, {rejectWithValue}) => {
         return new Promise((resolve, reject) => {
             const command = locationId ? 'edit-location' : 'submit-location';
-            const data = {...location, alt: altitude, name: "home"};
+            const normalizedName = String(location?.name || '').trim() || 'home';
+            const normalizedCallsign = String(location?.callsign || '').trim().toUpperCase();
+            const data = {
+                ...location,
+                alt: altitude,
+                name: normalizedName,
+                callsign: normalizedCallsign || null,
+                station_type: normalizeStationType(location?.station_type),
+                horizon_mask: normalizeHorizonMask(location?.horizon_mask),
+            };
             if (locationId) {
                 data.id = locationId;
             }
 
-            socket.emit('data_submission', command, data, (response) => {
-                if (response['success']) {
-                    toast.success('Location set successfully');
-                    resolve(response.data || data);
-                } else {
-                    toast.error('Failed to set location');
-                    reject(rejectWithValue('Failed to set location'));
-                }
-            });
+            socket.emit("api.call", {
+  cmd: command,
+  data: data
+	}, response => {
+	  if (response['success']) {
+	    if (response.data && response.data.id) {
+	      toast.success('Location set successfully');
+	      resolve(response.data);
+	      return;
+	    }
+
+	    // Defensive fallback for older backend replies that omit the saved row.
+	    socket.emit("api.call", {
+	  cmd: 'get-locations',
+	  data: null
+	}, fetchResponse => {
+	  if (fetchResponse.success && fetchResponse.data && fetchResponse.data.length > 0) {
+	    toast.success('Location set successfully');
+	    resolve(fetchResponse.data[0]);
+	  } else {
+	    toast.error('Failed to set location');
+	    reject(rejectWithValue('Failed to set location'));
+	  }
+	});
+	  } else {
+	    toast.error('Failed to set location');
+	    reject(rejectWithValue('Failed to set location'));
+	  }
+	});
         });
     }
 );
@@ -120,10 +170,10 @@ const locationSlice = createSlice({
             .addCase(fetchLocationForUserId.fulfilled, (state, action) => {
                 state.locationLoading = false;
                 if (action.payload) {
-                    const payload = action.payload;
-                    state.location = action.payload;
-                    state.locationId = action.payload.id;
-                    state.altitude = action.payload.alt || 0;
+                    const payload = normalizeLocationPayload(action.payload);
+                    state.location = payload;
+                    state.locationId = payload.id;
+                    state.altitude = payload.alt || 0;
                     state.qth = getMaidenhead(parseFloat(payload.lat), parseFloat(payload.lon));
                 } else {
                     // If no location from backend, clear persisted location data
@@ -144,10 +194,11 @@ const locationSlice = createSlice({
             .addCase(storeLocation.fulfilled, (state, action) => {
                 state.locationLoading = false;
                 if (action.payload) {
-                    const payload = action.payload;
-                    state.location = action.payload;
-                    state.locationId = action.payload.id;
-                    state.altitude = action.payload.alt || state.altitude;
+                    const payload = normalizeLocationPayload(action.payload);
+                    state.location = payload;
+                    state.locationId = payload.id;
+                    // Preserve a saved altitude of zero; it is a valid value, not a missing one.
+                    state.altitude = payload.alt ?? state.altitude;
                     state.qth = getMaidenhead(parseFloat(payload.lat), parseFloat(payload.lon));
                     state.locationSaving = false;
                 }

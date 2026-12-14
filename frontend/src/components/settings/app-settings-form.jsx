@@ -18,29 +18,17 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import {
-    Alert,
-    AlertTitle,
-    Box,
-    Button,
-    Chip,
-    CircularProgress,
-    FormControlLabel,
-    IconButton,
-    InputAdornment,
-    MenuItem,
-    Stack,
-    Switch,
-    TextField,
-    Typography,
-} from '@mui/material';
+import {Alert,AlertTitle,Box,Chip,CircularProgress,FormControlLabel,IconButton,InputAdornment,MenuItem,Stack,Switch,TextField,Typography,} from '@mui/material';
 import Grid from '@mui/material/Grid';
 import { alpha } from '@mui/material/styles';
 import VisibilityIcon from '@mui/icons-material/Visibility';
 import VisibilityOffIcon from '@mui/icons-material/VisibilityOff';
 import { useNavigate } from 'react-router';
 import { useTranslation } from 'react-i18next';
+import CapsButton from '../common/capsbutton.jsx';
 import { useSocket } from '../common/socket.jsx';
+import { useUsageSettings } from '../../hooks/useUsageSettings.js';
+import UsageForm from './usage-form.jsx';
 import { toast } from '../../utils/toast-with-timestamp.jsx';
 import {
     SettingsActionFooter,
@@ -83,14 +71,6 @@ const SETTINGS_GROUP_DEFS = [
         fieldKeys: ['log_level', 'log_config'],
     },
     {
-        key: 'security',
-        titleKey: 'app_settings.group_security',
-        titleDefault: 'Security',
-        descriptionKey: 'app_settings.group_security_help',
-        descriptionDefault: 'Sensitive keys and authentication-related settings.',
-        fieldKeys: ['secret_key'],
-    },
-    {
         key: 'tracking',
         titleKey: 'app_settings.group_tracking',
         titleDefault: 'Tracking',
@@ -99,12 +79,12 @@ const SETTINGS_GROUP_DEFS = [
         fieldKeys: ['track_interval_ms', 'max_tracker_targets'],
     },
     {
-        key: 'discovery',
-        titleKey: 'app_settings.group_discovery',
-        titleDefault: 'SDR Discovery',
-        descriptionKey: 'app_settings.group_discovery_help',
-        descriptionDefault: 'SoapySDR discovery startup and monitor behavior.',
-        fieldKeys: ['enable_soapy_discovery', 'runonce_soapy_discovery'],
+        key: 'transcription',
+        titleKey: 'app_settings.group_transcription',
+        titleDefault: 'Transcription',
+        descriptionKey: 'app_settings.group_transcription_help',
+        descriptionDefault: 'Shared transcription service endpoints.',
+        fieldKeys: ['parakeet_url', 'libretranslate_url'],
     },
     {
         key: 'orbital_sync',
@@ -237,7 +217,14 @@ const getApplyModeMeta = (applyMode, t) => {
 
 const AppSettingsForm = () => {
     const { socket } = useSocket();
+    const usage = useUsageSettings(socket);
     const { t } = useTranslation('settings');
+
+    // Field descriptions come from the backend schema as plain English strings with no
+    // i18n field. Derive a locale key from the field key and fall back to the backend
+    // text, so no backend change is needed and other locales keep working.
+    const fieldDescription = (field) =>
+        t(`app_settings.field_${field.key}`, { defaultValue: field.description });
     const navigate = useNavigate();
 
     const [payload, setPayload] = useState(null);
@@ -255,14 +242,18 @@ const AppSettingsForm = () => {
     const changedKeys = useMemo(() => {
         return fields
             .filter((field) => {
+                if (payload?.locked?.[field.key]) {
+                    return false;
+                }
                 const current = normalizeDraftForCompare(field, draft[field.key]);
                 const baseline = normalizeDraftForCompare(field, savedDraft[field.key]);
                 return JSON.stringify(current) !== JSON.stringify(baseline);
             })
             .map((field) => field.key);
-    }, [draft, fields, savedDraft]);
+    }, [draft, fields, payload?.locked, savedDraft]);
 
-    const isDirty = changedKeys.length > 0;
+    const isDirty = changedKeys.length > 0 || usage.dirty;
+    const isLoading = loading || usage.loading;
 
     const groupedFields = useMemo(() => {
         const fieldsByKey = new Map(fields.map((field) => [field.key, field]));
@@ -298,15 +289,15 @@ const AppSettingsForm = () => {
 
     const statusLabel = saving
         ? t('app_settings.saving', { defaultValue: 'Saving...' })
-        : loading
+        : isLoading
             ? t('app_settings.loading_state', { defaultValue: 'Loading' })
         : isDirty
             ? t('app_settings.unsaved', { defaultValue: 'Unsaved changes' })
             : t('app_settings.saved', { defaultValue: 'Saved' });
 
-    const statusColor = saving || loading ? 'info' : (isDirty ? 'warning' : 'success');
+    const statusColor = saving || isLoading ? 'info' : (isDirty ? 'warning' : 'success');
 
-    const footerStatusText = loading && fields.length === 0
+    const footerStatusText = isLoading && fields.length === 0
         ? t('app_settings.loading', { defaultValue: 'Loading application settings...' })
         : statusLabel;
 
@@ -320,33 +311,33 @@ const AppSettingsForm = () => {
         setLoading(true);
         setLoadError('');
 
-        socket.emit('data_request', 'get-app-config', null, (response) => {
-            if (!response?.success) {
-                const errorMessage = response?.error || 'Failed to load application settings';
-                setLoadError(errorMessage);
-                setLoading(false);
-                return;
-            }
-
-            const nextPayload = response.data || {};
-            const nextDraft = buildDraftFromPayload(nextPayload);
-            const nextSensitive = {};
-
-            (nextPayload.fields || []).forEach((field) => {
-                if (field.sensitive) {
-                    nextSensitive[field.key] = false;
-                }
-            });
-
-            setPayload(nextPayload);
-            setDraft(nextDraft);
-            setSavedDraft(nextDraft);
-            setVisibleSensitive(nextSensitive);
-            setValidationErrors({});
-            setSaveResult(null);
-            setLoadError('');
-            setLoading(false);
-        });
+        socket.emit("api.call", {
+  cmd: 'get-app-config',
+  data: null
+}, response => {
+  if (!response?.success) {
+    const errorMessage = response?.error || 'Failed to load application settings';
+    setLoadError(errorMessage);
+    setLoading(false);
+    return;
+  }
+  const nextPayload = response.data || {};
+  const nextDraft = buildDraftFromPayload(nextPayload);
+  const nextSensitive = {};
+  (nextPayload.fields || []).forEach(field => {
+    if (field.sensitive) {
+      nextSensitive[field.key] = false;
+    }
+  });
+  setPayload(nextPayload);
+  setDraft(nextDraft);
+  setSavedDraft(nextDraft);
+  setVisibleSensitive(nextSensitive);
+  setValidationErrors({});
+  setSaveResult(null);
+  setLoadError('');
+  setLoading(false);
+});
     }, [socket]);
 
     useEffect(() => {
@@ -365,16 +356,22 @@ const AppSettingsForm = () => {
 
     const handleReset = () => {
         setDraft(savedDraft);
+        usage.reset();
         setValidationErrors({});
         setSaveResult(null);
+    };
+
+    const handleReload = () => {
+        loadConfig();
+        void usage.reload();
     };
 
     const handleToggleSensitive = (key) => {
         setVisibleSensitive((prev) => ({ ...prev, [key]: !prev[key] }));
     };
 
-    const handleSave = () => {
-        if (!socket || saving || !isDirty) {
+    const handleSave = async () => {
+        if (!socket || saving || isLoading || !isDirty) {
             return;
         }
 
@@ -387,45 +384,50 @@ const AppSettingsForm = () => {
 
         setSaving(true);
         setValidationErrors({});
-        setSaveResult(null);
 
-        socket.emit('data_submission', 'update-app-config', { values: updates }, (response) => {
-            if (!response?.success) {
-                const nextValidationErrors = response?.data?.validation_errors || {};
-                const errorMessage = response?.error || 'Failed to save application settings';
-                setValidationErrors(nextValidationErrors);
-                toast.error(errorMessage);
-                setSaving(false);
-                return;
+        try {
+            // Only schema-backed fields belong in app_config.json. A usage-only
+            // save must not rewrite the runtime configuration at all.
+            if (changedKeys.length > 0) {
+                setSaveResult(null);
+                const response = await new Promise((resolve) => {
+                    socket.emit('api.call', {
+                        cmd: 'update-app-config', data: { values: updates },
+                    }, resolve);
+                });
+                if (!response?.success) {
+                    setValidationErrors(response?.data?.validation_errors || {});
+                    toast.error(response?.error || t('app_settings.save_failed'));
+                    return;
+                }
+
+                const nextPayload = response.data || {};
+                const nextDraft = buildDraftFromPayload(nextPayload);
+                setPayload(nextPayload);
+                setDraft(nextDraft);
+                setSavedDraft(nextDraft);
+                setSaveResult({
+                    changedKeys: nextPayload.changed_keys || [],
+                    changedHotKeys: nextPayload.changed_hot_keys || [],
+                    changedRestartKeys: nextPayload.changed_restart_keys || [],
+                    restartRequired: Boolean(nextPayload.restart_required),
+                });
             }
 
-            const nextPayload = response.data || {};
-            const nextDraft = buildDraftFromPayload(nextPayload);
-            setPayload(nextPayload);
-            setDraft(nextDraft);
-            setSavedDraft(nextDraft);
-            setValidationErrors({});
-
-            const changed = nextPayload.changed_keys || [];
-            if (changed.length > 0) {
-                toast.success(
-                    t('app_settings.save_success', {
-                        defaultValue: 'Application settings were saved.',
-                    })
-                );
-            }
-
-            setSaveResult({
-                changedKeys: changed,
-                changedHotKeys: nextPayload.changed_hot_keys || [],
-                changedRestartKeys: nextPayload.changed_restart_keys || [],
-                restartRequired: Boolean(nextPayload.restart_required),
-            });
+            // The two stores are independent. If activity saving fails after
+            // config saving succeeds, retry only the still-unsaved activity choice.
+            if (!await usage.save()) return;
+            toast.success(t('app_settings.save_success', {
+                defaultValue: 'Application settings were saved.',
+            }));
+        } catch (failure) {
+            toast.error(failure.message || t('app_settings.save_failed'));
+        } finally {
             setSaving(false);
-        });
+        }
     };
 
-    const renderFieldControl = (field) => {
+    const renderFieldControl = (field, locked) => {
         const fieldKey = field.key;
         const value = draft[fieldKey];
         const validationMessage = validationErrors[fieldKey];
@@ -462,13 +464,13 @@ const AppSettingsForm = () => {
                             <Switch
                                 checked={Boolean(value)}
                                 onChange={(event) => handleFieldChange(fieldKey, event.target.checked)}
-                                disabled={loading || saving}
+                                disabled={loading || saving || locked}
                             />
                         }
                         label={
                             <Stack spacing={0.25} sx={{ pr: 1 }}>
                                 <Typography variant="body2" color="text.secondary">
-                                    {field.description}
+                                    {fieldDescription(field)}
                                 </Typography>
                             </Stack>
                         }
@@ -496,7 +498,7 @@ const AppSettingsForm = () => {
                     onChange={(event) => handleFieldChange(fieldKey, event.target.value)}
                     helperText={validationMessage || helperText}
                     error={Boolean(validationMessage)}
-                    disabled={loading || saving}
+                    disabled={loading || saving || locked}
                     FormHelperTextProps={{ sx: helperTextSx }}
                 />
             );
@@ -513,7 +515,7 @@ const AppSettingsForm = () => {
                     onChange={(event) => handleFieldChange(fieldKey, event.target.value)}
                     helperText={validationMessage || helperText}
                     error={Boolean(validationMessage)}
-                    disabled={loading || saving}
+                    disabled={loading || saving || locked}
                     FormHelperTextProps={{ sx: helperTextSx }}
                 >
                     {field.choices.map((choice) => (
@@ -539,7 +541,7 @@ const AppSettingsForm = () => {
                 onChange={(event) => handleFieldChange(fieldKey, event.target.value)}
                 helperText={validationMessage || helperText}
                 error={Boolean(validationMessage)}
-                disabled={loading || saving}
+                disabled={loading || saving || locked}
                 FormHelperTextProps={{ sx: helperTextSx }}
                 inputProps={isInteger ? { min: field.minimum, max: field.maximum, step: 1 } : undefined}
                 InputProps={
@@ -589,9 +591,9 @@ const AppSettingsForm = () => {
                         defaultValue: 'Manage backend runtime configuration by subsystem.',
                     })}
                     status={{ label: statusLabel, color: statusColor }}
-                    onReload={loadConfig}
+                    onReload={handleReload}
                     reloadLabel={t('app_settings.reload', { defaultValue: 'Reload' })}
-                    reloadDisabled={loading || saving}
+                    reloadDisabled={isLoading || saving}
                 />
 
                 <SettingsMetaRow sx={{ justifyContent: 'space-between' }}>
@@ -631,13 +633,13 @@ const AppSettingsForm = () => {
                             })}
                         </Typography>
                         {saveResult.restartRequired && (
-                            <Button
+                            <CapsButton
                                 size="small"
                                 sx={{ mt: 1 }}
-                                onClick={() => navigate('/settings/maintenance?mtab=system-control')}
+                                onClick={() => navigate('/admin/system/maintenance/system')}
                             >
                                 {t('app_settings.open_restart', { defaultValue: 'Open Maintenance' })}
-                            </Button>
+                            </CapsButton>
                         )}
                     </SettingsBanner>
                 )}
@@ -697,7 +699,7 @@ const AppSettingsForm = () => {
                                         >
                                             <Typography
                                                 variant="body2"
-                                                title={`${formatFieldName(field.key)} (${field.key}) ${field.description}`}
+                                                title={`${formatFieldName(field.key)} (${field.key}) ${fieldDescription(field)}`}
                                                 sx={{
                                                     fontSize: { xs: '0.68rem', sm: '0.78rem', md: '0.82rem' },
                                                     lineHeight: 1.2,
@@ -714,7 +716,7 @@ const AppSettingsForm = () => {
                                                     ({field.key})
                                                 </Box>
                                                 <Box component="span" sx={{ ml: 0.75, color: 'text.secondary' }}>
-                                                    {field.description}
+                                                    {fieldDescription(field)}
                                                 </Box>
                                             </Typography>
 
@@ -734,7 +736,7 @@ const AppSettingsForm = () => {
                                                 </Typography>
                                                 {locked && (
                                                     <Typography variant="caption" color="warning.main" sx={{ fontWeight: 600 }}>
-                                                        {t('app_settings.locked', { defaultValue: 'CLI override active' })}
+                                                        {t('app_settings.locked', { defaultValue: 'Set by startup command (read-only)' })}
                                                     </Typography>
                                                 )}
                                                 {!definedInFile && (
@@ -743,7 +745,7 @@ const AppSettingsForm = () => {
                                                     </Typography>
                                                 )}
                                             </SettingsMetaRow>
-                                            {renderFieldControl(field)}
+                                            {renderFieldControl(field, locked)}
                                         </Box>
                                     </Grid>
                                 );
@@ -752,26 +754,33 @@ const AppSettingsForm = () => {
                     </SettingsSection>
                 ))}
 
+                <UsageForm
+                    enabled={usage.enabled}
+                    onChange={usage.onChange}
+                    disabled={saving || usage.loading || !usage.status || usage.status.storage_error}
+                    error={usage.error}
+                    storageError={usage.status?.storage_error}
+                />
+
                 <SettingsActionFooter
                     statusText={footerStatusText}
                     sticky
                     mobileInline
                     sx={{
-                        backgroundColor: (theme) => (
-                            theme.palette.mode === 'dark'
-                                ? alpha(theme.palette.grey[700], 0.18)
-                                : alpha(theme.palette.grey[100], 0.9)
-                        ),
+                        bgcolor: 'surface.raised',
+                        boxShadow: (theme) => theme.palette.mode === 'dark'
+                            ? '0 0 12px rgba(0, 0, 0, 0.45)'
+                            : '0 0 12px rgba(0, 0, 0, 0.16)',
                     }}
                 >
-                    <Button variant="outlined" onClick={handleReset} disabled={saving || loading || !isDirty}>
+                    <CapsButton variant="outlined" onClick={handleReset} disabled={saving || isLoading || !isDirty}>
                         {t('app_settings.reset', { defaultValue: 'Reset' })}
-                    </Button>
-                    <Button variant="contained" onClick={handleSave} disabled={saving || loading || !isDirty}>
+                    </CapsButton>
+                    <CapsButton variant="contained" onClick={handleSave} disabled={saving || isLoading || !isDirty}>
                         {saving
                             ? t('app_settings.saving', { defaultValue: 'Saving...' })
                             : t('app_settings.save', { defaultValue: 'Save Settings' })}
-                    </Button>
+                    </CapsButton>
                 </SettingsActionFooter>
             </Stack>
         </SettingsSurface>

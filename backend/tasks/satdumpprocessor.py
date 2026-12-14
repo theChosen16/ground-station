@@ -16,6 +16,11 @@ from pathlib import Path
 from typing import Optional
 
 from common.decoded_thumbnails import generate_decoded_thumbnail
+from common.satdump import (
+    resolve_satdump_bundle,
+    resolve_satdump_output_dir,
+    validate_satdump_pipeline,
+)
 
 
 class GracefulKiller:
@@ -97,6 +102,30 @@ def _build_tle_file_from_ground_station_db(db_path: Path, output_path: Path) -> 
     return inserted
 
 
+def _count_omm_only_satellites(db_path: Path) -> int:
+    """Count records SatDump cannot receive through its TLE-only override."""
+    if not db_path.exists():
+        return 0
+    try:
+        conn = sqlite3.connect(str(db_path))
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            SELECT COUNT(*)
+            FROM satellites
+            WHERE tle1 IS NULL OR tle1 = '' OR tle2 IS NULL OR tle2 = ''
+            """
+        )
+        return int(cursor.fetchone()[0])
+    except Exception:
+        return 0
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _prepare_satdump_tle_cache(backend_dir: Path, progress_queue: Optional[Queue] = None) -> Path:
     """
     Prepare a local SatDump-compatible TLE file for --tle_override.
@@ -151,6 +180,18 @@ def _prepare_satdump_tle_cache(backend_dir: Path, progress_queue: Optional[Queue
                         "type": "output",
                         "output": f"Built SatDump TLE cache from database ({count} entries)",
                         "stream": "stdout",
+                    }
+                )
+            omitted = _count_omm_only_satellites(db_path)
+            if omitted and progress_queue:
+                progress_queue.put(
+                    {
+                        "type": "output",
+                        "output": (
+                            f"Notice: {omitted} OMM-only satellite(s) were omitted from the "
+                            "SatDump TLE cache because SatDump receives TLE-compatible lines only."
+                        ),
+                        "stream": "stderr",
                     }
                 )
 
@@ -224,6 +265,38 @@ def _is_directory_empty(directory: Path) -> bool:
     return True
 
 
+def _delete_sigmf_recording(recording_file: Path, progress_queue: Optional[Queue]) -> None:
+    """Delete both parts of a processed SigMF recording."""
+    try:
+        base_path = recording_file
+        if base_path.name.endswith(".sigmf-data"):
+            base_path = base_path.with_suffix("")
+
+        data_path = base_path.with_suffix(".sigmf-data")
+        meta_path = base_path.with_suffix(".sigmf-meta")
+        for path in (data_path, meta_path):
+            if path.exists():
+                path.unlink()
+
+        if progress_queue:
+            progress_queue.put(
+                {
+                    "type": "output",
+                    "output": f"Deleted IQ recording: {data_path} (+.sigmf-meta)",
+                    "stream": "stdout",
+                }
+            )
+    except Exception as e:
+        if progress_queue:
+            progress_queue.put(
+                {
+                    "type": "output",
+                    "output": f"Warning: Failed to delete IQ recording: {e}",
+                    "stream": "stderr",
+                }
+            )
+
+
 def satdump_process_recording(
     recording_path: str,
     output_dir: str,
@@ -232,6 +305,8 @@ def satdump_process_recording(
     baseband_format: str = "i16",
     finish_processing: bool = True,
     delete_input_after: bool = False,
+    retain_input_on_failure: bool = True,
+    observation_bundle: Optional[str] = None,
     _progress_queue: Optional[Queue] = None,
 ):
     """
@@ -244,24 +319,30 @@ def satdump_process_recording(
         samplerate: Sample rate in Hz (0 = auto-detect from filename)
         baseband_format: Input format ('i16', 'i8', 'f32', 'w16', 'w8', etc.)
         finish_processing: Whether to run product generation after decoding
+        delete_input_after: Delete SigMF input after processing
+        retain_input_on_failure: Keep SigMF input when decoding fails
+        observation_bundle: Owning bundle for automated or manual observation processing
         _progress_queue: Queue for sending progress updates
 
     Returns:
         Dict with processing results
     """
+    backend_dir = Path(__file__).parent.parent
+    # Validate before mkdir, subprocess execution, or any failure cleanup can run.
+    satellite = validate_satdump_pipeline(satellite)
+    output_path = resolve_satdump_output_dir(output_dir, backend_dir, observation_bundle)
     killer = GracefulKiller()
 
     # Resolve paths relative to backend/data directory
-    backend_dir = Path(__file__).parent.parent
-
     recording_file = Path(recording_path)
     # Check if path starts with /recordings/ or /decoded/ (relative app paths)
     if not recording_file.exists():
         recording_file = backend_dir / "data" / recording_path.lstrip("/")
-
-    output_path = Path(output_dir)
-    if not output_path.is_absolute() or str(output_path).startswith("/decoded"):
-        output_path = backend_dir / "data" / output_dir.lstrip("/")
+    if observation_bundle:
+        # Bundle workers may only delete input owned by their own bundle.
+        recording_file = recording_file.resolve()
+        bundle = resolve_satdump_bundle(observation_bundle, backend_dir)
+        recording_file.relative_to(bundle / "recordings")
 
     # Validate inputs
     if not recording_file.exists():
@@ -459,38 +540,10 @@ def satdump_process_recording(
             )
             has_output = has_images or any(output_path.rglob("product.cbor"))
 
-        if delete_input_after:
-            try:
-                base_path = recording_file
-                if base_path.name.endswith(".sigmf-data"):
-                    base_path = base_path.with_suffix("")
-
-                data_path = base_path.with_suffix(".sigmf-data")
-                meta_path = base_path.with_suffix(".sigmf-meta")
-
-                for path in (data_path, meta_path):
-                    if path.exists():
-                        path.unlink()
-
-                if _progress_queue:
-                    _progress_queue.put(
-                        {
-                            "type": "output",
-                            "output": f"Deleted IQ recording: {data_path} (+.sigmf-meta)",
-                            "stream": "stdout",
-                        }
-                    )
-            except Exception as e:
-                if _progress_queue:
-                    _progress_queue.put(
-                        {
-                            "type": "output",
-                            "output": f"Warning: Failed to delete IQ recording: {e}",
-                            "stream": "stderr",
-                        }
-                    )
-
         if not has_images:
+            # Retained failures can be inspected and reprocessed from the recordings browser.
+            if delete_input_after and not retain_input_on_failure:
+                _delete_sigmf_recording(recording_file, _progress_queue)
             if output_path.exists() and not output_dir_preexisted:
                 if _progress_queue:
                     _progress_queue.put(
@@ -512,6 +565,8 @@ def satdump_process_recording(
         # SatDump v1.2.x returns exit code 1 even when decoding succeeded
         if return_code == 0 or (return_code == 1 and has_output):
             generate_decoded_thumbnail(output_path, progress_queue=_progress_queue, force=True)
+            if delete_input_after:
+                _delete_sigmf_recording(recording_file, _progress_queue)
             if _progress_queue:
                 _progress_queue.put(
                     {
@@ -552,6 +607,8 @@ def satdump_process_recording(
                 "return_code": return_code,
             }
         else:
+            if delete_input_after and not retain_input_on_failure:
+                _delete_sigmf_recording(recording_file, _progress_queue)
             # Clean up empty output directory
             _cleanup_empty_directory(output_path, _progress_queue)
 

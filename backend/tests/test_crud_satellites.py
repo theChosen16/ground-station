@@ -18,20 +18,23 @@ Unit tests for satellite CRUD operations.
 """
 
 import uuid
+from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy import select
 
+from common.orbitcompat import export_omm_tle
 from crud.groups import add_satellite_group, fetch_satellite_group
 from crud.satellites import (
     add_satellite,
     delete_satellite,
     edit_satellite,
+    fetch_satellite_catalog_stats,
     fetch_satellites,
     fetch_satellites_for_group_id,
     search_satellites,
 )
-from db.models import SatelliteOrbits
+from db.models import SatelliteOrbits, Transmitters
 
 # TLE templates for testing (valid format but dummy data)
 TLE1_TEMPLATE = "1 {norad:05d}U 00000A   21001.00000000  .00000000  00000-0  00000-0 0  9990"
@@ -259,6 +262,41 @@ class TestSatellitesCRUD:
         assert result["success"] is True
         assert len(result["data"]) == 2
 
+    async def test_search_satellites_tokenized_prn_phrase(self, db_session):
+        """Tokenized search should match constellation + PRN phrases across separated name tokens."""
+        await add_satellite(
+            db_session,
+            {
+                "name": "GPS BIII-1 (PRN 04)",
+                "sat_id": "GPS-PRN04",
+                "norad_id": 43873,
+                "status": "alive",
+                "is_frequency_violator": False,
+                "tle1": TLE1_TEMPLATE.format(norad=43873),
+                "tle2": TLE2_TEMPLATE.format(norad=43873),
+            },
+        )
+        await add_satellite(
+            db_session,
+            {
+                "name": "GALILEO FOC TEST (PRN 29)",
+                "sat_id": "GAL-PRN29",
+                "norad_id": 99929,
+                "status": "alive",
+                "is_frequency_violator": False,
+                "tle1": TLE1_TEMPLATE.format(norad=99929),
+                "tle2": TLE2_TEMPLATE.format(norad=99929),
+            },
+        )
+
+        gps_result = await search_satellites(db_session, keyword="GPS PRN 04")
+        assert gps_result["success"] is True
+        assert any(sat["norad_id"] == 43873 for sat in gps_result["data"])
+
+        gal_result = await search_satellites(db_session, keyword="Galileo PRN E29")
+        assert gal_result["success"] is True
+        assert any(sat["norad_id"] == 99929 for sat in gal_result["data"])
+
     async def test_search_satellites_all(self, db_session):
         """Test searching all satellites when no keyword provided."""
         await add_satellite(
@@ -290,6 +328,350 @@ class TestSatellitesCRUD:
 
         assert result["success"] is True
         assert len(result["data"]) == 2
+
+    async def test_catalog_search_paginates_and_sorts_before_enrichment(self, db_session):
+        """Catalog pages return a total while enriching only the requested rows."""
+        for norad_id in (44001, 44002, 44003):
+            await add_satellite(
+                db_session,
+                {
+                    "name": f"Catalog satellite {norad_id}",
+                    "sat_id": f"SAT-{norad_id}",
+                    "norad_id": norad_id,
+                    "status": "in orbit",
+                    "is_frequency_violator": False,
+                    "tle1": TLE1_TEMPLATE.format(norad=norad_id),
+                    "tle2": TLE2_TEMPLATE.format(norad=norad_id),
+                },
+            )
+        db_session.add_all(
+            [
+                Transmitters(
+                    id="sat-44002-tx-1",
+                    norad_cat_id=44002,
+                    type="Transmitter",
+                    status="active",
+                ),
+                Transmitters(
+                    id="sat-44003-tx-1",
+                    norad_cat_id=44003,
+                    type="Transmitter",
+                    status="active",
+                ),
+                Transmitters(
+                    id="sat-44003-tx-2",
+                    norad_cat_id=44003,
+                    type="Transmitter",
+                    status="active",
+                ),
+            ]
+        )
+        await db_session.commit()
+
+        first_page = await search_satellites(
+            db_session,
+            keyword=None,
+            filters={
+                "page": 0,
+                "page_size": 2,
+                "sort_field": "transmitters",
+                "sort_direction": "desc",
+            },
+        )
+        second_page = await search_satellites(
+            db_session,
+            keyword=None,
+            filters={
+                "page": 1,
+                "page_size": 2,
+                "sort_field": "transmitters",
+                "sort_direction": "desc",
+            },
+        )
+
+        assert first_page["total"] == 3
+        assert first_page["page"] == 0
+        assert first_page["page_size"] == 2
+        assert [satellite["norad_id"] for satellite in first_page["data"]] == [44003, 44002]
+        assert [len(satellite["transmitters"]) for satellite in first_page["data"]] == [2, 1]
+        assert second_page["total"] == 3
+        assert [satellite["norad_id"] for satellite in second_page["data"]] == [44001]
+
+    async def test_catalog_sorts_and_projects_orbit_lifecycle_times(self, db_session):
+        for norad_id in (44001, 44002):
+            await add_satellite(
+                db_session,
+                {
+                    "name": f"Orbit timestamp satellite {norad_id}",
+                    "norad_id": norad_id,
+                    "tle1": TLE1_TEMPLATE.format(norad=norad_id),
+                    "tle2": TLE2_TEMPLATE.format(norad=norad_id),
+                },
+            )
+
+        older = await db_session.get(SatelliteOrbits, (44001, "earth"))
+        newer = await db_session.get(SatelliteOrbits, (44002, "earth"))
+        older.changed_at = datetime(2026, 9, 29, 10, 0, tzinfo=timezone.utc)
+        newer.changed_at = datetime(2026, 9, 30, 10, 0, tzinfo=timezone.utc)
+        await db_session.commit()
+
+        result = await search_satellites(
+            db_session,
+            keyword=None,
+            filters={
+                "page": 0,
+                "page_size": 10,
+                "sort_field": "orbit_changed_at",
+                "sort_direction": "desc",
+            },
+        )
+
+        assert [satellite["norad_id"] for satellite in result["data"]] == [44002, 44001]
+        assert result["data"][0]["orbit_changed_at"] == "2026-09-30T10:00:00+00:00"
+
+    async def test_catalog_search_matches_transmitter_description(self, db_session):
+        """Global catalog search includes transmitter descriptions and returns the match data."""
+        await add_satellite(
+            db_session,
+            {
+                "name": "Weather Satellite",
+                "sat_id": "WX-001",
+                "norad_id": 44001,
+                "status": "in orbit",
+                "is_frequency_violator": False,
+                "tle1": TLE1_TEMPLATE.format(norad=44001),
+                "tle2": TLE2_TEMPLATE.format(norad=44001),
+            },
+        )
+        db_session.add(
+            Transmitters(
+                id="weather-apt-transmitter",
+                norad_cat_id=44001,
+                description="Primary APT weather downlink",
+                type="Transmitter",
+                downlink_low=137_100_000,
+                downlink_high=137_100_000,
+                mode="FM",
+                alive=True,
+                status="active",
+            )
+        )
+        await db_session.commit()
+
+        result = await search_satellites(db_session, keyword="weather APT")
+
+        assert result["success"] is True
+        assert [satellite["norad_id"] for satellite in result["data"]] == [44001]
+        assert result["data"][0]["transmitters"][0]["description"] == (
+            "Primary APT weather downlink"
+        )
+
+    async def test_catalog_filters_apply_to_one_matching_transmitter(self, db_session):
+        """Band, mode, state, and frequency constraints describe the same transmitter row."""
+        for norad_id, name in ((44001, "Matching satellite"), (44002, "Split match satellite")):
+            await add_satellite(
+                db_session,
+                {
+                    "name": name,
+                    "sat_id": f"SAT-{norad_id}",
+                    "norad_id": norad_id,
+                    "status": "in orbit",
+                    "is_frequency_violator": False,
+                    "tle1": TLE1_TEMPLATE.format(norad=norad_id),
+                    "tle2": TLE2_TEMPLATE.format(norad=norad_id),
+                },
+            )
+
+        db_session.add_all(
+            [
+                Transmitters(
+                    id="matching-uhf-fm",
+                    norad_cat_id=44001,
+                    description="UHF FM",
+                    type="Transmitter",
+                    downlink_low=437_500_000,
+                    downlink_high=437_500_000,
+                    mode="FM",
+                    alive=True,
+                    status="active",
+                ),
+                Transmitters(
+                    id="split-uhf-cw",
+                    norad_cat_id=44002,
+                    description="UHF CW",
+                    type="Transmitter",
+                    downlink_low=437_500_000,
+                    downlink_high=437_500_000,
+                    mode="CW",
+                    alive=True,
+                    status="active",
+                ),
+                Transmitters(
+                    id="split-vhf-fm",
+                    norad_cat_id=44002,
+                    description="VHF FM",
+                    type="Transmitter",
+                    downlink_low=145_800_000,
+                    downlink_high=145_800_000,
+                    mode="FM",
+                    alive=True,
+                    status="active",
+                ),
+            ]
+        )
+        await db_session.commit()
+
+        result = await search_satellites(
+            db_session,
+            keyword=None,
+            filters={
+                "bands": ["UHF"],
+                "direction": "downlink",
+                "frequency_min_hz": 437_000_000,
+                "frequency_max_hz": 438_000_000,
+                "modes": ["FM"],
+                "transmitter_state": "active",
+            },
+        )
+
+        assert result["success"] is True
+        assert [satellite["norad_id"] for satellite in result["data"]] == [44001]
+
+    async def test_catalog_group_and_missing_transmitter_filters_compose(self, db_session):
+        """Group membership remains active alongside catalog data-quality filters."""
+        for norad_id in (44001, 44002):
+            await add_satellite(
+                db_session,
+                {
+                    "name": f"Catalog satellite {norad_id}",
+                    "sat_id": f"SAT-{norad_id}",
+                    "norad_id": norad_id,
+                    "status": "in orbit",
+                    "is_frequency_violator": False,
+                    "tle1": TLE1_TEMPLATE.format(norad=norad_id),
+                    "tle2": TLE2_TEMPLATE.format(norad=norad_id),
+                },
+            )
+        group_result = await add_satellite_group(
+            db_session,
+            {"name": "Catalog group", "type": "user", "satellite_ids": [44001]},
+        )
+
+        result = await search_satellites(
+            db_session,
+            keyword="Catalog",
+            filters={
+                "group_id": str(group_result["data"]["id"]),
+                "transmitter_state": "none",
+            },
+        )
+
+        assert result["success"] is True
+        assert [satellite["norad_id"] for satellite in result["data"]] == [44001]
+
+    async def test_catalog_frequency_filters_support_open_ended_ranges(self, db_session):
+        """Minimum and maximum fields remain useful when only one endpoint is supplied."""
+        for norad_id, name in ((44001, "VHF satellite"), (44002, "UHF satellite")):
+            await add_satellite(
+                db_session,
+                {
+                    "name": name,
+                    "sat_id": f"SAT-{norad_id}",
+                    "norad_id": norad_id,
+                    "status": "in orbit",
+                    "is_frequency_violator": False,
+                    "tle1": TLE1_TEMPLATE.format(norad=norad_id),
+                    "tle2": TLE2_TEMPLATE.format(norad=norad_id),
+                },
+            )
+        db_session.add_all(
+            [
+                Transmitters(
+                    id="vhf-transmitter",
+                    norad_cat_id=44001,
+                    type="Transmitter",
+                    downlink_low=145_800_000,
+                    downlink_high=145_900_000,
+                    status="active",
+                ),
+                Transmitters(
+                    id="uhf-transmitter",
+                    norad_cat_id=44002,
+                    type="Transmitter",
+                    downlink_low=437_500_000,
+                    downlink_high=437_600_000,
+                    status="active",
+                ),
+            ]
+        )
+        await db_session.commit()
+
+        above_result = await search_satellites(
+            db_session,
+            keyword=None,
+            filters={"frequency_min_hz": 400_000_000},
+        )
+        below_result = await search_satellites(
+            db_session,
+            keyword=None,
+            filters={"frequency_max_hz": 200_000_000},
+        )
+        reversed_result = await search_satellites(
+            db_session,
+            keyword=None,
+            filters={
+                "frequency_min_hz": 438_000_000,
+                "frequency_max_hz": 437_000_000,
+            },
+        )
+
+        assert [satellite["norad_id"] for satellite in above_result["data"]] == [44002]
+        assert [satellite["norad_id"] for satellite in below_result["data"]] == [44001]
+        assert [satellite["norad_id"] for satellite in reversed_result["data"]] == [44002]
+
+    async def test_catalog_stats_include_stable_filter_facets(self, db_session):
+        """Filter choices come from the whole catalog instead of the current search result."""
+        await add_satellite(
+            db_session,
+            {
+                "name": "Facet satellite",
+                "sat_id": "FACET-1",
+                "norad_id": 44001,
+                "source": "satnogs",
+                "status": "in orbit",
+                "countries": "US, GR",
+                "is_frequency_violator": False,
+                "tle1": TLE1_TEMPLATE.format(norad=44001),
+                "tle2": TLE2_TEMPLATE.format(norad=44001),
+            },
+        )
+        db_session.add(
+            Transmitters(
+                id="facet-transmitter",
+                norad_cat_id=44001,
+                type="Transceiver",
+                mode="GMSK",
+                service="Amateur",
+                status="active",
+            )
+        )
+        await db_session.commit()
+
+        result = await fetch_satellite_catalog_stats(db_session)
+        country_result = await search_satellites(
+            db_session,
+            keyword=None,
+            filters={"country": "GR"},
+        )
+
+        assert result["success"] is True
+        assert result["data"]["countries"] == ["GR", "US"]
+        assert result["data"]["sources"] == ["satnogs"]
+        assert result["data"]["statuses"] == ["in orbit"]
+        assert result["data"]["modes"] == ["GMSK"]
+        assert result["data"]["transmitter_types"] == ["Transceiver"]
+        assert result["data"]["services"] == ["Amateur"]
+        assert [satellite["norad_id"] for satellite in country_result["data"]] == [44001]
 
     async def test_edit_satellite_success(self, db_session):
         """Test successful satellite editing."""
@@ -449,6 +831,54 @@ class TestSatellitesCRUD:
         assert result["success"] is True
         assert len(result["data"]) == 2
 
+    async def test_fetch_satellites_for_group_id_bulk_maps_transmitters(self, db_session):
+        """Group members receive owned and followed transmitters without duplicates."""
+        for norad_id in (11111, 22222):
+            await add_satellite(
+                db_session,
+                {
+                    "name": f"Sat {norad_id}",
+                    "sat_id": f"SAT-{norad_id}",
+                    "norad_id": norad_id,
+                    "status": "alive",
+                    "is_frequency_violator": False,
+                    "tle1": TLE1_TEMPLATE.format(norad=norad_id),
+                    "tle2": TLE2_TEMPLATE.format(norad=norad_id),
+                },
+            )
+
+        db_session.add_all(
+            [
+                Transmitters(
+                    id="primary-and-followed",
+                    norad_cat_id=11111,
+                    norad_follow_id=22222,
+                    status="active",
+                ),
+                Transmitters(
+                    id="second-primary",
+                    norad_cat_id=22222,
+                    status="active",
+                ),
+            ]
+        )
+        await db_session.commit()
+        group_result = await add_satellite_group(
+            db_session,
+            {"name": "Test Group", "type": "user", "satellite_ids": [11111, 22222]},
+        )
+
+        result = await fetch_satellites_for_group_id(db_session, group_result["data"]["id"])
+
+        transmitters_by_satellite = {
+            satellite["norad_id"]: {transmitter["id"] for transmitter in satellite["transmitters"]}
+            for satellite in result["data"]
+        }
+        assert transmitters_by_satellite == {
+            11111: {"primary-and-followed"},
+            22222: {"primary-and-followed", "second-primary"},
+        }
+
     async def test_fetch_satellites_for_group_id_prunes_missing_members(self, db_session):
         """Fetching group satellites should remove stale NORAD IDs from group membership."""
         await add_satellite(
@@ -539,6 +969,37 @@ class TestSatellitesCRUD:
         assert orbit_row.tle1 == tle1
         assert orbit_row.tle2 == tle2
 
+    async def test_add_satellite_accepts_omm_without_a_lossy_tle_cache(self, db_session):
+        """Six-digit catalogue numbers must be stored as OMM-only records."""
+        norad_id = 100000
+        add_result = await add_satellite(
+            db_session,
+            {
+                "name": "OMM-only satellite",
+                "norad_id": norad_id,
+                "orbit": {
+                    "central_body": "earth",
+                    "model_kind": "omm",
+                    "omm_payload": {"NORAD_CAT_ID": str(norad_id), "OBJECT_ID": "2025-001A"},
+                },
+            },
+        )
+
+        assert add_result["success"] is True
+        assert add_result["data"]["tle1"] is None
+        assert add_result["data"]["tle2"] is None
+        orbit_row = (
+            await db_session.execute(
+                select(SatelliteOrbits).where(
+                    SatelliteOrbits.satellite_norad_id == norad_id,
+                    SatelliteOrbits.central_body == "earth",
+                )
+            )
+        ).scalar_one()
+        assert orbit_row.model_kind == "omm"
+        assert orbit_row.tle1 is None
+        assert orbit_row.tle2 is None
+
     async def test_edit_satellite_updates_canonical_orbit_and_projects_fields(self, db_session):
         """Editing with orbit payload should update canonical orbit and fetch projection."""
         norad_id = 77901
@@ -555,8 +1016,19 @@ class TestSatellitesCRUD:
             },
         )
 
-        updated_tle1 = "1 77901U 24001A   26010.50000000  .00001000  00000-0  10000-3 0  9992"
-        updated_tle2 = "2 77901  97.4000 221.0000 0001000  30.0000 330.0000 14.90000000123456"
+        omm_payload = {
+            "NORAD_CAT_ID": str(norad_id),
+            "OBJECT_NAME": "OMM Test Satellite",
+            "OBJECT_ID": "2024-001A",
+            "EPOCH": "2026-01-10T12:00:00Z",
+            "INCLINATION": "97.4",
+            "RA_OF_ASC_NODE": "221.0",
+            "ECCENTRICITY": "0.0001",
+            "ARG_OF_PERICENTER": "30.0",
+            "MEAN_ANOMALY": "330.0",
+            "MEAN_MOTION": "14.9",
+        }
+        expected_tle1, expected_tle2 = export_omm_tle(omm_payload, norad_id)
 
         edit_result = await edit_satellite(
             db_session,
@@ -564,12 +1036,9 @@ class TestSatellitesCRUD:
             orbit={
                 "central_body": "earth",
                 "model_kind": "omm",
-                "tle1": updated_tle1,
-                "tle2": updated_tle2,
-                "omm_payload": {
-                    "NORAD_CAT_ID": str(norad_id),
-                    "OBJECT_NAME": "OMM Test Satellite",
-                },
+                "tle1": "",
+                "tle2": "",
+                "omm_payload": omm_payload,
             },
         )
 
@@ -584,8 +1053,8 @@ class TestSatellitesCRUD:
         ).scalar_one_or_none()
         assert orbit_row is not None
         assert orbit_row.model_kind == "omm"
-        assert orbit_row.tle1 == updated_tle1
-        assert orbit_row.tle2 == updated_tle2
+        assert orbit_row.tle1 == expected_tle1
+        assert orbit_row.tle2 == expected_tle2
         assert isinstance(orbit_row.omm_payload, dict)
         assert orbit_row.omm_payload.get("NORAD_CAT_ID") == str(norad_id)
 
@@ -594,5 +1063,5 @@ class TestSatellitesCRUD:
         assert len(fetched["data"]) == 1
         projected = fetched["data"][0]
         assert projected["orbit_format"] == "omm"
-        assert projected["tle1"] == updated_tle1
-        assert projected["tle2"] == updated_tle2
+        assert projected["tle1"] == expected_tle1
+        assert projected["tle2"] == expected_tle2

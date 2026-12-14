@@ -27,13 +27,15 @@ import 'leaflet/dist/leaflet.css';
 import {
     StyledIslandParentScrollbar,
 } from "../common/common.jsx";
+import DeferredIslandPlaceholder from '../common/deferredplaceholder.jsx';
 import {
     setGridEditable
 } from './waterfall-slice.jsx';
 import {useDispatch, useSelector} from "react-redux";
 import MainWaterfallDisplay from "./waterfall-island.jsx";
+import DecodedInsightsIsland from "./decoded-insights-island.jsx";
 import WaterfallSettings from "./settings-column.jsx";
-import TranscriptionSubtitles from "./transcription-subtitles.jsx";
+import { DevRenderProfiler } from './render-profiler.jsx';
 
 
 // A global callback for dashboard editing here
@@ -43,8 +45,9 @@ export const handleSetGridEditableWaterfall = function (value) {
 };
 
 export const gridLayoutStoreName = 'waterfall-view-layouts';
-const LAYOUT_SCHEMA_VERSION = 3;
+const LAYOUT_SCHEMA_VERSION = 7;
 const SHARED_RESIZE_HANDLES = ['s', 'sw', 'w', 'se', 'nw', 'ne', 'e'];
+const DEFERRED_WATERFALL_ISLAND_COUNT = 2;
 
 // load / save layouts from localStorage
 function loadLayoutsFromLocalStorage() {
@@ -105,11 +108,12 @@ const MainLayout = React.memo(function MainLayout() {
     const playbackTotalSecondsRef = useRef(null);
 
     const dispatch = useDispatch();
-    const {
-        gridEditable,
-    } = useSelector(state => state.waterfall);
+    // Streaming and tuning update the waterfall slice frequently. The grid only
+    // needs to render again when its edit controls change.
+    const gridEditable = useSelector(state => state.waterfall.gridEditable);
 
     const {width, containerRef, mounted} = useContainerWidth({measureBeforeMount: true});
+    const [deferredIslandCount, setDeferredIslandCount] = useState(0);
 
     // Default layout if none in localStorage
     const defaultLayouts = {
@@ -117,17 +121,26 @@ const MainLayout = React.memo(function MainLayout() {
             "i": "waterfall",
             "x": 0,
             "y": 0,
-            "w": 10,
-            "h": 25,
+            "w": 39,
+            "h": 43,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "settings",
-            "x": 10,
+            "x": 39,
             "y": 0,
-            "w": 2,
-            "h": 25,
+            "w": 9,
+            "h": 43,
+            "moved": false,
+            "static": false,
+            "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
+        }, {
+            "i": "decoding",
+            "x": 0,
+            "y": 43,
+            "w": 48,
+            "h": 15,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
@@ -136,17 +149,26 @@ const MainLayout = React.memo(function MainLayout() {
             "i": "waterfall",
             "x": 0,
             "y": 0,
-            "w": 7,
-            "h": 25,
+            "w": 28,
+            "h": 42,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "settings",
-            "x": 7,
+            "x": 28,
             "y": 0,
-            "w": 3,
-            "h": 25,
+            "w": 12,
+            "h": 42,
+            "moved": false,
+            "static": false,
+            "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
+        }, {
+            "i": "decoding",
+            "x": 0,
+            "y": 42,
+            "w": 40,
+            "h": 17,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
@@ -155,17 +177,26 @@ const MainLayout = React.memo(function MainLayout() {
             "i": "waterfall",
             "x": 0,
             "y": 0,
-            "w": 6,
-            "h": 22,
+            "w": 17,
+            "h": 41,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "settings",
+            "x": 17,
+            "y": 0,
+            "w": 7,
+            "h": 41,
+            "moved": false,
+            "static": false,
+            "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
+        }, {
+            "i": "decoding",
             "x": 0,
-            "y": 22,
-            "w": 6,
-            "h": 14,
+            "y": 41,
+            "w": 24,
+            "h": 15,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
@@ -174,45 +205,54 @@ const MainLayout = React.memo(function MainLayout() {
             "i": "waterfall",
             "x": 0,
             "y": 0,
-            "w": 2,
-            "h": 22,
+            "w": 8,
+            "h": 42,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
             "i": "settings",
             "x": 0,
-            "y": 22,
-            "w": 2,
-            "h": 13,
+            "y": 42,
+            "w": 8,
+            "h": 33,
+            "moved": false,
+            "static": false,
+            "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
+        }, {
+            "i": "decoding",
+            "x": 0,
+            "y": 75,
+            "w": 8,
+            "h": 16,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }],
         "xxs": [{
-            "w": 2,
-            "h": 22,
-            "x": 0,
-            "y": 13,
             "i": "waterfall",
-            "moved": false,
-            "static": false,
-            "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
-        }, {
-            "w": 2,
-            "h": 13,
             "x": 0,
             "y": 0,
-            "i": "settings",
+            "w": 8,
+            "h": 33,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
         }, {
-            "w": 2,
-            "h": 9,
+            "i": "settings",
             "x": 0,
-            "y": 35,
-            "i": "rig-control",
+            "y": 33,
+            "w": 8,
+            "h": 16,
+            "moved": false,
+            "static": false,
+            "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
+        }, {
+            "i": "decoding",
+            "x": 0,
+            "y": 49,
+            "w": 8,
+            "h": 19,
             "moved": false,
             "static": false,
             "resizeHandles": ["s", "sw", "w", "se", "nw", "ne", "e"]
@@ -246,21 +286,57 @@ const MainLayout = React.memo(function MainLayout() {
         saveLayoutsToLocalStorage(layouts);
     }, [layouts]);
 
+    useEffect(() => {
+        if (!mounted) return undefined;
+
+        let cancelled = false;
+        let frameId = null;
+        let nextIslandCount = 1;
+        const mountNextIsland = () => {
+            if (cancelled) return;
+
+            // The display needs to be ready before streaming begins. Defer the
+            // settings and decoded-data islands so they cannot delay that path.
+            React.startTransition(() => {
+                setDeferredIslandCount(nextIslandCount);
+            });
+            nextIslandCount += 1;
+            if (nextIslandCount <= DEFERRED_WATERFALL_ISLAND_COUNT) {
+                frameId = window.requestAnimationFrame(mountNextIsland);
+            }
+        };
+
+        frameId = window.requestAnimationFrame(mountNextIsland);
+        return () => {
+            cancelled = true;
+            if (frameId != null) window.cancelAnimationFrame(frameId);
+        };
+    }, [mounted]);
+
     const gridContents = useMemo(() => [
         <StyledIslandParentScrollbar key="waterfall">
-            <MainWaterfallDisplay
-                playbackElapsedSecondsRef={playbackElapsedSecondsRef}
-                playbackRemainingSecondsRef={playbackRemainingSecondsRef}
-                playbackTotalSecondsRef={playbackTotalSecondsRef}
-            />
+            <DevRenderProfiler id="MainWaterfallDisplay">
+                <MainWaterfallDisplay
+                    playbackElapsedSecondsRef={playbackElapsedSecondsRef}
+                    playbackRemainingSecondsRef={playbackRemainingSecondsRef}
+                    playbackTotalSecondsRef={playbackTotalSecondsRef}
+                />
+            </DevRenderProfiler>
         </StyledIslandParentScrollbar>,
         <StyledIslandParentScrollbar key="settings">
-            <WaterfallSettings
-                ref={waterfallComponentSettingsRef}
-                playbackRemainingSecondsRef={playbackRemainingSecondsRef}
-            />
+            {deferredIslandCount >= 1 ? (
+                <DevRenderProfiler id="WaterfallSettings">
+                    <WaterfallSettings
+                        ref={waterfallComponentSettingsRef}
+                        playbackRemainingSecondsRef={playbackRemainingSecondsRef}
+                    />
+                </DevRenderProfiler>
+            ) : <DeferredIslandPlaceholder />}
         </StyledIslandParentScrollbar>,
-    ], []);
+        <StyledIslandParentScrollbar key="decoding">
+            {deferredIslandCount >= 2 ? <DecodedInsightsIsland /> : <DeferredIslandPlaceholder />}
+        </StyledIslandParentScrollbar>,
+    ], [deferredIslandCount]);
 
     const responsiveGridLayoutParent = mounted ? (
         <Responsive
@@ -269,8 +345,8 @@ const MainLayout = React.memo(function MainLayout() {
             layouts={layouts}
             onLayoutChange={handleLayoutsChange}
             breakpoints={{lg: 1200, md: 996, sm: 768, xs: 480, xxs: 0}}
-            cols={{lg: 12, md: 10, sm: 6, xs: 2, xxs: 2}}
-            rowHeight={30}
+            cols={{lg: 48, md: 40, sm: 24, xs: 8, xxs: 8}}
+            rowHeight={8}
             dragConfig={{enabled: gridEditable, handle: '.react-grid-draggable'}}
             resizeConfig={{enabled: gridEditable}}
         >
@@ -279,17 +355,9 @@ const MainLayout = React.memo(function MainLayout() {
     ) : null;
 
     return (
-        <>
-            <div ref={containerRef}>
-                {responsiveGridLayoutParent}
-            </div>
-
-            {/* Transcription Subtitles Overlay - positioned over entire page */}
-            <TranscriptionSubtitles
-                maxLines={4}
-                maxWordsPerLine={20}
-            />
-        </>
+        <div ref={containerRef}>
+            {responsiveGridLayoutParent}
+        </div>
     );
 });
 

@@ -16,6 +16,7 @@
 """Decoder task handler - manages decoder VFO configuration and lifecycle."""
 
 import traceback
+from pathlib import Path
 from typing import Any, Dict
 
 from sqlalchemy import select
@@ -25,6 +26,130 @@ from db import AsyncSessionLocal
 from db.models import Satellites, Transmitters
 from pipeline.registries.decoderregistry import decoder_registry
 from vfos.state import VFOManager
+
+_BACKEND_OVERRIDE_KEYS = {
+    "baudrate",
+    "deviation",
+    "framing",
+    "framing_params",
+    "differential",
+    "af_carrier",
+    "sf",
+    "bw",
+    "cr",
+    "sync_word",
+    "preamble_len",
+    "ldro_mode",
+    "implicit_header",
+    "payload_length",
+    "has_crc",
+    "invert_iq",
+    "fldro",
+    "gnss_sample_rate",
+    "gnss_total_channels",
+    "gnss_output_rate_ms",
+    "gnss_doppler_max",
+    "gnss_enable_gps",
+    "gnss_enable_galileo",
+    "gnss_enable_glonass",
+    "gnss_enable_beidou",
+    "gnss_enable_qzss",
+    "packet_size",
+    "sstv_mode",
+    "radiosonde_sample_rate",
+    "radiosonde_type",
+    "radiosonde_save_interval",
+}
+
+
+def map_scheduler_decoder_parameters(decoder_type: str, parameters: Any) -> Dict[str, Any]:
+    """Translate persisted scheduler parameter keys into decoder config overrides."""
+    if not isinstance(parameters, dict):
+        return {}
+
+    decoder_type = str(decoder_type or "").lower()
+    frontend_to_backend: Dict[str, str] = {}
+
+    if decoder_type in {"fsk", "gmsk", "gfsk"}:
+        frontend_to_backend = {
+            f"{decoder_type}_baudrate": "baudrate",
+            f"{decoder_type}_framing": "framing",
+            f"{decoder_type}_deviation": "deviation",
+        }
+    elif decoder_type == "bpsk":
+        frontend_to_backend = {
+            "bpsk_baudrate": "baudrate",
+            "bpsk_framing": "framing",
+            "bpsk_differential": "differential",
+        }
+    elif decoder_type == "geoscanimage":
+        frontend_to_backend = {
+            "geoscanimage_baudrate": "baudrate",
+            "geoscanimage_deviation": "deviation",
+        }
+    elif decoder_type == "aprs":
+        frontend_to_backend = {
+            "aprs_baudrate": "baudrate",
+            "aprs_af_carrier": "af_carrier",
+            "aprs_deviation": "deviation",
+        }
+    elif decoder_type == "lora":
+        frontend_to_backend = {
+            "lora_sf": "sf",
+            "lora_bw": "bw",
+            "lora_cr": "cr",
+            "lora_sync_word": "sync_word",
+            "lora_preamble_len": "preamble_len",
+            "lora_ldro_mode": "ldro_mode",
+            "lora_implicit_header": "implicit_header",
+            "lora_payload_length": "payload_length",
+            "lora_has_crc": "has_crc",
+            "lora_invert_iq": "invert_iq",
+            "lora_fldro": "fldro",
+        }
+    elif decoder_type == "radiosonde":
+        frontend_to_backend = {
+            "radiosonde_sample_rate": "radiosonde_sample_rate",
+            "radiosonde_type": "radiosonde_type",
+            "radiosonde_save_interval": "radiosonde_save_interval",
+        }
+    elif decoder_type == "sstv":
+        frontend_to_backend = {"sstv_mode": "sstv_mode"}
+
+    overrides = {
+        backend_key: parameters[frontend_key]
+        for frontend_key, backend_key in frontend_to_backend.items()
+        if frontend_key in parameters
+    }
+
+    # Also accept already-normalized keys for API-created or legacy tasks.
+    for key in _BACKEND_OVERRIDE_KEYS:
+        if key in parameters and key not in overrides:
+            overrides[key] = parameters[key]
+
+    # The scheduler stores GEOSCAN's frame size in a flat UI field, while the
+    # decoder configuration service expects framing-specific values to be nested.
+    geoscan_frame_size_key = f"{decoder_type}_geoscan_frame_size"
+    if (
+        parameters.get(f"{decoder_type}_framing") == "geoscan"
+        and geoscan_frame_size_key in parameters
+    ):
+        overrides["framing_params"] = {"frame_size": parameters[geoscan_frame_size_key]}
+
+    if decoder_type == "geoscanimage":
+        framing_params = {
+            backend_key: parameters[frontend_key]
+            for frontend_key, backend_key in {
+                "geoscanimage_frame_size": "frame_size",
+                "geoscanimage_syncword_threshold": "syncword_threshold",
+                "geoscanimage_satellite_id": "satellite_id",
+            }.items()
+            if frontend_key in parameters
+        }
+        if framing_params:
+            overrides["framing_params"] = framing_params
+
+    return overrides
 
 
 class DecoderHandler:
@@ -47,6 +172,7 @@ class DecoderHandler:
         sdr_config: Dict[str, Any],
         task_config: Dict[str, Any],
         vfo_number: int,
+        bundle_dir: Path | None = None,
     ) -> bool:
         """
         Start a decoder task.
@@ -66,9 +192,17 @@ class DecoderHandler:
             # Get decoder configuration
             transmitter_id = task_config.get("transmitter_id", "none")
             decoder_type = task_config.get("decoder_type", "none")
+            if decoder_type == "adsb":
+                raise ValueError("ADS-B is available only through a manual VFO")
+            decoder_param_overrides = map_scheduler_decoder_parameters(
+                decoder_type, task_config.get("parameters")
+            )
             center_freq = task_config.get("frequency", sdr_config["center_freq"])
             modulation = task_config.get("modulation", "none")
-            bandwidth = task_config.get("bandwidth", 40000)
+            # The legacy 40-kHz fallback exceeds the radiosonde worker's 48-kS/s
+            # channel limit. API-created sonde tasks need its receiver default.
+            default_bandwidth = 20000 if decoder_type == "radiosonde" else 40000
+            bandwidth = task_config.get("bandwidth") or default_bandwidth
 
             # Fetch transmitter and satellite info from database
             transmitter_info = None
@@ -130,10 +264,12 @@ class DecoderHandler:
                 "decoder_class": decoder_class,
                 "data_queue": data_queue,
                 "audio_out_queue": None,  # No audio streaming for observations
-                "output_dir": "data/decoded",
+                # Automated observations own their decoder artifacts; manual decoder output
+                # continues to use the shared decoded directory.
+                "output_dir": str(bundle_dir / "decoded") if bundle_dir else "data/decoded",
                 "vfo_center_freq": center_freq,
                 "vfo": vfo_number,
-                "decoder_param_overrides": {},  # Use defaults from transmitter
+                "decoder_param_overrides": decoder_param_overrides,
                 "caller": "decoderhandler.py:start_decoder_task",
             }
 

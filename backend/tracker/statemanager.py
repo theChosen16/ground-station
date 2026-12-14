@@ -121,6 +121,9 @@ class StateManager:
         self.tracker.rotator_data["minazimuth"] = False
         self.tracker.rotator_data["maxazimuth"] = False
         self.tracker.notified = {}
+        # A 0_450 lane choice belongs to one satellite pass only. Never carry it
+        # across a target change, where the next pass can have opposite geometry.
+        self.tracker.rotator_handler.reset_overlap_lane_plan()
 
         # Notify about change
         self.tracker.queue_out.put(
@@ -135,7 +138,12 @@ class StateManager:
             }
         )
 
-        # Update rig state in database
+        # A new OBS slot receives its first target, rig, and transmitter in one
+        # command. Clearing the rig here would cancel that startup command.
+        if old is None and self.tracker.tracker_id.startswith("obs-"):
+            return
+
+        # Stop tracking the previous target's transmitter on later target changes.
         updated_tracking_state = dict(self.tracker.input_tracking_state or {})
         updated_tracking_state["transmitter_id"] = "none"
         updated_tracking_state["rig_state"] = (
@@ -199,12 +207,25 @@ class StateManager:
                     if command.get("type") == TRACKER_MSG_COMMAND:
                         cmd_payload = command.get("payload", {})
                         cmd_type = cmd_payload.get("command")
+                        cmd_data = cmd_payload.get("data")
                     else:
                         self.tracker.apply_input_message(command)
                         continue
                 else:
                     cmd_type = command.get("command")
+                    cmd_data = command.get("data")
 
+                if isinstance(cmd_data, dict) and cmd_data.get("operation"):
+                    operation = cmd_data["operation"]
+                    messages = []
+                    if operation["action"] == "stop":
+                        state = {
+                            **(self.tracker.input_tracking_state or {}),
+                            "rotator_state": "stopped",
+                        }
+                        messages.append({"type": "set_tracking_state", "payload": state})
+                    self.tracker.operations.accept({"operation": operation, "messages": messages})
+                    continue
                 if cmd_type == TrackerCommands.STOP:
                     logger.info("Received stop command, exiting tracking task")
                     return True
@@ -216,6 +237,20 @@ class StateManager:
                     self.tracker.nudge_offset["el"] += 2
                 elif cmd_type == TrackerCommands.NUDGE_DOWN:
                     self.tracker.nudge_offset["el"] -= 2
+                elif cmd_type == TrackerCommands.STOP_ROTATOR:
+                    # A stop supersedes every pending manual adjustment. The
+                    # rotator handler consumes this flag before any target.
+                    self.tracker.manual_rotator_target = None
+                    self.tracker.nudge_offset = {"az": 0, "el": 0}
+                    self.tracker.manual_rotator_stop_requested = True
+                elif cmd_type == TrackerCommands.MOVE_TO_POSITION and isinstance(cmd_data, dict):
+                    # The request handler validates these values before IPC. Keep a
+                    # short-lived copy so the rotator handler can validate again
+                    # against the hardware snapshot immediately before movement.
+                    self.tracker.manual_rotator_target = {
+                        "az": cmd_data.get("az"),
+                        "el": cmd_data.get("el"),
+                    }
 
         except Exception as e:
             logger.error(f"Error processing commands: {e}")
@@ -236,7 +271,9 @@ class StateManager:
 
             self.tracker.rotator_data["connected"] = False
             self.tracker.rotator_data["tracking"] = False
-            self.tracker.rotator_data["stopped"] = True
+            self.tracker.rotator_data["stopped"] = not self.tracker.rotator_data.get(
+                "motion_unconfirmed", False
+            )
 
             self.tracker.queue_out.put(
                 {

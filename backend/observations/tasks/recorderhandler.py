@@ -18,10 +18,16 @@
 import os
 import traceback
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from sqlalchemy import select
 
+from common.filenames import (
+    looks_like_path_input,
+    resolve_base_path_within_root,
+    sanitize_filename_component,
+)
 from common.logger import logger
 from db import AsyncSessionLocal
 from db.models import Transmitters
@@ -53,6 +59,7 @@ class RecorderHandler:
         satellite: Dict[str, Any],
         task_config: Optional[Dict[str, Any]] = None,
         recorder_id: Optional[str] = None,
+        bundle_dir: Optional[Path] = None,
     ) -> Optional[str]:
         """
         Start an IQ recording task.
@@ -74,25 +81,40 @@ class RecorderHandler:
             timestamp = f"{date}_{time_str}"
 
             # Build recording name: satellite_name_timestamp
-            satellite_name = satellite.get("name", "unknown").replace(" ", "_")
+            raw_satellite_name = str(satellite.get("name", "unknown")).strip() or "unknown"
+            if looks_like_path_input(raw_satellite_name):
+                logger.warning(
+                    "Path-like satellite name detected while building IQ recording filename: %r",
+                    raw_satellite_name,
+                )
+            satellite_name = sanitize_filename_component(raw_satellite_name, default="unknown")
             recording_name = f"{satellite_name}_{timestamp}"
 
             if recorder_id:
-                safe_recorder_id = recorder_id.replace(":", "_")
+                safe_recorder_id = sanitize_filename_component(
+                    recorder_id,
+                    default="recorder",
+                )
                 recording_name = f"{recording_name}_{safe_recorder_id}"
 
-            # Build recording path (directory creation handled by IQRecorder)
+            # Build recording path and enforce that it stays under recordings root.
             backend_dir = os.path.dirname(
                 os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             )
-            recordings_dir = os.path.join(backend_dir, "data", "recordings")
-            recording_path = os.path.join(recordings_dir, recording_name)
+            recordings_dir = (
+                str(bundle_dir / "recordings")
+                if bundle_dir
+                else os.path.join(backend_dir, "data", "recordings")
+            )
+            os.makedirs(recordings_dir, exist_ok=True)
+            recording_path = str(resolve_base_path_within_root(recordings_dir, recording_name))
 
             # Extract frequency shift parameters from task config
             task_config = task_config or {}
             enable_frequency_shift = task_config.get("enable_frequency_shift", False)
             target_center_freq = task_config.get("target_center_freq")
             decimation_factor = task_config.get("decimation_factor", 1)
+            storage_format = task_config.get("storage_format", "cf32_le")
 
             # Build recorder kwargs
             recorder_kwargs = {
@@ -100,6 +122,17 @@ class RecorderHandler:
                 "target_satellite_norad_id": str(satellite.get("norad_id", "")),
                 "target_satellite_name": satellite.get("name", ""),
                 "decimation_factor": decimation_factor,
+                "storage_format": storage_format,
+                # SatDump also consumes this file. Keep IQ if older/edited settings
+                # accidentally request both workflows despite command validation.
+                "delete_after_waterfall": (
+                    task_config.get("delete_after_waterfall") is True
+                    and not task_config.get("enable_post_processing")
+                ),
+                "skip_auto_waterfall": bool(
+                    task_config.get("enable_post_processing")
+                    and task_config.get("delete_after_post_processing")
+                ),
             }
 
             # Add frequency shift parameters if enabled
@@ -111,6 +144,8 @@ class RecorderHandler:
                 )
             if decimation_factor and int(decimation_factor) > 1:
                 logger.info(f"IQ recording will use decimation: {decimation_factor}x")
+            if storage_format != "cf32_le":
+                logger.info(f"IQ recording will use storage format: {storage_format}")
 
             # Start IQ recorder
             success = self.process_manager.start_recorder(
@@ -143,6 +178,7 @@ class RecorderHandler:
         sdr_config: Dict[str, Any],
         satellite: Dict[str, Any],
         task_config: Dict[str, Any],
+        bundle_dir: Optional[Path] = None,
     ) -> bool:
         """
         Start an audio recording task.
@@ -214,18 +250,26 @@ class RecorderHandler:
             now = datetime.now()
             timestamp = now.strftime("%Y%m%d_%H%M%S")
 
-            recording_name = satellite.get("name", "unknown_satellite")
-            recording_name = recording_name.replace(" ", "_").replace("/", "_")
+            raw_satellite_name = str(satellite.get("name", "unknown_satellite")).strip()
+            if looks_like_path_input(raw_satellite_name):
+                logger.warning(
+                    "Path-like satellite name detected while building audio recording filename: %r",
+                    raw_satellite_name,
+                )
+            recording_name = sanitize_filename_component(raw_satellite_name, default="unknown")
             recording_name_full = f"{recording_name}_vfo{audio_vfo_number}_{timestamp}"
 
             # Create audio recordings directory
             backend_dir = os.path.dirname(
                 os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             )
-            audio_dir = os.path.join(backend_dir, "data", "audio")
+            audio_dir = (
+                str(bundle_dir / "audio")
+                if bundle_dir
+                else os.path.join(backend_dir, "data", "audio")
+            )
             os.makedirs(audio_dir, exist_ok=True)
-
-            recording_path = os.path.join(audio_dir, recording_name_full)
+            recording_path = str(resolve_base_path_within_root(audio_dir, recording_name_full))
 
             # 4. Start audio recorder
             success = self.process_manager.audio_recorder_manager.start_audio_recorder(

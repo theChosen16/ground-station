@@ -22,7 +22,20 @@ import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
+from common.loginthrottle import login_throttle
 from db.models import Base
+
+
+@pytest.fixture(autouse=True)
+def fresh_login_throttle():
+    """Sign-in attempts counted in one test must not throttle the next."""
+    login_throttle.reset()
+
+
+@pytest.fixture(autouse=True)
+def deployment_test_environment(monkeypatch):
+    """Keep event requests from tests distinct from normal deployments."""
+    monkeypatch.setenv("GS_ENVIRONMENT", "test")
 
 
 @pytest_asyncio.fixture

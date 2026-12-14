@@ -5,6 +5,7 @@
  */
 
 import React from 'react';
+import { shallowEqual, useSelector } from 'react-redux';
 import { Accordion, AccordionSummary, AccordionDetails } from '../settings-elements.jsx';
 import Typography from '@mui/material/Typography';
 import { Box, Tabs, Tab } from "@mui/material";
@@ -14,9 +15,9 @@ import VolumeMuteIcon from '@mui/icons-material/VolumeMute';
 import VolumeOffIcon from '@mui/icons-material/VolumeOff';
 import { useTranslation } from 'react-i18next';
 import { VfoTabPanel } from './vfo-tab-panel.jsx';
-import { TransmittersDialog, TranscriptionParamsDialog } from './vfo-dialogs.jsx';
+import { TranscriptionParamsDialog } from './vfo-dialogs.jsx';
 import DecoderParamsDialog from '../decoder-params-dialog.jsx';
-import { resolveVfoAudioStatus, VFO_AUDIO_STATUS } from '../vfo-audio-status.js';
+import { resolveVfoAudioStatus, VFO_AUDIO_STATUS, VFO_AUDIO_STATUS_COLORS } from '../vfo-audio-status.js';
 import {
     useVfoAudioState,
     useVfoDecoderInfo,
@@ -26,14 +27,30 @@ import {
     useVfoStreamingState
 } from './vfo-hooks.js';
 
+// Doppler tracking updates only change `frequency`. The display subscribes to
+// that field directly; the settings controls only need to reconcile when a
+// VFO's configuration changes.
+const areVfoMarkersEqualExceptFrequency = (previous = {}, next = {}) => {
+    const previousKeys = Object.keys(previous);
+    const nextKeys = Object.keys(next);
+    if (previousKeys.length !== nextKeys.length) {
+        return false;
+    }
+
+    return previousKeys.every((key) => {
+        const previousVfo = previous[key] || {};
+        const nextVfo = next[key] || {};
+        const previousProperties = Object.keys(previousVfo).filter((property) => property !== 'frequency');
+        const nextProperties = Object.keys(nextVfo).filter((property) => property !== 'frequency');
+        return previousProperties.length === nextProperties.length
+            && previousProperties.every((property) => previousVfo[property] === nextVfo[property]);
+    });
+};
+
 const VfoAccordion = ({
     expanded,
     onAccordionChange,
-    selectedVFOTab,
     onVFOTabChange,
-    vfoColors,
-    vfoMarkers,
-    vfoActive,
     onVFOActiveChange,
     onVFOPropertyChange,
     onTranscriptionToggle,
@@ -41,9 +58,20 @@ const VfoAccordion = ({
     deepgramConfigured,
     centerFrequency,
     sampleRate,
+    sampleRateValues,
     onCenterFrequencyChange,
+    onSampleRateChange,
 }) => {
     const { t } = useTranslation('waterfall');
+    const vfoMarkers = useSelector(
+        (state) => state.vfo.vfoMarkers,
+        areVfoMarkersEqualExceptFrequency
+    );
+    const { selectedVFOTab, vfoActive, vfoColors } = useSelector((state) => ({
+        selectedVFOTab: state.vfo.selectedVFOTab,
+        vfoActive: state.vfo.vfoActive,
+        vfoColors: state.vfo.vfoColors,
+    }), shallowEqual);
 
     // Use custom hooks for state management
     const {
@@ -54,19 +82,22 @@ const VfoAccordion = ({
     const { getVFODecoderInfo } = useVfoDecoderInfo();
 
     const {
-        transmitters,
-        targetSatelliteName,
-        targetSatelliteData
+        transmitters
     } = useVfoSatelliteData();
 
     const { streamingVFOs, vfoMutedRedux } = useVfoStreamingState();
     const { vfoSquelchOpen } = useVfoSquelchState();
+    const selectedVfoNumber = selectedVFOTab + 1;
+    const selectedVfoAudioStatus = resolveVfoAudioStatus({
+        isStreaming: streamingVFOs.includes(selectedVfoNumber),
+        isMuted: Boolean(vfoMutedRedux[selectedVfoNumber]),
+        isSquelchOpen: vfoSquelchOpen[selectedVfoNumber],
+    });
 
     // Set up wheel event handlers for sliders
     useVfoWheelHandlers(vfoMarkers, vfoActive, onVFOPropertyChange);
 
     // Dialog state management
-    const [transmittersDialogOpen, setTransmittersDialogOpen] = React.useState(false);
     const [decoderParamsDialogOpen, setDecoderParamsDialogOpen] = React.useState(false);
     const [decoderParamsVfoIndex, setDecoderParamsVfoIndex] = React.useState(null);
     const [transcriptionParamsDialogOpen, setTranscriptionParamsDialogOpen] = React.useState(false);
@@ -81,10 +112,6 @@ const VfoAccordion = ({
     const handleOpenTranscriptionParams = React.useCallback((vfoIndex) => {
         setTranscriptionParamsVfoIndex(vfoIndex);
         setTranscriptionParamsDialogOpen(true);
-    }, []);
-
-    const handleOpenTransmittersDialog = React.useCallback(() => {
-        setTransmittersDialogOpen(true);
     }, []);
 
     return (
@@ -149,7 +176,7 @@ const VfoAccordion = ({
                                                 right: -6,
                                                 fontSize: '0.75rem',
                                                 pointerEvents: 'none',
-                                                color: '#888888',
+                                                color: VFO_AUDIO_STATUS_COLORS[VFO_AUDIO_STATUS.NO_AUDIO],
                                             }}
                                         />
                                     )}
@@ -161,7 +188,7 @@ const VfoAccordion = ({
                                                 right: -6,
                                                 fontSize: '0.75rem',
                                                 pointerEvents: 'none',
-                                                color: '#00ff00',
+                                                color: VFO_AUDIO_STATUS_COLORS[VFO_AUDIO_STATUS.MUTED],
                                             }}
                                         />
                                     )}
@@ -173,7 +200,7 @@ const VfoAccordion = ({
                                                 right: -6,
                                                 fontSize: '0.75rem',
                                                 pointerEvents: 'none',
-                                                color: 'warning.main',
+                                                color: VFO_AUDIO_STATUS_COLORS[VFO_AUDIO_STATUS.SQUELCHED],
                                             }}
                                         />
                                     )}
@@ -185,7 +212,7 @@ const VfoAccordion = ({
                                                 right: -6,
                                                 fontSize: '0.75rem',
                                                 pointerEvents: 'none',
-                                                color: '#00ff00',
+                                                color: VFO_AUDIO_STATUS_COLORS[VFO_AUDIO_STATUS.PLAYING],
                                             }}
                                         />
                                     )}
@@ -229,51 +256,51 @@ const VfoAccordion = ({
                     vfoActive={vfoActive}
                     vfoMuted={vfoMuted}
                     transmitters={transmitters}
-                    targetSatelliteName={targetSatelliteName}
                     geminiConfigured={geminiConfigured}
                     deepgramConfigured={deepgramConfigured}
                     onVFOActiveChange={onVFOActiveChange}
                     onVFOPropertyChange={onVFOPropertyChange}
                     onMuteToggle={handleVfoMuteToggle}
                     onTranscriptionToggle={onTranscriptionToggle}
-                    onOpenTransmittersDialog={handleOpenTransmittersDialog}
                     onOpenDecoderParamsDialog={handleOpenDecoderParams}
                     onOpenTranscriptionParamsDialog={handleOpenTranscriptionParams}
                     getVFODecoderInfo={getVFODecoderInfo}
+                    audioStatus={selectedVfoAudioStatus}
                     centerFrequency={centerFrequency}
                     sampleRate={sampleRate}
                     onCenterFrequencyChange={onCenterFrequencyChange}
                 />
             </AccordionDetails>
 
-            {/* Transmitters Dialog */}
-            <TransmittersDialog
-                open={transmittersDialogOpen}
-                onClose={() => setTransmittersDialogOpen(false)}
-                targetSatelliteName={targetSatelliteName}
-                targetSatelliteData={targetSatelliteData}
-            />
-
             {/* Decoder Parameters Dialog */}
-            <DecoderParamsDialog
-                open={decoderParamsDialogOpen}
-                onClose={() => setDecoderParamsDialogOpen(false)}
-                vfoIndex={decoderParamsVfoIndex}
-                vfoMarkers={vfoMarkers}
-                vfoActive={vfoActive}
-                onVFOPropertyChange={onVFOPropertyChange}
-            />
+            {decoderParamsDialogOpen && (
+                <DecoderParamsDialog
+                    open
+                    onClose={() => setDecoderParamsDialogOpen(false)}
+                    vfoIndex={decoderParamsVfoIndex}
+                    vfoMarkers={vfoMarkers}
+                    vfoActive={vfoActive}
+                    onVFOPropertyChange={onVFOPropertyChange}
+                    centerFrequency={centerFrequency}
+                    sampleRate={sampleRate}
+                    sampleRateValues={sampleRateValues}
+                    onCenterFrequencyChange={onCenterFrequencyChange}
+                    onSampleRateChange={onSampleRateChange}
+                />
+            )}
 
             {/* Transcription Parameters Dialog */}
-            <TranscriptionParamsDialog
-                open={transcriptionParamsDialogOpen}
-                onClose={() => setTranscriptionParamsDialogOpen(false)}
-                vfoIndex={transcriptionParamsVfoIndex}
-                vfoMarkers={vfoMarkers}
-                geminiConfigured={geminiConfigured}
-                onVFOPropertyChange={onVFOPropertyChange}
-                getVFODecoderInfo={getVFODecoderInfo}
-            />
+            {transcriptionParamsDialogOpen && (
+                <TranscriptionParamsDialog
+                    open
+                    onClose={() => setTranscriptionParamsDialogOpen(false)}
+                    vfoIndex={transcriptionParamsVfoIndex}
+                    vfoMarkers={vfoMarkers}
+                    geminiConfigured={geminiConfigured}
+                    onVFOPropertyChange={onVFOPropertyChange}
+                    getVFODecoderInfo={getVFODecoderInfo}
+                />
+            )}
         </Accordion>
     );
 };
@@ -282,11 +309,7 @@ function areVfoAccordionPropsEqual(prevProps, nextProps) {
     return (
         prevProps.expanded === nextProps.expanded &&
         prevProps.onAccordionChange === nextProps.onAccordionChange &&
-        prevProps.selectedVFOTab === nextProps.selectedVFOTab &&
         prevProps.onVFOTabChange === nextProps.onVFOTabChange &&
-        prevProps.vfoColors === nextProps.vfoColors &&
-        prevProps.vfoMarkers === nextProps.vfoMarkers &&
-        prevProps.vfoActive === nextProps.vfoActive &&
         prevProps.onVFOActiveChange === nextProps.onVFOActiveChange &&
         prevProps.onVFOPropertyChange === nextProps.onVFOPropertyChange &&
         prevProps.onTranscriptionToggle === nextProps.onTranscriptionToggle &&
@@ -294,7 +317,9 @@ function areVfoAccordionPropsEqual(prevProps, nextProps) {
         prevProps.deepgramConfigured === nextProps.deepgramConfigured &&
         prevProps.centerFrequency === nextProps.centerFrequency &&
         prevProps.sampleRate === nextProps.sampleRate &&
-        prevProps.onCenterFrequencyChange === nextProps.onCenterFrequencyChange
+        prevProps.sampleRateValues === nextProps.sampleRateValues &&
+        prevProps.onCenterFrequencyChange === nextProps.onCenterFrequencyChange &&
+        prevProps.onSampleRateChange === nextProps.onSampleRateChange
     );
 }
 

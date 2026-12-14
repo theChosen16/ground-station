@@ -20,13 +20,11 @@
 import React, { useMemo, useState, useRef, useEffect } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import {
-    Paper,
     Box,
     Typography,
-    IconButton,
     Stack,
     Chip,
-    Tooltip,
+    Divider,
     Select,
     MenuItem,
     FormControl,
@@ -39,8 +37,16 @@ import { getFlattenedTasks } from './session-utils.js';
 import { humanizeFutureDateInMinutes } from '../common/common.jsx';
 import { useUserTimeSettings } from '../../hooks/useUserTimeSettings.jsx';
 import { formatDateTime, formatTime } from '../../utils/date-time.js';
+import { useTranslation } from 'react-i18next';
+
+// Single observations may omit task times; use the same pass-time fallback as the scheduler.
+const getObservationTimes = (observation) => ({
+    start: observation?.task_start || observation?.pass?.event_start,
+    end: observation?.task_end || observation?.pass?.event_end,
+});
 
 const ObservationsTimeline = () => {
+    const { t } = useTranslation('common');
     const dispatch = useDispatch();
     const theme = useTheme();
     const observations = useSelector((state) => state.scheduler?.observations || []);
@@ -93,13 +99,13 @@ const ObservationsTimeline = () => {
 
         return observations.filter(obs => {
             if (!obs.pass) return false;
-            // Use task_start and task_end (elevation-constrained times) instead of event times
-            if (!obs.task_start || !obs.task_end) return false;
-            const obsStart = new Date(obs.task_start);
-            const obsEnd = new Date(obs.task_end);
-            const inTimeWindow = obsEnd >= startTime && obsStart <= endTime;
+            const { start, end } = getObservationTimes(obs);
+            if (!start || !end) return false;
+            const obsStart = new Date(start);
+            const obsEnd = new Date(end);
+            const inTimeWindow = obsEnd > obsStart && obsEnd >= startTime && obsStart <= endTime;
             return inTimeWindow;
-        }).sort((a, b) => new Date(a.task_start) - new Date(b.task_start));
+        }).sort((a, b) => new Date(getObservationTimes(a).start) - new Date(getObservationTimes(b).start));
     }, [observations, durationHours, staticNow]);
 
     // Layout observations in a single row; visual overlaps are allowed.
@@ -198,9 +204,10 @@ const ObservationsTimeline = () => {
         }
 
         const layoutData = filteredObservations.map((obs) => {
-            // Use task_start and task_end for positioning
-            const obsStartTime = new Date(obs.task_start);
-            const obsEndTime = new Date(obs.task_end);
+            // Keep positioning consistent with the window filter and tooltip.
+            const { start, end } = getObservationTimes(obs);
+            const obsStartTime = new Date(start);
+            const obsEndTime = new Date(end);
 
             const startX = marginLeft + Math.max(0, ((obsStartTime - startTime) / totalMs) * drawableWidth);
             const endX = marginLeft + Math.min(drawableWidth, ((obsEndTime - startTime) / totalMs) * drawableWidth);
@@ -228,6 +235,11 @@ const ObservationsTimeline = () => {
         dispatch(setDialogOpen(true));
     };
 
+    const handleObservationMouseEnter = (event, obs) => {
+        setTooltipPosition({ x: event.clientX, y: event.clientY });
+        setHoveredObservation(obs);
+    };
+
     const getBarColor = (obs) => {
         if (obs.status === 'running') return '#4caf50';
         if (obs.status === 'completed') return '#42a5f5';
@@ -248,19 +260,36 @@ const ObservationsTimeline = () => {
         return `${minutes}m`;
     };
 
+    const formatStatus = (status) => {
+        if (!status) return 'Unknown';
+        const label = status.replaceAll('_', ' ');
+        return label.charAt(0).toUpperCase() + label.slice(1);
+    };
+
+    const rawPeakElevation = hoveredObservation?.pass?.peak_altitude;
+    const peakElevation = rawPeakElevation == null || rawPeakElevation === '' ? null : Number(rawPeakElevation);
+    const hasPeakElevation = Number.isFinite(peakElevation);
+    const hoveredBarColor = hoveredObservation ? getBarColor(hoveredObservation) : theme.palette.primary.main;
+    const hoveredTasks = hoveredObservation ? getFlattenedTasks(hoveredObservation) : [];
+    const { start: hoveredStart, end: hoveredEnd } = getObservationTimes(hoveredObservation);
+    const passStartLabel = formatDateTime(hoveredObservation?.pass?.event_start, { timezone, locale });
+    const passEndLabel = formatDateTime(hoveredObservation?.pass?.event_end, { timezone, locale });
+    const tooltipOnRightEdge = tooltipPosition.x > window.innerWidth - 370;
+    const tooltipOnBottomEdge = tooltipPosition.y > window.innerHeight - 410;
+
     return (
         <Box>
             <Box display="flex" justifyContent="space-between" alignItems="center">
                 <Stack direction="row" spacing={2} alignItems="center">
-                    <Typography variant="subtitle1" sx={{ fontWeight: 600, color: 'text.primary' }}>Timeline</Typography>
+                    <Typography variant="h6" sx={{ fontWeight: 700, color: 'text.primary' }}>{t('observations_timeline_svg.timeline', { defaultValue: 'Timeline' })}</Typography>
                 </Stack>
                 <Stack direction="row" spacing={2} alignItems="center">
                     <FormControl size="small" sx={{ minWidth: 85, '& .MuiInputBase-root': { fontSize: '0.875rem' } }}>
-                        <InputLabel sx={{ fontSize: '0.875rem' }}>Duration</InputLabel>
+                        <InputLabel sx={{ fontSize: '0.875rem' }}>{t('observations_timeline_svg.duration', { defaultValue: 'Duration' })}</InputLabel>
                         <Select
                             value={durationHours}
                             onChange={(e) => dispatch(setTimelineDuration(e.target.value))}
-                            label="Duration"
+                            label={t('observations_timeline_svg.duration', { defaultValue: 'Duration' })}
                         >
                             <MenuItem value={12} sx={{ fontSize: '0.875rem' }}>12h</MenuItem>
                             <MenuItem value={24} sx={{ fontSize: '0.875rem' }}>24h</MenuItem>
@@ -446,7 +475,7 @@ const ObservationsTimeline = () => {
                                 <g
                                     key={obs.id}
                                     style={{ cursor: 'pointer' }}
-                                    onMouseEnter={() => setHoveredObservation(obs)}
+                                    onMouseEnter={(event) => handleObservationMouseEnter(event, obs)}
                                     onMouseLeave={() => setHoveredObservation(null)}
                                     onClick={() => handleObservationClick(obs)}
                                 >
@@ -483,70 +512,142 @@ const ObservationsTimeline = () => {
                     {/* Tooltip */}
                     {hoveredObservation && (
                         <Box
+                            role="tooltip"
                             sx={{
                                 position: 'fixed',
-                                left: tooltipPosition.x + 10,
-                                top: tooltipPosition.y + 10,
+                                left: tooltipPosition.x + (tooltipOnRightEdge ? -14 : 14),
+                                top: tooltipPosition.y + (tooltipOnBottomEdge ? -14 : 14),
+                                transform: `${tooltipOnRightEdge ? 'translateX(-100%)' : ''} ${tooltipOnBottomEdge ? 'translateY(-100%)' : ''}`.trim() || 'none',
                                 bgcolor: 'background.paper',
                                 border: '1px solid',
                                 borderColor: 'divider',
-                                borderRadius: 1,
-                                p: 1.5,
-                                boxShadow: 3,
+                                borderTop: '3px solid',
+                                borderTopColor: hoveredBarColor,
+                                borderRadius: 2,
+                                boxShadow: theme.shadows[8],
                                 zIndex: 9999,
                                 pointerEvents: 'none',
-                                maxWidth: 300,
+                                width: 340,
+                                maxWidth: 'calc(100vw - 32px)',
+                                overflow: 'hidden',
                             }}
                         >
-                            <Typography variant="subtitle2" fontWeight="bold">
-                                {hoveredObservation.satellite?.name || hoveredObservation.satellite_name || 'Unknown'}
-                            </Typography>
-                            <Typography variant="caption" display="block">
-                                Status: {hoveredObservation.status || 'unknown'}{hoveredObservation.enabled === false ? ' (disabled)' : ''}
-                            </Typography>
-                            <Typography variant="caption" display="block">
-                                Task start: {hoveredObservation.task_start ? formatDateTime(hoveredObservation.task_start, { timezone, locale }) : 'N/A'}
-                            </Typography>
-                            <Typography variant="caption" display="block">
-                                Starts in: {hoveredObservation.task_start ? humanizeFutureDateInMinutes(hoveredObservation.task_start) : 'N/A'}
-                            </Typography>
-                            <Typography variant="caption" display="block">
-                                Task end: {hoveredObservation.task_end ? formatDateTime(hoveredObservation.task_end, { timezone, locale }) : 'N/A'}
-                            </Typography>
-                            <Typography variant="caption" display="block">
-                                Task duration: {formatDuration(hoveredObservation.task_start, hoveredObservation.task_end)}
-                            </Typography>
-                            <Typography variant="caption" display="block">
-                                Pass start: {hoveredObservation.pass?.event_start ? formatDateTime(hoveredObservation.pass.event_start, { timezone, locale }) : 'N/A'}
-                            </Typography>
-                            <Typography variant="caption" display="block">
-                                Pass end: {hoveredObservation.pass?.event_end ? formatDateTime(hoveredObservation.pass.event_end, { timezone, locale }) : 'N/A'}
-                            </Typography>
-                            <Typography variant="caption" display="block">
-                                Pass duration: {formatDuration(hoveredObservation.pass?.event_start, hoveredObservation.pass?.event_end)}
-                            </Typography>
-                            <Typography variant="caption" display="block">
-                                Peak: {hoveredObservation.pass?.peak_altitude != null ? `${hoveredObservation.pass.peak_altitude}°` : 'N/A'}
-                            </Typography>
-                            <Box mt={1}>
-                                {getFlattenedTasks(hoveredObservation).map((task, idx) => (
+                            <Box sx={{ px: 2, py: 1.5 }}>
+                                <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1.5}>
+                                    <Box sx={{ minWidth: 0 }}>
+                                        <Typography variant="subtitle2" sx={{ fontWeight: 700, lineHeight: 1.25 }} noWrap>
+                                            {hoveredObservation.satellite?.name || hoveredObservation.satellite_name || 'Unknown satellite'}
+                                        </Typography>
+                                        <Typography variant="caption" color="text.secondary">
+                                            {t('observations_timeline_svg.scheduled_observation', { defaultValue: 'Scheduled observation' })}
+                                        </Typography>
+                                    </Box>
                                     <Chip
-                                        key={idx}
-                                        label={
-                                            task.type === 'decoder' ? (
-                                                task.config.decoder_type === 'lora' ? 'LoRa' :
-                                                task.config.decoder_type === 'none' ? 'No Decoder' :
-                                                task.config.decoder_type?.toUpperCase()
-                                            ) :
-                                            task.type === 'audio_recording' ? 'Audio' :
-                                            task.type === 'transcription' ? 'Transcription' :
-                                            'IQ'
-                                        }
+                                        label={`${formatStatus(hoveredObservation.status)}${hoveredObservation.enabled === false ? ' · Disabled' : ''}`}
                                         size="small"
-                                        sx={{ mr: 0.5, mb: 0.5 }}
+                                        sx={{
+                                            height: 24,
+                                            flexShrink: 0,
+                                            bgcolor: `${hoveredBarColor}1f`,
+                                            color: hoveredBarColor,
+                                            fontWeight: 700,
+                                            '& .MuiChip-label': { px: 1 },
+                                        }}
                                     />
-                                ))}
+                                </Stack>
                             </Box>
+
+                            <Divider />
+
+                            <Box sx={{ px: 2, py: 1.5 }}>
+                                <Typography variant="overline" sx={{ color: 'text.secondary', fontWeight: 700, lineHeight: 1.5 }}>
+                                    {t('observations_timeline_svg.schedule', { defaultValue: 'Schedule' })}
+                                </Typography>
+                                <Box sx={{ display: 'grid', gridTemplateColumns: '72px minmax(0, 1fr)', columnGap: 1.5, rowGap: 0.75, mt: 0.75 }}>
+                                    <Typography variant="caption" color="text.secondary">{t('observations_timeline_svg.starts', { defaultValue: 'Starts' })}</Typography>
+                                    <Typography variant="caption" sx={{ fontWeight: 600 }}>
+                                        {formatDateTime(hoveredStart, { timezone, locale })}
+                                    </Typography>
+                                    <Typography variant="caption" color="text.secondary">{t('observations_timeline_svg.ends', { defaultValue: 'Ends' })}</Typography>
+                                    <Typography variant="caption" sx={{ fontWeight: 600 }}>
+                                        {formatDateTime(hoveredEnd, { timezone, locale })}
+                                    </Typography>
+                                    <Typography variant="caption" color="text.secondary">{t('observations_timeline_svg.duration', { defaultValue: 'Duration' })}</Typography>
+                                    <Typography variant="caption" sx={{ fontWeight: 600 }}>
+                                        {formatDuration(hoveredStart, hoveredEnd)}
+                                    </Typography>
+                                    <Typography variant="caption" color="text.secondary">{t('observations_timeline_svg.begins', { defaultValue: 'Begins' })}</Typography>
+                                    <Typography variant="caption" sx={{ fontWeight: 600 }}>
+                                        {humanizeFutureDateInMinutes(hoveredStart)}
+                                    </Typography>
+                                </Box>
+                            </Box>
+
+                            <Divider />
+
+                            <Box sx={{ px: 2, py: 1.5 }}>
+                                <Stack direction="row" justifyContent="space-between" alignItems="flex-start" spacing={2}>
+                                    <Box sx={{ minWidth: 0, flex: 1 }}>
+                                        <Typography variant="overline" sx={{ color: 'text.secondary', fontWeight: 700, lineHeight: 1.5 }}>
+                                            {t('observations_timeline_svg.satellite_pass', { defaultValue: 'Satellite pass' })}
+                                        </Typography>
+                                        <Typography variant="caption" display="block" sx={{ mt: 0.75, fontWeight: 600 }}>
+                                            {passStartLabel || 'Timing unavailable'}
+                                        </Typography>
+                                        {passEndLabel && (
+                                            <Typography variant="caption" display="block" color="text.secondary" sx={{ mt: 0.25 }}>
+                                                to {passEndLabel}
+                                                {' · '}{formatDuration(hoveredObservation.pass?.event_start, hoveredObservation.pass?.event_end)}
+                                            </Typography>
+                                        )}
+                                    </Box>
+                                    {hasPeakElevation && (
+                                        <Box
+                                            sx={{
+                                                minWidth: 88,
+                                                px: 1.25,
+                                                py: 1,
+                                                borderRadius: 1.5,
+                                                bgcolor: 'action.hover',
+                                                textAlign: 'right',
+                                            }}
+                                        >
+                                            <Typography variant="caption" color="text.secondary" display="block">
+                                                {t('observations_timeline_svg.peak_elevation', { defaultValue: 'Peak elevation' })}
+                                            </Typography>
+                                            <Typography variant="h6" sx={{ fontWeight: 700, lineHeight: 1.2, color: 'text.primary' }}>
+                                                {peakElevation.toFixed(1)}°
+                                            </Typography>
+                                        </Box>
+                                    )}
+                                </Stack>
+                            </Box>
+
+                            {hoveredTasks.length > 0 && (
+                                <>
+                                    <Divider />
+                                    <Stack direction="row" spacing={0.75} useFlexGap flexWrap="wrap" sx={{ px: 2, py: 1.25 }}>
+                                        {hoveredTasks.map((task, idx) => (
+                                            <Chip
+                                                key={idx}
+                                                label={
+                                                    task.type === 'decoder' ? (
+                                                        task.config?.decoder_type === 'lora' ? 'LoRa' :
+                                                        task.config?.decoder_type === 'none' ? 'No Decoder' :
+                                                        task.config?.decoder_type?.toUpperCase() || 'Decoder'
+                                                    ) :
+                                                    task.type === 'audio_recording' ? 'Audio' :
+                                                    task.type === 'transcription' ? 'Transcription' :
+                                                    'IQ'
+                                                }
+                                                size="small"
+                                                variant="outlined"
+                                                sx={{ height: 24, fontSize: '0.7rem' }}
+                                            />
+                                        ))}
+                                    </Stack>
+                                </>
+                            )}
                         </Box>
                     )}
                 </Box>

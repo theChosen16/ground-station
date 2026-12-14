@@ -30,13 +30,17 @@ export const startSatelliteSync = createAsyncThunk(
                 icon: () => <SatelliteAltIcon />,
             });
             return await new Promise((resolve, reject) => {
-                socket.emit('data_request', 'sync-satellite-data', null, (response) => {
-                    if (response.success === true) {
-                        resolve('Satellite data synchronization initiated');
-                    } else {
-                        reject(response.error);
-                    }
-                });
+                socket.emit("api.call", {
+  cmd: 'sync-satellite-data',
+  data: null
+}, response => {
+  if (response.success === true) {
+    // Preserve the task ID so the synchronization card can stop this exact run.
+    resolve(response);
+  } else {
+    reject(response.error);
+  }
+});
             });
         } catch (error) {
             return rejectWithValue(error);
@@ -50,13 +54,16 @@ export const fetchSyncState = createAsyncThunk(
     async ({socket}, {rejectWithValue}) => {
         try {
             return await new Promise((resolve, reject) => {
-                socket.emit('data_request', 'fetch-sync-state', null, (response) => {
-                    if (response.success === true) {
-                        resolve(response.data);
-                    } else {
-                        reject(response.error);
-                    }
-                });
+                socket.emit("api.call", {
+  cmd: 'fetch-sync-state',
+  data: null
+}, response => {
+  if (response.success === true) {
+    resolve(response.data);
+  } else {
+    reject(response.error);
+  }
+});
             });
         } catch (error) {
             return rejectWithValue(error);
@@ -72,6 +79,7 @@ const syncSatelliteSlice = createSlice({
         error: null,
         loading: false,
         synchronizing: false,
+        syncTaskId: null,
         syncState: {
             progress: -1,
             newly_added: 0,
@@ -98,10 +106,20 @@ const syncSatelliteSlice = createSlice({
             .addCase(startSatelliteSync.pending, (state) => {
                 state.status = 'loading';
                 state.synchronizing = true;
+                state.syncTaskId = null;
                 state.error = null;
+                // Immediately reflect a running sync in the UI, even before the first backend progress event arrives.
+                state.syncState = {
+                    ...state.syncState,
+                    status: 'inprogress',
+                    progress: 0,
+                    success: null,
+                    message: state.syncState?.message || 'Starting orbital data synchronization...',
+                };
             })
             .addCase(startSatelliteSync.fulfilled, (state, action) => {
                 state.status = 'succeeded';
+                state.syncTaskId = action.payload?.task_id || null;
             })
             .addCase(startSatelliteSync.rejected, (state, action) => {
                 state.status = 'failed';

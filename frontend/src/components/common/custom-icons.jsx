@@ -17,6 +17,8 @@
  */
 
 import { SvgIcon } from '@mui/material';
+import { useTranslation } from 'react-i18next';
+import meshtasticLogo from '../../assets/meshtastic/meshtastic.svg';
 
 /**
  * Orbit-style icon for orbital data sources.
@@ -73,6 +75,7 @@ export const CelestialSolarIcon = (props) => {
  * Custom icon displaying "VFO" with "1" underneath
  */
 export const VFO1Icon = (props) => {
+    const { t } = useTranslation('common');
     return (
         <SvgIcon {...props}>
             <text
@@ -84,7 +87,7 @@ export const VFO1Icon = (props) => {
                 fontWeight="bold"
                 fontFamily="Roboto, Arial, sans-serif"
             >
-                VFO
+                {t('custom_icons.vfo', { defaultValue: 'VFO' })}
             </text>
             <text
                 x="50%"
@@ -105,6 +108,7 @@ export const VFO1Icon = (props) => {
  * Custom icon displaying "VFO" with "2" underneath
  */
 export const VFO2Icon = (props) => {
+    const { t } = useTranslation('common');
     return (
         <SvgIcon {...props}>
             <text
@@ -116,7 +120,7 @@ export const VFO2Icon = (props) => {
                 fontWeight="bold"
                 fontFamily="Roboto, Arial, sans-serif"
             >
-                VFO
+                {t('custom_icons.vfo', { defaultValue: 'VFO' })}
             </text>
             <text
                 x="50%"
@@ -137,6 +141,7 @@ export const VFO2Icon = (props) => {
  * Custom icon displaying "VFO" with "3" underneath
  */
 export const VFO3Icon = (props) => {
+    const { t } = useTranslation('common');
     return (
         <SvgIcon {...props}>
             <text
@@ -148,7 +153,7 @@ export const VFO3Icon = (props) => {
                 fontWeight="bold"
                 fontFamily="Roboto, Arial, sans-serif"
             >
-                VFO
+                {t('custom_icons.vfo', { defaultValue: 'VFO' })}
             </text>
             <text
                 x="50%"
@@ -169,6 +174,7 @@ export const VFO3Icon = (props) => {
  * Custom icon displaying "VFO" with "4" underneath
  */
 export const VFO4Icon = (props) => {
+    const { t } = useTranslation('common');
     return (
         <SvgIcon {...props}>
             <text
@@ -180,7 +186,7 @@ export const VFO4Icon = (props) => {
                 fontWeight="bold"
                 fontFamily="Roboto, Arial, sans-serif"
             >
-                VFO
+                {t('custom_icons.vfo', { defaultValue: 'VFO' })}
             </text>
             <text
                 x="50%"
@@ -288,3 +294,19 @@ export const RotatorLinesIcon = (props) => {
         </SvgIcon>
     );
 };
+
+/** Weather balloon with a suspended radiosonde. */
+export const WeatherBalloonIcon = (props) => (
+    <SvgIcon {...props} viewBox="0 0 24 24">
+        <ellipse cx="12" cy="7" rx="5" ry="6" />
+        <path d="M12 13v6" fill="none" stroke="currentColor" strokeWidth="1.5" />
+        <rect x="10" y="19" width="4" height="4" rx="0.75" />
+    </SvgIcon>
+);
+
+/** Use the upstream community artwork without changing its colors or proportions. */
+export const MeshtasticIcon = (props) => (
+    <SvgIcon {...props} viewBox="0 0 24 24">
+        <image href={meshtasticLogo} width="24" height="24" preserveAspectRatio="xMidYMid meet" />
+    </SvgIcon>
+);

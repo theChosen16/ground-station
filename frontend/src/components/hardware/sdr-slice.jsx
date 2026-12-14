@@ -26,13 +26,16 @@ export const fetchLocalSoapySDRDevices = createAsyncThunk(
     async ({socket}, {rejectWithValue}) => {
         try {
             return await new Promise((resolve, reject) => {
-                socket.emit('data_request', 'get-local-soapy-sdr-devices', null, (res) => {
-                    if (res.success) {
-                        resolve(res.data);
-                    } else {
-                        reject(new Error('Failed to fetch local SoapySDR devices'));
-                    }
-                });
+                socket.emit("api.call", {
+  cmd: 'get-local-soapy-sdr-devices',
+  data: null
+}, res => {
+  if (res.success) {
+    resolve(res.data);
+  } else {
+    reject(new Error('Failed to fetch local SoapySDR devices'));
+  }
+});
             });
         } catch (error) {
             return rejectWithValue(error.message);
@@ -46,13 +49,16 @@ export const fetchLocalRtlSdrDevices = createAsyncThunk(
     async ({socket}, {rejectWithValue}) => {
         try {
             return await new Promise((resolve, reject) => {
-                socket.emit('data_request', 'get-local-rtl-sdr-devices', null, (res) => {
-                    if (res.success) {
-                        resolve(res.data);
-                    } else {
-                        reject(new Error('Failed to fetch local RTL-SDR devices'));
-                    }
-                });
+                socket.emit("api.call", {
+  cmd: 'get-local-rtl-sdr-devices',
+  data: null
+}, res => {
+  if (res.success) {
+    resolve(res.data);
+  } else {
+    reject(new Error('Failed to fetch local RTL-SDR devices'));
+  }
+});
             });
         } catch (error) {
             return rejectWithValue(error.message);
@@ -61,18 +67,91 @@ export const fetchLocalRtlSdrDevices = createAsyncThunk(
 );
 
 
+export const fetchLocalUhdDevices = createAsyncThunk(
+    'sdrs/fetchLocalUhdDevices',
+    async ({socket}, {rejectWithValue}) => {
+        try {
+            return await new Promise((resolve, reject) => {
+                socket.emit("api.call", {
+  cmd: 'get-local-uhd-devices',
+  data: null
+}, res => {
+  if (res.success) {
+    resolve(res.data);
+  } else {
+    reject(new Error('Failed to fetch local UHD devices'));
+  }
+});
+            });
+        } catch (error) {
+            return rejectWithValue(error.message);
+        }
+    }
+);
+
+export const fetchLocalAirspyDevices = createAsyncThunk(
+    'sdrs/fetchLocalAirspyDevices',
+    async ({socket}, {rejectWithValue}) => {
+        try {
+            return await new Promise((resolve, reject) => {
+                socket.emit("api.call", {
+  cmd: 'get-local-airspy-devices',
+  data: null
+}, res => {
+  if (res.success) {
+    resolve(res.data);
+  } else {
+    reject(new Error('Failed to fetch local Airspy devices'));
+  }
+});
+            });
+        } catch (error) {
+            return rejectWithValue(error.message);
+        }
+    }
+);
+
+
+// Include the port so separate SoapyRemote instances on one host stay distinct.
+export const getSoapyServerKey = (host, port = 55132) =>
+    JSON.stringify([String(host || '').trim().toLowerCase(), Number(port)]);
+
+export const querySoapySDRServer = createAsyncThunk(
+    'sdrs/querySoapySDRServer',
+    async ({socket, host, port}, {rejectWithValue}) => {
+        try {
+            return await new Promise((resolve, reject) => {
+                socket.timeout(15000).emit('api.call', {
+                    cmd: 'query-soapy-server',
+                    data: {host: host.trim(), port: Number(port)},
+                }, (timeoutError, response) => {
+                    if (timeoutError) reject(new Error('Server query timed out. Check the connection and retry.'));
+                    else if (!response?.success) reject(new Error(response?.error || 'Could not query the SoapySDR server.'));
+                    else resolve(response.data);
+                });
+            });
+        } catch (error) {
+            return rejectWithValue(error.message);
+        }
+    },
+    {condition: (_args, {getState}) => getState().sdrs.soapyServerQuery.status !== 'loading'}
+);
+
 export const fetchSoapySDRServers = createAsyncThunk(
     'sdrs/fetchSoapySDRServers',
     async ({socket}, {rejectWithValue}) => {
         try {
             return await new Promise((resolve, reject) => {
-                socket.emit('data_request', 'get-soapy-servers', null, (res) => {
-                    if (res.success) {
-                        resolve(res.data);
-                    } else {
-                        reject(new Error('Failed to fetch SoapySDR servers'));
-                    }
-                });
+                socket.emit("api.call", {
+  cmd: 'get-soapy-servers',
+  data: null
+}, res => {
+  if (res.success) {
+    resolve(res.data);
+  } else {
+    reject(new Error('Failed to fetch SoapySDR servers'));
+  }
+});
             });
         } catch (error) {
             return rejectWithValue(error.message);
@@ -82,25 +161,24 @@ export const fetchSoapySDRServers = createAsyncThunk(
 
 export const startSoapySDRDiscovery = createAsyncThunk(
     'sdrs/startSoapySDRDiscovery',
-    async ({ socket, mode = 'single', refresh_interval = 120 }, { rejectWithValue }) => {
+    async ({ socket }, { rejectWithValue }) => {
         try {
             return await new Promise((resolve, reject) => {
-                socket.emit(
-                    'background_task:start',
-                    {
-                        task_name: 'soapysdr_discovery',
-                        args: [],
-                        kwargs: { mode, refresh_interval },
-                        name: 'SoapySDR Discovery',
-                    },
-                    (res) => {
-                        if (res?.success) {
-                            resolve(res);
-                        } else {
-                            reject(new Error(res?.error || 'Failed to start SoapySDR discovery'));
-                        }
-                    }
-                );
+                socket.emit("api.call", {
+  cmd: "background-task.start",
+  data: {
+    task_name: 'soapysdr_discovery',
+    args: [],
+    kwargs: {},
+    name: 'SoapySDR Discovery'
+  }
+}, res => {
+  if (res?.success) {
+    resolve(res);
+  } else {
+    reject(new Error(res?.error || 'Failed to start SoapySDR discovery'));
+  }
+});
             });
         } catch (error) {
             return rejectWithValue(error.message);
@@ -114,13 +192,16 @@ export const fetchSDRs = createAsyncThunk(
     async ({ socket }, { rejectWithValue }) => {
         try {
             return await new Promise((resolve, reject) => {
-                socket.emit('data_request', 'get-sdrs', null, (res) => {
-                    if (res.success) {
-                        resolve(res.data);
-                    } else {
-                        reject(new Error('Failed to fetch SDRs'));
-                    }
-                });
+                socket.emit("api.call", {
+  cmd: 'get-sdrs',
+  data: null
+}, res => {
+  if (res.success) {
+    resolve(res.data);
+  } else {
+    reject(new Error('Failed to fetch SDRs'));
+  }
+});
             });
         } catch (error) {
             return rejectWithValue(error.message);
@@ -133,13 +214,16 @@ export const deleteSDRs = createAsyncThunk(
     async ({ socket, selectedIds }, { rejectWithValue }) => {
         try {
             return await new Promise((resolve, reject) => {
-                socket.emit('data_submission', 'delete-sdr', selectedIds, (response) => {
-                    if (response.success) {
-                        resolve(response.data);
-                    } else {
-                        reject(new Error('Failed to delete SDRs'));
-                    }
-                });
+                socket.emit("api.call", {
+  cmd: 'delete-sdr',
+  data: selectedIds
+}, response => {
+  if (response.success) {
+    resolve(response.data);
+  } else {
+    reject(new Error('Failed to delete SDRs'));
+  }
+});
             });
         } catch (error) {
             return rejectWithValue(error.message);
@@ -153,14 +237,17 @@ export const submitOrEditSDR = createAsyncThunk(
         const action = formValues.id ? 'edit-sdr' : 'submit-sdr';
         try {
             return await new Promise((resolve, reject) => {
-                socket.emit('data_submission', action, formValues, (response) => {
-                    if (response.success) {
-                        dispatch(setOpenAddDialog(false));
-                        resolve(response.data);
-                    } else {
-                        reject(new Error(`Failed to ${action === 'edit-sdr' ? 'edit' : 'add'} SDR`));
-                    }
-                });
+                socket.emit("api.call", {
+  cmd: action,
+  data: formValues
+}, response => {
+  if (response.success) {
+    dispatch(setOpenAddDialog(false));
+    resolve(response.data);
+  } else {
+    reject(new Error(`Failed to ${action === 'edit-sdr' ? 'edit' : 'add'} SDR`));
+  }
+});
             });
         } catch (error) {
             return rejectWithValue(error.message);
@@ -173,9 +260,11 @@ const defaultSDR = {
     name: '',
     host: '127.0.0.1',
     port: 1234,
-    type: 'rtlsdrusbv4',
+    type: '',
     serial: '',
     driver: '',
+    stream_protocol: 'udp',
+    antenna_labels: {},
     frequency_min: 24,
     frequency_max: 1800,
 };
@@ -194,12 +283,18 @@ const sdrsSlice = createSlice({
         loading: false,
         loadingLocalSDRs: false,
         loadingLocalRtlSDRs: false,
+        loadingLocalUhdSDRs: false,
+        loadingLocalAirspySDRs: false,
         pageSize: 10,
         formValues: defaultSDR,
         soapyServers: {},
+        manualSoapyServers: {},
+        soapyServerQuery: {endpoint: '', status: 'idle', error: null},
         selectedSdrDevice: "",
         localSoapyDevices: [],
         localRtlDevices: [],
+        localUhdDevices: [],
+        localAirspyDevices: [],
     },
     reducers: {
         setSDRs: (state, action) => {
@@ -295,6 +390,22 @@ const sdrsSlice = createSlice({
                 state.status = 'failed';
                 state.error = action.payload;
             })
+            .addCase(querySoapySDRServer.pending, (state, action) => {
+                const {host, port} = action.meta.arg;
+                state.soapyServerQuery = {
+                    endpoint: getSoapyServerKey(host, port), status: 'loading', error: null,
+                };
+            })
+            .addCase(querySoapySDRServer.fulfilled, (state, action) => {
+                const server = action.payload;
+                // Keep manually queried results separate from replaceable mDNS snapshots.
+                state.manualSoapyServers[getSoapyServerKey(server.ip, server.port)] = server;
+                state.soapyServerQuery.status = 'succeeded';
+            })
+            .addCase(querySoapySDRServer.rejected, (state, action) => {
+                state.soapyServerQuery.status = 'failed';
+                state.soapyServerQuery.error = action.payload;
+            })
             .addCase(fetchSoapySDRServers.pending, (state) => {
                 state.loading = true;
                 state.error = null;
@@ -311,16 +422,15 @@ const sdrsSlice = createSlice({
                 state.error = action.payload;
             })
             .addCase(startSoapySDRDiscovery.pending, (state) => {
-                state.loading = true;
+                // The dialog tracks scan startup/running state separately so a
+                // confirmed stop can unlock it before a delayed start reply.
                 state.error = null;
                 state.status = 'loading';
             })
             .addCase(startSoapySDRDiscovery.fulfilled, (state) => {
-                state.loading = false;
                 state.status = 'succeeded';
             })
             .addCase(startSoapySDRDiscovery.rejected, (state, action) => {
-                state.loading = false;
                 state.status = 'failed';
                 state.error = action.payload;
             })
@@ -351,6 +461,36 @@ const sdrsSlice = createSlice({
             })
             .addCase(fetchLocalRtlSdrDevices.rejected, (state, action) => {
                 state.loadingLocalRtlSDRs = false;
+                state.status = 'failed';
+                state.error = action.payload;
+            })
+            .addCase(fetchLocalUhdDevices.pending, (state) => {
+                state.loadingLocalUhdSDRs = true;
+                state.error = null;
+                state.status = 'loading';
+            })
+            .addCase(fetchLocalUhdDevices.fulfilled, (state, action) => {
+                state.loadingLocalUhdSDRs = false;
+                state.status = 'succeeded';
+                state.localUhdDevices = action.payload;
+            })
+            .addCase(fetchLocalUhdDevices.rejected, (state, action) => {
+                state.loadingLocalUhdSDRs = false;
+                state.status = 'failed';
+                state.error = action.payload;
+            })
+            .addCase(fetchLocalAirspyDevices.pending, (state) => {
+                state.loadingLocalAirspySDRs = true;
+                state.error = null;
+                state.status = 'loading';
+            })
+            .addCase(fetchLocalAirspyDevices.fulfilled, (state, action) => {
+                state.loadingLocalAirspySDRs = false;
+                state.status = 'succeeded';
+                state.localAirspyDevices = action.payload;
+            })
+            .addCase(fetchLocalAirspyDevices.rejected, (state, action) => {
+                state.loadingLocalAirspySDRs = false;
                 state.status = 'failed';
                 state.error = action.payload;
             });

@@ -17,19 +17,17 @@
  *
  */
 
+import { fetchContinuousObservations } from '../components/scheduler/continuous-observations-slice.js';
 import { store } from '../components/common/store.jsx';
-import { fetchVersionInfo } from "../components/dashboard/version-slice.jsx";
-import { fetchPreferences } from '../components/settings/preferences-slice.jsx';
+import { fetchPreferences, fetchSystemPreferences } from '../components/settings/preferences-slice.jsx';
 import { fetchLocationForUserId } from '../components/settings/location-slice.jsx';
 import { fetchRigs } from '../components/hardware/rig-slice.jsx';
-import { fetchRotators } from '../components/hardware/rotaror-slice.jsx';
-import { fetchCameras } from '../components/hardware/camera-slice.jsx';
+import { fetchRotators } from '../components/hardware/rotator-slice.jsx';
 import { fetchSDRs } from '../components/hardware/sdr-slice.jsx';
-import { fetchOrbitalSources } from '../components/satellites/sources-slice.jsx';
 import { fetchSatelliteGroups } from '../components/satellites/groups-slice.jsx';
 import { getTrackingStateFromBackend, getTargetMapSettings } from '../components/target/target-slice.jsx';
 import { fetchTrackerInstances } from '../components/target/tracker-instances-slice.jsx';
-import { getOverviewMapSettings } from '../components/overview/overview-slice.jsx';
+import { getEarthViewMapSettings } from '../components/earthview/earthview-slice.jsx';
 import { fetchScheduledObservations, fetchMonitoredSatellites } from '../components/scheduler/scheduler-slice.jsx';
 import {
     setInitialDataLoading,
@@ -48,8 +46,8 @@ export async function initializeAppData(socket) {
             run: () => store.dispatch(fetchPreferences({ socket })),
         },
         {
-            name: 'version',
-            run: () => store.dispatch(fetchVersionInfo()),
+            name: 'system_preferences',
+            run: () => store.dispatch(fetchSystemPreferences({ socket })),
         },
         {
             name: 'location',
@@ -70,9 +68,7 @@ export async function initializeAppData(socket) {
         },
         { name: 'rigs', run: () => store.dispatch(fetchRigs({ socket })) },
         { name: 'rotators', run: () => store.dispatch(fetchRotators({ socket })) },
-        { name: 'cameras', run: () => store.dispatch(fetchCameras({ socket })) },
         { name: 'sdrs', run: () => store.dispatch(fetchSDRs({ socket })) },
-        { name: 'orbital_sources', run: () => store.dispatch(fetchOrbitalSources({ socket })) },
         { name: 'satellite_groups', run: () => store.dispatch(fetchSatelliteGroups({ socket })) },
         {
             name: 'tracker_instances',
@@ -90,9 +86,10 @@ export async function initializeAppData(socket) {
                 );
             },
         },
-        { name: 'overview_map', run: () => store.dispatch(getOverviewMapSettings({ socket })) },
+        { name: 'earth_view_map', run: () => store.dispatch(getEarthViewMapSettings({ socket })) },
         { name: 'target_map', run: () => store.dispatch(getTargetMapSettings({ socket })) },
         { name: 'scheduled_observations', run: () => store.dispatch(fetchScheduledObservations({ socket })) },
+        { name: 'continuous_observations', run: () => store.dispatch(fetchContinuousObservations({ socket })) },
         { name: 'monitored_satellites', run: () => store.dispatch(fetchMonitoredSatellites({ socket })) },
     ];
 

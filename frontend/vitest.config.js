@@ -7,6 +7,10 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'jsdom',
+    // MUI integration tests need headroom for DOM queries during CI coverage runs.
+    testTimeout: 15000,
+    // Limit concurrent DOM suites to keep CI coverage runs within resource limits.
+    maxWorkers: 2,
     setupFiles: './src/test/setup.js',
     css: true,
     exclude: [

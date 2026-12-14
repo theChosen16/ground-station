@@ -1,15 +1,22 @@
 # flake8: noqa
 # pylint: skip-file
-# type: ignore
+# mypy: ignore-errors
+# Native bindings are untyped; keep exports visible when checking this file directly.
 
 import logging
 import time
+from contextlib import contextmanager
 from typing import Any, Dict
 
 import numpy as np
 import psutil
 
+from common.errors import format_device_error
 from common.iqsamples import require_complex64
+from hardware.receiver import read_uhd_receiver
+from hardware.soapybandwidth import apply_bandwidth, read_bandwidth
+from hardware.uhdsettings import UhdBandwidth, apply_uhd_sources
+from workers.configuration import ConfigurationInbox, report_configuration_failure
 
 # Configure logging for the worker process
 logger = logging.getLogger("uhd-worker")
@@ -61,6 +68,8 @@ def uhd_worker_process(
     sdr_id = None
     client_id = None
     streamer = None
+    config = {}
+    stage = "reading initial configuration"
 
     logger.info(f"UHD worker process started for SDR {sdr_id} for client {client_id}")
 
@@ -101,32 +110,45 @@ def uhd_worker_process(
             logger.info(f"Looking for device with serial: {serial_number}")
 
             # Discover all USRP devices (no type filter)
+            stage = "discovering devices"
             discovered_devices = uhd.find("")
             logger.info(f"Found {len(discovered_devices)} USRP device(s)")
 
             # Find the device matching the serial
+            stage = "selecting device"
             device_args = None
+            discovered_serials = []
             for dev in discovered_devices:
                 dev_string = dev.to_string()
                 logger.info(f"Discovered: {dev_string}")
 
-                # Parse to check serial
-                if f"serial={serial_number}" in dev_string:
+                # Compare the whole serial so a shorter prefix cannot select another USRP.
+                parts = [part.strip() for part in dev_string.split(",")]
+                device_serials = [
+                    part.split("=", 1)[1] for part in parts if part.startswith("serial=")
+                ]
+                discovered_serials.extend(device_serials)
+                if str(serial_number) in device_serials:
                     # Use the discovery string but remove the serial key to avoid lookup failure
                     # Keep other identifiers like type, name, product, addr (for network devices)
-                    parts = dev_string.split(",")
                     filtered_parts = [p for p in parts if not p.startswith("serial=")]
                     device_args = ",".join(filtered_parts)
                     logger.info(f"Matched device, using args: {device_args}")
                     break
 
             if not device_args:
-                raise Exception(f"Device with serial {serial_number} not found")
+                available = ", ".join(discovered_serials) if discovered_serials else "none reported"
+                raise LookupError(
+                    f"No matching USRP among {len(discovered_devices)} discovered device(s); "
+                    f"available serials: {available}"
+                )
         else:
             device_args = ""
             logger.info(f"No serial specified, will connect to first available device")
 
         # Create UHD device
+        stage = "opening device"
+        device_args = with_receive_buffer(device_args)
         UHD = uhd.usrp.MultiUSRP(device_args)
 
         # Get device info
@@ -134,7 +156,10 @@ def uhd_worker_process(
         logger.info(f"Connected to UHD: {device_info}")
 
         # Configure the device
+        stage = "configuring receiver"
         channel = config.get("channel", 0)
+        sdr_settings = config.get("sdr_settings") or {}
+        source_errors = apply_uhd_sources(UHD, sdr_settings)
         antenna = config.get("antenna", "RX2")
 
         # Set antenna
@@ -154,26 +179,52 @@ def uhd_worker_process(
         # UHD may also apply DSP shift; downstream must still anchor on logical center.
         logical_center_freq = corrected_center_freq
 
-        def _set_uhd_rx_freq(desired_center_hz: float, offset_hz: float) -> float:
+        def _set_uhd_rx_freq(desired_center_hz: float, offset_hz: float) -> None:
             """
             Tune UHD to hardware RF center with converter offset applied.
             This intentionally avoids DSP recentering to match Soapy/RTL behavior:
             changing offset moves received spectrum unless center/VFO is also adjusted.
 
-            Returns:
-                float: Frequency reported by UHD after tuning.
+            The frequency is read back by the caller: once this returns the device
+            has retuned, and that must be tracked even if the readback then fails.
             """
             UHD.set_rx_freq(uhd.types.TuneRequest(desired_center_hz + offset_hz), channel)
-            return UHD.get_rx_freq(channel)
 
         UHD.set_rx_rate(sample_rate, channel)
+        # Rate changes are detected against the requested rate: the rate UHD reports
+        # can differ slightly from the request, which would make every configuration
+        # update look like a rate change.
+        requested_rate = sample_rate
 
         # Apply center/offset tuning
-        actual_freq = _set_uhd_rx_freq(corrected_center_freq, offset_freq)
+        _set_uhd_rx_freq(corrected_center_freq, offset_freq)
+        actual_freq = UHD.get_rx_freq(channel)
         if offset_freq != 0.0:
             logger.info(f"Applied offset frequency: {offset_freq} Hz")
 
         UHD.set_rx_gain(gain, channel)
+
+        bandwidth_receiver = UhdBandwidth(UHD)
+        default_bandwidth = read_bandwidth(bandwidth_receiver, 0, channel)
+        bandwidth_selection = (sdr_settings.get("uhd") or {}).get("bandwidth")
+
+        def update_bandwidth(selection):
+            status = apply_bandwidth(
+                bandwidth_receiver,
+                0,
+                channel,
+                actual_rate,
+                selection,
+                "uhd",
+                logger,
+                default_bandwidth,
+            )
+            data_queue.put({"type": "bandwidth", "sdr_id": sdr_id, "status": status})
+
+        def report_receiver():
+            status = read_uhd_receiver(UHD, channel, logger)
+            status["configuration_errors"] = source_errors.copy()
+            data_queue.put({"type": "receiver", "sdr_id": sdr_id, "status": status})
 
         # Enable automatic DC offset correction to mitigate center spike
         UHD.set_rx_dc_offset(True, channel)
@@ -186,6 +237,8 @@ def uhd_worker_process(
         actual_rate = UHD.get_rx_rate(channel)
         actual_freq = UHD.get_rx_freq(channel)
         actual_gain = UHD.get_rx_gain(channel)
+        update_bandwidth(bandwidth_selection)
+        report_receiver()
 
         if ppm_error:
             logger.info(f"Applied frequency correction: {ppm_error} ppm")
@@ -197,6 +250,7 @@ def uhd_worker_process(
         )
 
         # Setup streaming with smaller buffer sizes to prevent overflow
+        stage = "setting up RX stream"
         stream_args = uhd.usrp.StreamArgs("fc32", "sc16")
         stream_args.channels = [channel]
         # Set smaller buffer sizes to reduce latency and prevent overflow
@@ -206,14 +260,72 @@ def uhd_worker_process(
         # Calculate the number of samples based on sample rate
         num_samples = calculate_samples_per_scan(actual_rate, fft_size)
 
-        # Create receive buffer for smaller reads to build fixed-size chunks
-        read_size = min(num_samples, 8192)
-        recv_buffer = np.zeros((1, read_size), dtype=np.complex64)
+        # Whether RX is running, and how many restarts in a row have failed.
+        stream_state = {"running": False, "restart_failures": 0}
 
-        # Start streaming
-        stream_cmd = uhd.types.StreamCMD(uhd.types.StreamMode.start_cont)
-        stream_cmd.stream_now = True
-        streamer.issue_stream_cmd(stream_cmd)
+        # Where the next sample is expected on the device clock, in samples, and
+        # whether an overflow was reported since the last good read. Together they
+        # give the number of samples an overflow dropped.
+        device_clock = {"expected": None, "overflowed": False}
+
+        def device_sample_position(metadata, rate):
+            """Device-clock position of a read's first sample, or None without a timestamp."""
+            if not getattr(metadata, "has_time_spec", False):
+                return None
+            time_spec = metadata.time_spec
+            return time_spec.get_full_secs() * rate + time_spec.get_frac_secs() * rate
+
+        def start_stream():
+            command = uhd.types.StreamCMD(uhd.types.StreamMode.start_cont)
+            command.stream_now = True
+            streamer.issue_stream_cmd(command)
+            stream_state["running"] = True
+            stream_state["restart_failures"] = 0
+
+        def restart_stream():
+            """Start RX again; False if the device refused, which the read loop retries."""
+            try:
+                start_stream()
+            except Exception as e:
+                stream_state["restart_failures"] += 1
+                logger.warning(
+                    "Restarting the UHD RX stream failed (attempt %d of %d): %s",
+                    stream_state["restart_failures"],
+                    MAX_STREAM_RESTART_ATTEMPTS,
+                    e,
+                )
+                return False
+            return True
+
+        @contextmanager
+        def paused_stream():
+            """Stop RX around a device change, to flush buffers, and always resume it.
+
+            The restart must not depend on the change succeeding: a setter that
+            raised used to leave the stream stopped, and every read timed out.
+            A restart that fails is not raised here, so it cannot hide the
+            setter's own error; the read loop sees the stopped stream and retries.
+            """
+            streamer.issue_stream_cmd(uhd.types.StreamCMD(uhd.types.StreamMode.stop_cont))
+            stream_state["running"] = False
+            try:
+                yield
+            finally:
+                # A deliberate pause is not an overflow: forget the expected position.
+                device_clock["expected"] = None
+                device_clock["overflowed"] = False
+                restart_stream()
+
+        # Revision of an applied configuration whose acknowledgement is held back
+        # until RX is running again.
+        unacknowledged_revision = None
+
+        def acknowledge_config(revision):
+            nonlocal unacknowledged_revision
+            data_queue.put({"type": "config-applied", "config_revision": revision})
+            unacknowledged_revision = None
+
+        start_stream()
 
         # if we reached here, we can set the UI to streaming
         data_queue.put(
@@ -224,6 +336,7 @@ def uhd_worker_process(
                 "timestamp": time.time(),
             }
         )
+        stage = "streaming samples"
 
         # Performance monitoring stats
         stats: Dict[str, Any] = {
@@ -231,6 +344,8 @@ def uhd_worker_process(
             "iq_chunks_out": 0,
             "read_errors": 0,
             "queue_drops": 0,
+            "overflows": 0,
+            "lost_samples": 0,
             "last_activity": None,
             "errors": 0,
             "cpu_percent": 0.0,
@@ -240,11 +355,36 @@ def uhd_worker_process(
         last_stats_send = time.time()
         stats_send_interval = 1.0
         usb_overflow_reported = False
+        stream_chunk_id = 0
+        stream_sample_index = 0
+        # Overflows are summarised in one log line per interval, not one line each.
+        last_overflow_log = time.time()
+        overflows_logged = 0
+        # Samples lost just before the first sample of the chunk now being read.
+        lost_before_chunk = 0
+        # An overflow happened before the chunk now being read, whatever its size.
+        gap_before_chunk = False
 
         # CPU and memory monitoring
         process = psutil.Process()
         last_cpu_check = time.time()
         cpu_check_interval = 0.5
+
+        inbox = ConfigurationInbox(config_queue)
+        # Finished chunk messages, queued just before the next read starts.
+        pending_deliveries = []
+
+        def deliver_pending():
+            for target_queue, message in pending_deliveries:
+                try:
+                    if not target_queue.full():
+                        target_queue.put_nowait(message)
+                        stats["iq_chunks_out"] += 1
+                    else:
+                        stats["queue_drops"] += 1
+                except Exception:
+                    stats["queue_drops"] += 1
+            pending_deliveries.clear()
 
         # Main processing loop
         while not stop_event.is_set():
@@ -276,48 +416,75 @@ def uhd_worker_process(
                 )
                 last_stats_send = current_time
             # Check for new configuration without blocking
+            new_config = old_config
             try:
-                if not config_queue.empty():
-                    new_config = config_queue.get_nowait()
+                update = inbox.get()
+                if update is not None and update.get("type") == "get_center_freq":
+                    update["response_queue"].put({"center_freq": logical_center_freq})
+                    update = None
+                if update is not None:
+                    new_config = {**old_config, **update}
+                    # old_config follows each accepted tune below, so the checks that
+                    # run after the tunes compare against this copy of what was in
+                    # force before the update.
+                    previous_config = old_config
+                    next_settings = new_config.get("sdr_settings") or {}
+                    sources_changed = any(
+                        (next_settings.get("uhd") or {}).get(key)
+                        != (sdr_settings.get("uhd") or {}).get(key)
+                        for key in ("clockSource", "timeSource")
+                    )
+                    next_bandwidth = (next_settings.get("uhd") or {}).get("bandwidth")
+                    bandwidth_changed = (
+                        sources_changed
+                        or any(
+                            old_config.get(key) != new_config.get(key)
+                            for key in ("sample_rate", "antenna")
+                        )
+                        or next_bandwidth != bandwidth_selection
+                    )
 
-                    if "sample_rate" in new_config:
-                        if actual_rate != new_config["sample_rate"]:
-                            # Stop streaming before changing sample rate - fix stream mode
-                            stream_cmd = uhd.types.StreamCMD(uhd.types.StreamMode.stop_cont)
-                            streamer.issue_stream_cmd(stream_cmd)
-
+                    if sources_changed:
+                        # Reference changes can reset the clock/rate. Pause RX,
+                        # restore the requested tuning, then resume the stream.
+                        with paused_stream():
+                            source_errors = apply_uhd_sources(UHD, next_settings, sdr_settings)
                             UHD.set_rx_rate(new_config["sample_rate"], channel)
                             actual_rate = UHD.get_rx_rate(channel)
-
-                            # Calculate a new number of samples
                             num_samples = calculate_samples_per_scan(actual_rate, fft_size)
-                            read_size = min(num_samples, 8192)
-                            recv_buffer = np.zeros((1, read_size), dtype=np.complex64)
+                            # Leave failed readback or sizing retryable here as well.
+                            requested_rate = new_config["sample_rate"]
+                            _set_uhd_rx_freq(corrected_center_freq, offset_freq)
+                            actual_freq = UHD.get_rx_freq(channel)
 
-                            # Restart streaming
-                            stream_cmd = uhd.types.StreamCMD(uhd.types.StreamMode.start_cont)
-                            stream_cmd.stream_now = True
-                            streamer.issue_stream_cmd(stream_cmd)
+                    if "sample_rate" in new_config:
+                        if requested_rate != new_config["sample_rate"]:
+                            # The stream is stopped while the sample rate changes.
+                            with paused_stream():
+                                UHD.set_rx_rate(new_config["sample_rate"], channel)
+                                actual_rate = UHD.get_rx_rate(channel)
+                                num_samples = calculate_samples_per_scan(actual_rate, fft_size)
+                                # Failed readback or sizing must remain retryable. Commit
+                                # before restarting RX, which can fail independently.
+                                requested_rate = new_config["sample_rate"]
 
                             logger.info(f"Updated sample rate: {actual_rate}")
 
                     if "center_freq" in new_config:
                         if center_freq != new_config["center_freq"]:
-                            # Stop streaming to flush buffers
-                            stream_cmd = uhd.types.StreamCMD(uhd.types.StreamMode.stop_cont)
-                            streamer.issue_stream_cmd(stream_cmd)
-
-                            # Update center frequency
-                            center_freq = new_config["center_freq"]
-                            corrected_center_freq = center_freq * (1 + ppm_error * 1e-6)
-                            logical_center_freq = corrected_center_freq
-
-                            actual_freq = _set_uhd_rx_freq(corrected_center_freq, offset_freq)
-
-                            # Restart streaming
-                            stream_cmd = uhd.types.StreamCMD(uhd.types.StreamMode.start_cont)
-                            stream_cmd.stream_now = True
-                            streamer.issue_stream_cmd(stream_cmd)
+                            # The tracked values change only once the device accepted
+                            # the tune, so a failed request is retried when sent again.
+                            # They change before the readback: if that fails, the device
+                            # is on the new frequency all the same.
+                            requested_center = new_config["center_freq"]
+                            requested_corrected = requested_center * (1 + ppm_error * 1e-6)
+                            with paused_stream():
+                                _set_uhd_rx_freq(requested_corrected, offset_freq)
+                                center_freq = requested_center
+                                corrected_center_freq = requested_corrected
+                                logical_center_freq = corrected_center_freq
+                                old_config = {**old_config, "center_freq": requested_center}
+                                actual_freq = UHD.get_rx_freq(channel)
 
                             logger.info(
                                 f"Updated center frequency: logical={logical_center_freq}, rf={actual_freq}"
@@ -325,41 +492,28 @@ def uhd_worker_process(
 
                     if "offset_freq" in new_config:
                         if offset_freq != new_config["offset_freq"]:
-                            # Stop streaming to flush buffers
-                            stream_cmd = uhd.types.StreamCMD(uhd.types.StreamMode.stop_cont)
-                            streamer.issue_stream_cmd(stream_cmd)
-
-                            # Update offset frequency
-                            offset_freq = new_config["offset_freq"]
-
-                            actual_freq = _set_uhd_rx_freq(corrected_center_freq, offset_freq)
+                            requested_offset = new_config["offset_freq"]
+                            with paused_stream():
+                                _set_uhd_rx_freq(corrected_center_freq, requested_offset)
+                                offset_freq = requested_offset
+                                old_config = {**old_config, "offset_freq": requested_offset}
+                                actual_freq = UHD.get_rx_freq(channel)
                             if offset_freq != 0.0:
                                 logger.info(f"Updated offset frequency: {offset_freq}")
                             else:
                                 logger.info("Disabled offset frequency")
 
-                            # Restart streaming
-                            stream_cmd = uhd.types.StreamCMD(uhd.types.StreamMode.start_cont)
-                            stream_cmd.stream_now = True
-                            streamer.issue_stream_cmd(stream_cmd)
-
                     if "ppm_error" in new_config:
                         new_ppm_error = float(new_config["ppm_error"] or 0)
                         if ppm_error != new_ppm_error:
-                            # Stop streaming to flush buffers
-                            stream_cmd = uhd.types.StreamCMD(uhd.types.StreamMode.stop_cont)
-                            streamer.issue_stream_cmd(stream_cmd)
-
-                            ppm_error = new_ppm_error
-                            corrected_center_freq = center_freq * (1 + ppm_error * 1e-6)
-                            logical_center_freq = corrected_center_freq
-
-                            actual_freq = _set_uhd_rx_freq(corrected_center_freq, offset_freq)
-
-                            # Restart streaming
-                            stream_cmd = uhd.types.StreamCMD(uhd.types.StreamMode.start_cont)
-                            stream_cmd.stream_now = True
-                            streamer.issue_stream_cmd(stream_cmd)
+                            requested_corrected = center_freq * (1 + new_ppm_error * 1e-6)
+                            with paused_stream():
+                                _set_uhd_rx_freq(requested_corrected, offset_freq)
+                                ppm_error = new_ppm_error
+                                corrected_center_freq = requested_corrected
+                                logical_center_freq = corrected_center_freq
+                                old_config = {**old_config, "ppm_error": new_config["ppm_error"]}
+                                actual_freq = UHD.get_rx_freq(channel)
 
                             logger.info(f"Updated frequency correction: {ppm_error} ppm")
 
@@ -377,8 +531,6 @@ def uhd_worker_process(
                             num_samples = calculate_samples_per_scan(actual_rate, fft_size)
 
                             # Create receive buffer
-                            read_size = min(num_samples, 8192)
-                            recv_buffer = np.zeros((1, read_size), dtype=np.complex64)
 
                             logger.info(f"Updated FFT size: {fft_size}")
 
@@ -414,33 +566,108 @@ def uhd_worker_process(
                             UHD.set_rx_antenna(new_config["antenna"], channel)
                             logger.info(f"Updated antenna: {new_config['antenna']}")
 
+                    if bandwidth_changed:
+                        selection = next_bandwidth
+                        if selection is None and bandwidth_selection is not None:
+                            selection = "driver"
+                        update_bandwidth(selection)
+                        bandwidth_selection = next_bandwidth
+                    if any(
+                        previous_config.get(key) != new_config.get(key)
+                        for key in (
+                            "gain",
+                            "sample_rate",
+                            "center_freq",
+                            "offset_freq",
+                            "ppm_error",
+                            "antenna",
+                            "sdr_settings",
+                        )
+                    ):
+                        report_receiver()
+                    sdr_settings = next_settings
                     old_config = new_config
+                    # Acceptance is broadcast by the parent; this acknowledges
+                    # hardware completion so decoders restart against settled IQ.
+                    # With RX still stopped there is no IQ to restart against, so
+                    # the acknowledgement waits for the stream to come back.
+                    applied_revision = new_config.get("config_revision", 0)
+                    if stream_state["running"]:
+                        acknowledge_config(applied_revision)
+                    else:
+                        unacknowledged_revision = applied_revision
 
             except Exception as e:
                 error_msg = f"Error processing configuration: {str(e)}"
                 logger.error(error_msg)
                 logger.exception(e)
 
-                # Send error back to the main process
-                if data_queue:
+                # A failed tune must reconcile the UI with measured hardware,
+                # but only if this request is still the latest one in the parent.
+                measured_status = read_uhd_receiver(UHD, channel, logger)
+                report_configuration_failure(
+                    data_queue,
+                    new_config,
+                    measured_status,
+                    error_msg,
+                    offset=offset_freq,
+                    correction=1 + ppm_error * 1e-6,
+                )
+                # Nothing to roll back: center, offset and correction are only
+                # updated after the device accepted them. A readback that failed
+                # after an accepted tune left the RF label behind, so take it
+                # from the measurement just made.
+                if measured_status.get("frequency_hz") is not None:
+                    actual_freq = measured_status["frequency_hz"]
+
+            if not stream_state["running"]:
+                # A restart after a device change failed. Reading a stopped stream
+                # only times out, so retry first and give up with a clear error.
+                if stream_state["restart_failures"] >= MAX_STREAM_RESTART_ATTEMPTS:
+                    restart_msg = (
+                        "UHD RX stream could not be restarted after "
+                        f"{MAX_STREAM_RESTART_ATTEMPTS} attempts. Streaming has been stopped."
+                    )
+                    logger.error(restart_msg)
                     data_queue.put(
                         {
                             "type": "error",
                             "client_id": client_id,
-                            "message": error_msg,
+                            "message": restart_msg,
                             "timestamp": time.time(),
                         }
                     )
+                    stop_event.set()
+                    break
+                if not restart_stream():
+                    time.sleep(0.1)
+                    continue
+                if unacknowledged_revision is not None:
+                    # RX is back: the held configuration is now really in effect.
+                    acknowledge_config(unacknowledged_revision)
 
             try:
-                # Accumulate samples until we have a full chunk
-                samples_buffer = np.zeros(num_samples, dtype=np.complex64)
+                # Receive straight into this chunk's own array. recv() releases the
+                # GIL and keeps draining the device until the array is full; short
+                # reads left the transport unserviced whenever this thread waited
+                # for the GIL, which overflowed it at high sample rates.
+                samples_buffer = np.zeros((1, num_samples), dtype=np.complex64)
                 buffer_position = 0
+                # Set when an overflow ends this chunk early. Every chunk is then
+                # continuous: a loss always sits between two chunks, never inside one.
+                chunk_cut = False
+
+                # Queue the previous chunk only now, as the last step before recv().
+                # The queue feeder threads hold the GIL while they serialize it, so
+                # that work must overlap the next read and not delay its start.
+                deliver_pending()
 
                 while buffer_position < num_samples and not stop_event.is_set():
                     metadata = uhd.types.RXMetadata()
                     try:
-                        num_rx_samples = streamer.recv(recv_buffer, metadata, 0.05)
+                        num_rx_samples = streamer.recv(
+                            samples_buffer[:, buffer_position:], metadata, 0.05
+                        )
                     except RuntimeError as e:
                         error_text = str(e)
                         if "LIBUSB_TRANSFER_OVERFLOW" in error_text:
@@ -465,102 +692,124 @@ def uhd_worker_process(
 
                     if metadata.error_code != uhd.types.RXMetadataErrorCode.none:
                         stats["read_errors"] += 1
+                        stats["last_read_error"] = (
+                            f"UHD receiver: {metadata.strerror()} (code {metadata.error_code})"
+                        )
                         if metadata.error_code == uhd.types.RXMetadataErrorCode.overflow:
-                            logger.warning("Receiver overflow - skipping frame")
+                            stats["overflows"] += 1
+                            device_clock["overflowed"] = True
+                            if buffer_position > 0:
+                                # Deliver what was read before the loss as its own chunk.
+                                chunk_cut = True
+                                break
                             continue
                         logger.warning(f"Receiver error: {metadata.strerror()} - skipping frame")
                         buffer_position = 0
                         break
 
-                    if num_rx_samples < 256:
+                    if num_rx_samples <= 0:
                         continue
+                    stats.pop("last_read_error", None)
 
-                    samples_remaining = num_samples - buffer_position
-                    samples_to_add = min(num_rx_samples, samples_remaining)
-
-                    samples_buffer[buffer_position : buffer_position + samples_to_add] = (
-                        recv_buffer[0][:samples_to_add]
+                    # Measure what an overflow dropped from the device timestamps.
+                    position = device_sample_position(metadata, actual_rate)
+                    if device_clock["overflowed"]:
+                        # Nothing of this chunk is stored yet, or the cut would have
+                        # ended it: the loss sits just before its first sample.
+                        lost = 0
+                        if position is not None and device_clock["expected"] is not None:
+                            lost = max(0, int(round(position - device_clock["expected"])))
+                        stats["lost_samples"] += lost
+                        lost_before_chunk += lost
+                        gap_before_chunk = True
+                        device_clock["overflowed"] = False
+                    device_clock["expected"] = (
+                        position + num_rx_samples if position is not None else None
                     )
-                    buffer_position += samples_to_add
 
-                    stats["samples_read"] += samples_to_add
+                    # The samples are already in place; a short read just advances.
+                    buffer_position += num_rx_samples
+
+                    stats["samples_read"] += num_rx_samples
                     stats["last_activity"] = time.time()
 
-                if buffer_position < num_samples:
+                now = time.time()
+                if now - last_overflow_log >= OVERFLOW_LOG_INTERVAL:
+                    if stats["overflows"] > overflows_logged:
+                        logger.warning(
+                            f"Receiver overflows: {stats['overflows'] - overflows_logged} in the "
+                            f"last {OVERFLOW_LOG_INTERVAL:.0f} s, {stats['overflows']} in total, "
+                            f"{stats['lost_samples']} samples lost in total"
+                        )
+                        overflows_logged = stats["overflows"]
+                    last_overflow_log = now
+
+                if buffer_position < num_samples and not chunk_cut:
+                    # Nothing is delivered; a measured loss stays with the next chunk.
                     logger.warning(
                         f"Not enough samples accumulated: {buffer_position}/{num_samples}"
                     )
                     time.sleep(0.005)
                     continue
 
-                samples = samples_buffer[:buffer_position]
+                samples = samples_buffer[0, :buffer_position]
                 samples = require_complex64(samples, source="uhd-worker")
+                chunk_sample_count = len(samples)
+                chunk_id = stream_chunk_id
+                # A loss before this chunk moves its start, so consumers see the jump.
+                chunk_lost_before, lost_before_chunk = lost_before_chunk, 0
+                chunk_follows_gap, gap_before_chunk = gap_before_chunk, False
+                chunk_start_sample = stream_sample_index + chunk_lost_before
+                stream_chunk_id += 1
+                stream_sample_index = chunk_start_sample + chunk_sample_count
 
                 # Stream IQ data to consumers (FFT processor, demodulators, etc.)
                 # Broadcast to both queues so FFT and demodulation can work independently
                 if has_iq_consumers:
-                    try:
-                        # Prepare IQ message with metadata
-                        timestamp = time.time()
-
-                        # Broadcast to FFT queue (for waterfall display)
-                        if iq_queue_fft is not None:
-                            try:
-                                if not iq_queue_fft.full():
-                                    iq_message = {
-                                        "samples": samples.copy(),
-                                        # `center_freq` is intentionally logical (not RF/LO).
-                                        # Demod/decoder translation should use this invariant field.
-                                        "center_freq": logical_center_freq,
-                                        "logical_center_freq_hz": logical_center_freq,
-                                        "rf_center_freq_hz": actual_freq,
-                                        "dsp_shift_hz": 0.0,
-                                        "offset_freq_hz": offset_freq,
-                                        "sample_rate": actual_rate,
-                                        "timestamp": timestamp,
-                                        "config": {
-                                            "fft_size": fft_size,
-                                            "fft_window": fft_window,
-                                            "fft_averaging": fft_averaging,
-                                            "fft_overlap_percent": fft_overlap_percent,
-                                            "fft_overlap_depth": fft_overlap_depth,
-                                        },
-                                    }
-                                    iq_queue_fft.put_nowait(iq_message)
-                                    stats["iq_chunks_out"] += 1
-                                else:
-                                    stats["queue_drops"] += 1
-                            except Exception as e:
-                                stats["queue_drops"] += 1
-
-                        # Broadcast to demodulation queue
-                        if iq_queue_demod is not None:
-                            try:
-                                if not iq_queue_demod.full():
-                                    # Make a copy for demod queue
-                                    demod_message = {
-                                        "samples": samples.copy(),
-                                        "center_freq": logical_center_freq,
-                                        "logical_center_freq_hz": logical_center_freq,
-                                        "rf_center_freq_hz": actual_freq,
-                                        "dsp_shift_hz": 0.0,
-                                        "offset_freq_hz": offset_freq,
-                                        "sample_rate": actual_rate,
-                                        "timestamp": timestamp,
-                                    }
-                                    iq_queue_demod.put_nowait(demod_message)
-                                    stats["iq_chunks_out"] += 1
-                                else:
-                                    stats["queue_drops"] += 1
-                            except Exception as e:
-                                stats["queue_drops"] += 1
-
-                    except Exception as e:
-                        logger.debug(f"Could not queue IQ data: {str(e)}")
+                    timestamp = time.time()
+                    # Both messages share one array: it is never written again, and
+                    # each queue serializes it on its own.
+                    demod_message = {
+                        "samples": samples,
+                        # `center_freq` is intentionally logical (not RF/LO).
+                        # Demod/decoder translation should use this invariant field.
+                        "center_freq": logical_center_freq,
+                        "logical_center_freq_hz": logical_center_freq,
+                        "rf_center_freq_hz": actual_freq,
+                        "dsp_shift_hz": 0.0,
+                        "offset_freq_hz": offset_freq,
+                        "sample_rate": actual_rate,
+                        "timestamp": timestamp,
+                        "stream_chunk_id": chunk_id,
+                        "stream_start_sample": chunk_start_sample,
+                        "stream_sample_count": chunk_sample_count,
+                    }
+                    if chunk_follows_gap:
+                        # Samples are missing just before this chunk. The count is 0
+                        # when the device gave no timestamps to measure the loss with.
+                        demod_message["stream_discontinuity"] = True
+                        demod_message["stream_lost_samples"] = chunk_lost_before
+                    if iq_queue_fft is not None:
+                        # The FFT queue (waterfall display) also carries the FFT settings.
+                        iq_message = {
+                            **demod_message,
+                            "config": {
+                                "fft_size": fft_size,
+                                "fft_window": fft_window,
+                                "fft_averaging": fft_averaging,
+                                "fft_overlap_percent": fft_overlap_percent,
+                                "fft_overlap_depth": fft_overlap_depth,
+                            },
+                        }
+                        pending_deliveries.append((iq_queue_fft, iq_message))
+                    if iq_queue_demod is not None:
+                        pending_deliveries.append((iq_queue_demod, demod_message))
 
             except Exception as e:
-                logger.error(f"Error processing SDR data: {str(e)}")
-                logger.exception(e)
+                error_msg = format_device_error(
+                    "UHD", "receiving samples", e, serial=config.get("serial_number")
+                )
+                logger.exception(error_msg)
                 stats["errors"] += 1
 
                 # Send error back to the main process
@@ -568,7 +817,7 @@ def uhd_worker_process(
                     {
                         "type": "error",
                         "client_id": client_id,
-                        "message": str(e),
+                        "message": error_msg,
                         "timestamp": time.time(),
                     }
                 )
@@ -576,10 +825,12 @@ def uhd_worker_process(
                 # Short pause before retrying
                 time.sleep(0.1)  # Reduced from 1 second
 
+        # The last finished chunk has no following read to trigger its delivery.
+        deliver_pending()
+
     except Exception as e:
-        error_msg = f"Error in UHD worker process: {str(e)}"
-        logger.error(error_msg)
-        logger.exception(e)
+        error_msg = format_device_error("UHD", stage, e, serial=config.get("serial_number"))
+        logger.exception(error_msg)
 
         # Send error back to the main process
         data_queue.put(
@@ -592,19 +843,19 @@ def uhd_worker_process(
         )
 
     finally:
-        # Sleep for 1 second to allow the main process to read the data queue messages
-        time.sleep(1)
-
-        # Clean up resources
+        # Stop the stream first: nothing reads it any more, and a device left
+        # streaming through the pause below only overflows.
         logger.info(f"Cleaning up resources for SDR {sdr_id}...")
         if streamer:
             try:
-                # Stop streaming - fix stream mode consistency
                 stream_cmd = uhd.types.StreamCMD(uhd.types.StreamMode.stop_cont)
                 streamer.issue_stream_cmd(stream_cmd)
                 logger.info("UHD streaming stopped")
             except Exception as e:
                 logger.error(f"Error stopping UHD streaming: {str(e)}")
+
+        # Sleep for 1 second to allow the main process to read the data queue messages
+        time.sleep(1)
 
         # Send termination signal
         data_queue.put(
@@ -617,6 +868,30 @@ def uhd_worker_process(
         )
 
         logger.info("UHD worker process terminated")
+
+
+# Seconds between the log lines that summarise receiver overflows.
+OVERFLOW_LOG_INTERVAL = 10.0
+
+# Restarts of the RX stream that may fail in a row before the worker gives up.
+MAX_STREAM_RESTART_ATTEMPTS = 3
+
+# Receive buffer of the USB transport, in frames. The driver's default of 16
+# overflowed on a B210 at 10 MS/s; 128 did not.
+UHD_NUM_RECV_FRAMES = 128
+
+
+def with_receive_buffer(device_args):
+    """Add the receive buffer size to the arguments the device is opened with.
+
+    The B200 driver sizes its transport when the device is opened and reads
+    num_recv_frames from these arguments; as a stream argument it has no effect.
+    A value that is already present is kept.
+    """
+    parts = [part.strip() for part in (device_args or "").split(",") if part.strip()]
+    if any(part.split("=", 1)[0].strip() == "num_recv_frames" for part in parts):
+        return ",".join(parts)
+    return ",".join([*parts, f"num_recv_frames={UHD_NUM_RECV_FRAMES}"])
 
 
 # Target blocks per second for constant rate streaming

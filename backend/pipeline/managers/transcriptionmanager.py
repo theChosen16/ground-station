@@ -17,10 +17,13 @@ import asyncio
 import logging
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, cast
 
 from audio.deepgramtranscriptionworker import DeepgramTranscriptionWorker
 from audio.geminitranscriptionworker import GeminiTranscriptionWorker
+from audio.parakeettranscriptionworker import ParakeetTranscriptionWorker
+from audio.transcriptionworker import TranscriptionWorker
+from common.arguments import arguments
 from common.audio_queue_config import get_audio_queue_config
 from handlers.entities.filebrowser import emit_file_browser_state
 
@@ -102,6 +105,8 @@ class TranscriptionManager:
         provider: str = "gemini",
         satellite: Optional[Dict[str, Any]] = None,
         transmitter: Optional[Dict[str, Any]] = None,
+        output_dir: Optional[str] = None,
+        translation_backend: str = "google",
     ):
         """
         Start a transcription worker for a specific VFO.
@@ -112,7 +117,8 @@ class TranscriptionManager:
             vfo_number: VFO number (1-4)
             language: Source language code (e.g., "en", "es", "auto")
             translate_to: Target language code for translation (e.g., "en", "none")
-            provider: Transcription provider ("gemini", "deepgram")
+            translation_backend: Text translation service for Deepgram and Parakeet
+            provider: Transcription provider ("gemini", "deepgram", "parakeet")
             satellite: Satellite information dict (optional)
             transmitter: Transmitter information dict (optional)
 
@@ -123,7 +129,7 @@ class TranscriptionManager:
             self.logger.warning(f"No SDR process found for device {sdr_id}")
             return False
 
-        # Get API key for the selected provider
+        # Parakeet needs an operator-configured endpoint rather than an API key.
         if provider == "gemini":
             api_key = self.gemini_api_key
             if not api_key:
@@ -134,8 +140,32 @@ class TranscriptionManager:
             if not api_key:
                 self.logger.warning("No Deepgram API key configured, cannot start transcription")
                 return False
+        elif provider == "parakeet":
+            if not str(arguments.parakeet_url or "").strip():
+                self.logger.warning("No Parakeet URL configured, cannot start transcription")
+                return False
+            api_key = None
         else:
             self.logger.error(f"Unknown transcription provider: {provider}")
+            return False
+
+        if translation_backend not in {"none", "google", "libretranslate"}:
+            self.logger.error("Unknown translation backend: %s", translation_backend)
+            return False
+        # Gemini handles its own text translation and ignores this separate choice.
+        if provider == "gemini":
+            translation_backend = "google"
+        elif translation_backend == "none":
+            translate_to = "none"
+        if (
+            provider in {"deepgram", "parakeet"}
+            and translate_to != "none"
+            and translation_backend == "libretranslate"
+            and not str(arguments.libretranslate_url or "").strip()
+        ):
+            self.logger.warning("No LibreTranslate URL configured, cannot start translation")
+            # A live Google worker must not continue after a local selection fails.
+            self.stop_transcription(sdr_id, session_id, vfo_number)
             return False
 
         process_info = self.processes[sdr_id]
@@ -186,8 +216,20 @@ class TranscriptionManager:
                 )
                 return False
 
-            # If a start happened within last 1000ms, debounce
-            if now_ms - last_ts < 1000:
+            existing_entry = consumer_storage.get(vfo_number)
+            settings_changed_for_live_worker = bool(
+                existing_entry
+                and existing_entry["instance"].is_alive()
+                and (
+                    existing_entry.get("language") != language
+                    or existing_entry.get("translate_to") != translate_to
+                    or existing_entry.get("provider") != provider
+                    or existing_entry.get("translation_backend", "google") != translation_backend
+                )
+            )
+
+            # Only debounce duplicate starts; a changed selection must take effect.
+            if now_ms - last_ts < 1000 and not settings_changed_for_live_worker:
                 self.logger.info(
                     f"Transcription start requested too soon after last start for {session_id} VFO {vfo_number}, debouncing"
                 )
@@ -206,6 +248,7 @@ class TranscriptionManager:
                             existing.get("language") != language
                             or existing.get("translate_to") != translate_to
                             or existing.get("provider") != provider
+                            or existing.get("translation_backend", "google") != translation_backend
                         )
                         if settings_changed:
                             self.logger.info(
@@ -240,32 +283,57 @@ class TranscriptionManager:
 
                 # Create the appropriate worker based on provider
                 try:
+                    transcription_worker: TranscriptionWorker
                     if provider == "gemini":
                         transcription_worker = GeminiTranscriptionWorker(
                             transcription_queue=transcription_queue,
                             sio=self.sio,
                             loop=self.event_loop,
-                            api_key=api_key,
+                            # Checked at the top of this method.
+                            api_key=cast(str, api_key),
                             session_id=session_id,
                             vfo_number=vfo_number,
                             language=language,
                             translate_to=translate_to,
                             satellite=satellite,
                             transmitter=transmitter,
+                            output_dir=output_dir,
                         )
                     elif provider == "deepgram":
                         transcription_worker = DeepgramTranscriptionWorker(
                             transcription_queue=transcription_queue,
                             sio=self.sio,
                             loop=self.event_loop,
-                            api_key=api_key,
+                            # Checked at the top of this method.
+                            api_key=cast(str, api_key),
                             session_id=session_id,
                             vfo_number=vfo_number,
                             language=language,
                             translate_to=translate_to,
                             google_translate_api_key=self.google_translate_api_key,
+                            translation_backend=translation_backend,
+                            libretranslate_url=arguments.libretranslate_url or "",
                             satellite=satellite,
                             transmitter=transmitter,
+                            output_dir=output_dir,
+                        )
+                    elif provider == "parakeet":
+                        # Snapshot the hot setting so an active worker keeps one endpoint.
+                        transcription_worker = ParakeetTranscriptionWorker(
+                            transcription_queue=transcription_queue,
+                            sio=self.sio,
+                            loop=self.event_loop,
+                            session_id=session_id,
+                            vfo_number=vfo_number,
+                            service_url=arguments.parakeet_url,
+                            language=language,
+                            translate_to=translate_to,
+                            google_translate_api_key=self.google_translate_api_key,
+                            translation_backend=translation_backend,
+                            libretranslate_url=arguments.libretranslate_url or "",
+                            satellite=satellite,
+                            transmitter=transmitter,
+                            output_dir=output_dir,
                         )
                     else:
                         raise ValueError(f"Unknown provider: {provider}")
@@ -279,6 +347,7 @@ class TranscriptionManager:
                         "audio_broadcaster": audio_broadcaster,
                         "language": language,
                         "translate_to": translate_to,
+                        "translation_backend": translation_backend,
                         "provider": provider,
                         "satellite": satellite,
                         "transmitter": transmitter,

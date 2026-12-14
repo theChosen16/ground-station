@@ -14,6 +14,7 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import asyncio
+import hashlib
 import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -21,9 +22,78 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set
 
 import requests
+from sgp4.alpha5 import from_alpha5
 from sqlalchemy import delete, select
 
 from db.models import Groups, SatelliteGroupType, SatelliteOrbits, Satellites, Transmitters
+
+TRANSMITTER_ID_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+TRANSMITTER_ID_ALPHABET_SET = set(TRANSMITTER_ID_ALPHABET)
+TRANSMITTER_ID_BASE = len(TRANSMITTER_ID_ALPHABET)
+TRANSMITTER_ID_LENGTH = 22
+
+
+def orbit_fingerprint(orbit: Optional[SatelliteOrbits]) -> Optional[str]:
+    """Compare canonical elements without putting large OMM payloads in sync events."""
+    if orbit is None:
+        return None
+    epoch = orbit.epoch
+    if isinstance(epoch, datetime):
+        if epoch.tzinfo is None:
+            epoch = epoch.replace(tzinfo=timezone.utc)
+        epoch = epoch.astimezone(timezone.utc).isoformat()
+    content = {
+        "model_kind": orbit.model_kind,
+        "epoch": epoch,
+        "tle1": orbit.tle1,
+        "tle2": orbit.tle2,
+        "omm_payload": orbit.omm_payload,
+    }
+    encoded = json.dumps(content, sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def uuid_to_short_transmitter_id(value: uuid.UUID | str) -> str:
+    """Encode a UUID as a SatNOGS-style 22-char transmitter id."""
+    uid = value if isinstance(value, uuid.UUID) else uuid.UUID(str(value).strip())
+    number = uid.int
+    encoded = []
+
+    while number:
+        number, remainder = divmod(number, TRANSMITTER_ID_BASE)
+        encoded.append(TRANSMITTER_ID_ALPHABET[remainder])
+
+    if not encoded:
+        encoded.append(TRANSMITTER_ID_ALPHABET[0])
+
+    return "".join(reversed(encoded)).rjust(
+        TRANSMITTER_ID_LENGTH,
+        TRANSMITTER_ID_ALPHABET[0],
+    )
+
+
+def normalize_external_transmitter_id(value: Any) -> Optional[str]:
+    """
+    Normalize external transmitter ids to the internal SatNOGS-style id scheme.
+
+    - Keep existing SatNOGS-style ids unchanged.
+    - Convert UUID strings to SatNOGS-style ids.
+    - Preserve unknown non-empty formats as-is for compatibility.
+    """
+    if value is None:
+        return None
+
+    text = str(value).strip()
+    if not text:
+        return None
+
+    if len(text) == TRANSMITTER_ID_LENGTH and set(text).issubset(TRANSMITTER_ID_ALPHABET_SET):
+        return text
+
+    try:
+        return uuid_to_short_transmitter_id(text)
+    except (ValueError, TypeError, AttributeError):
+        return text
 
 
 def create_initial_sync_state():
@@ -155,13 +225,20 @@ def resolve_sync_source_urls(config_value: Any, default_url: str) -> List[str]:
 
 def parse_norad_id_from_line1(line1: str) -> int:
     """
-    Parses the NORAD ID from the TLE's first line.
+    Parses the NORAD ID from the TLE's first line, including Alpha-5 IDs.
     Assumes the NORAD ID is located at indices 2..6 in the string.
 
     :param line1: TLE line1 string (e.g. '1 25544U 98067A   23109.65481637 ...').
     :return: The integer NORAD ID extracted from line1.
     """
     norad_str = line1[2:7].strip()
+    # Alpha-5 keeps six-digit catalog numbers in the TLE's five-character field.
+    if (
+        len(norad_str) == 5
+        and norad_str[0] in "ABCDEFGHJKLMNPQRSTUVWXYZ"
+        and norad_str[1:].isdigit()
+    ):
+        return int(from_alpha5(norad_str))
     return int(norad_str)
 
 
@@ -195,10 +272,8 @@ def get_norad_id_from_tle(tle: str) -> int:
 
     # According to the TLE format, NORAD ID is within columns 3 to 7 (1-indexed)
     # For Python (0-indexed), this translates to positions [2:7].
-    norad_id_str = tle_line[2:7].strip()
-
     try:
-        return int(norad_id_str)
+        return parse_norad_id_from_line1(tle_line)
     except ValueError as e:
         raise ValueError("Failed to convert the extracted NORAD ID to an integer.") from e
 
@@ -304,7 +379,17 @@ async def query_existing_data(dbsession, logger):
                 "operator": row.operator,
                 "countries": row.countries,
                 "is_frequency_violator": row.is_frequency_violator,
+                "orbit": None,
             }
+
+        # Snapshot the canonical row before sync mutates it in this session.
+        orbit_result = await dbsession.execute(
+            select(SatelliteOrbits).where(SatelliteOrbits.central_body == "earth")
+        )
+        for orbit in orbit_result.scalars().all():
+            existing = existing_satellites.get(orbit.satellite_norad_id)
+            if existing is not None:
+                existing["orbit"] = orbit_fingerprint(orbit)
 
         # Query existing transmitters
         transmitter_result = await dbsession.execute(select(Transmitters))
@@ -318,6 +403,7 @@ async def query_existing_data(dbsession, logger):
                 "downlink_low": row.downlink_low,
                 "downlink_high": row.downlink_high,
                 "mode": row.mode,
+                "lora_config": row.lora_config,
                 "status": row.status,
                 "frequency_violation": row.frequency_violation,
                 "source": row.source,
@@ -341,7 +427,7 @@ async def query_existing_data(dbsession, logger):
 
 def create_satellite_from_tle_data(sat, norad_id):
     """
-    Create a Satellites object from TLE data.
+    Create a satellite compatibility row from normalized orbit source data.
 
     Args:
         sat (dict): Satellite TLE data
@@ -358,8 +444,10 @@ def create_satellite_from_tle_data(sat, norad_id):
         alternative_name=None,
         image=None,
         sat_id=None,
-        tle1=sat["line1"],
-        tle2=sat["line2"],
+        # OMM is stored in satellite_orbits.  These columns remain an optional
+        # cache for integrations that still consume TLE.
+        tle1=sat.get("line1"),
+        tle2=sat.get("line2"),
         status=None,
         decayed=None,
         launched=None,
@@ -373,7 +461,11 @@ def create_satellite_from_tle_data(sat, norad_id):
     )
 
 
-def create_satellite_orbit_from_source_data(sat: Dict[str, Any], norad_id: int) -> SatelliteOrbits:
+def create_satellite_orbit_from_source_data(
+    sat: Dict[str, Any],
+    norad_id: int,
+    existing_orbit: Optional[SatelliteOrbits] = None,
+) -> SatelliteOrbits:
     """
     Create or update canonical orbit row from normalized source record.
 
@@ -415,20 +507,55 @@ def create_satellite_orbit_from_source_data(sat: Dict[str, Any], norad_id: int) 
     if model_kind != "omm":
         omm_payload = None
 
+    fetched_at = sat.get("fetched_at")
+    if isinstance(fetched_at, str):
+        fetched_at = parse_date(fetched_at)
+    elif not isinstance(fetched_at, datetime):
+        fetched_at = datetime.now(timezone.utc)
+
     tle1 = sat.get("line1")
     tle2 = sat.get("line2")
-    return SatelliteOrbits(
-        satellite_norad_id=norad_id,
-        central_body=central_body,
-        model_kind=model_kind,
-        epoch=orbit_epoch,
-        tle1=tle1,
-        tle2=tle2,
-        omm_payload=omm_payload,
-        source_id=source_uuid,
-        source_object_id=sat.get("source_object_id") or str(norad_id),
-        source_updated_at=source_updated_at,
+    new_content = (model_kind, orbit_epoch, tle1, tle2, omm_payload)
+
+    if existing_orbit is None:
+        return SatelliteOrbits(
+            satellite_norad_id=norad_id,
+            central_body=central_body,
+            model_kind=model_kind,
+            epoch=orbit_epoch,
+            tle1=tle1,
+            tle2=tle2,
+            omm_payload=omm_payload,
+            source_id=source_uuid,
+            source_object_id=sat.get("source_object_id") or str(norad_id),
+            source_updated_at=source_updated_at,
+            fetched_at=fetched_at,
+            first_seen_at=fetched_at,
+            changed_at=fetched_at,
+            added=fetched_at,
+            updated=fetched_at,
+        )
+
+    old_content = (
+        existing_orbit.model_kind,
+        existing_orbit.epoch,
+        existing_orbit.tle1,
+        existing_orbit.tle2,
+        existing_orbit.omm_payload,
     )
+    existing_orbit.model_kind = model_kind
+    existing_orbit.epoch = orbit_epoch
+    existing_orbit.tle1 = tle1
+    existing_orbit.tle2 = tle2
+    existing_orbit.omm_payload = omm_payload
+    existing_orbit.source_id = source_uuid
+    existing_orbit.source_object_id = sat.get("source_object_id") or str(norad_id)
+    existing_orbit.source_updated_at = source_updated_at
+    existing_orbit.fetched_at = fetched_at
+    existing_orbit.updated = fetched_at
+    if old_content != new_content:
+        existing_orbit.changed_at = fetched_at
+    return existing_orbit
 
 
 def update_satellite_with_satnogs_data(satellite, satnogs_sat_info):
@@ -529,17 +656,23 @@ def detect_satellite_modifications(
     return False
 
 
-def create_transmitter_from_satnogs_data(transmitter_info):
+def create_transmitter_from_metadata_data(transmitter_info):
     """
-    Create a Transmitters object from SATNOGS transmitter data.
+    Create a Transmitters object from normalized transmitter metadata.
 
     Args:
-        transmitter_info (dict): SATNOGS transmitter information
+        transmitter_info (dict): Source-tagged transmitter information
 
     Returns:
         tuple: (Transmitters object, comparison data dict)
     """
-    transmitter_uuid = transmitter_info.get("uuid", None)
+    source_transmitter_id = transmitter_info.get("source_transmitter_id") or transmitter_info.get(
+        "uuid"
+    )
+    if source_transmitter_id is not None:
+        source_transmitter_id = str(source_transmitter_id).strip() or None
+    transmitter_uuid = normalize_external_transmitter_id(transmitter_info.get("uuid"))
+    source = transmitter_info.get("source") or "satnogs"
 
     transmitter_data_for_comparison = {
         "description": transmitter_info.get("description", None),
@@ -548,9 +681,10 @@ def create_transmitter_from_satnogs_data(transmitter_info):
         "downlink_low": transmitter_info.get("downlink_low", None),
         "downlink_high": transmitter_info.get("downlink_high", None),
         "mode": transmitter_info.get("mode", None),
+        "lora_config": transmitter_info.get("lora_config", None),
         "status": transmitter_info.get("status", None),
         "frequency_violation": transmitter_info.get("frequency_violation", None),
-        "source": "satnogs",
+        "source": source,
     }
 
     transmitter = Transmitters(
@@ -565,6 +699,7 @@ def create_transmitter_from_satnogs_data(transmitter_info):
         downlink_high=transmitter_info.get("downlink_high", None),
         downlink_drift=transmitter_info.get("downlink_drift", None),
         mode=transmitter_info.get("mode", None),
+        lora_config=transmitter_info.get("lora_config", None),
         mode_id=transmitter_info.get("mode_id", None),
         uplink_mode=transmitter_info.get("uplink_mode", None),
         invert=transmitter_info.get("invert", None),
@@ -575,7 +710,8 @@ def create_transmitter_from_satnogs_data(transmitter_info):
         status=transmitter_info.get("status", None),
         citation=transmitter_info.get("citation", None),
         service=transmitter_info.get("service", None),
-        source="satnogs",
+        source=source,
+        source_transmitter_id=source_transmitter_id,
         iaru_coordination=transmitter_info.get("iaru_coordination", None),
         iaru_coordination_url=transmitter_info.get("iaru_coordination_url", None),
         itu_notification=transmitter_info.get("itu_notification", None),
@@ -928,6 +1064,12 @@ async def detect_and_remove_satellites(
                         }
                     )
 
+                    # SQLite connections may not enforce ON DELETE CASCADE.
+                    # Keep all orbit cleanup in the caller's removal transaction.
+                    await session.execute(
+                        delete(SatelliteOrbits).filter_by(satellite_norad_id=norad_id)
+                    )
+
                     # Remove the satellite
                     satellite_delete_result = await session.execute(
                         delete(Satellites).filter_by(norad_id=norad_id)
@@ -946,7 +1088,7 @@ async def detect_and_remove_satellites(
 
 
 async def update_satellite_group_with_removal_detection(
-    session, tle_source_identifier, satellite_ids, group_name, logger
+    session, tle_source_identifier, satellite_ids, group_name, logger, show_on_earth_view=True
 ):
     """
     Update or create a satellite group and detect removed satellites.
@@ -957,6 +1099,7 @@ async def update_satellite_group_with_removal_detection(
         satellite_ids: List of current satellite NORAD IDs
         group_name: Name for the satellite group
         logger: logger object for logging messages
+        show_on_earth_view: Whether the group may appear in Earth view's recent shortcuts
 
     Returns:
         Dict with removed satellite details including names
@@ -975,7 +1118,10 @@ async def update_satellite_group_with_removal_detection(
 
     if existing_group:
         # Update the existing group
+        # Keep system-group display name aligned with the current orbital source name.
+        existing_group.name = group_name
         existing_group.satellite_ids = normalize_satellite_ids(satellite_ids)
+        existing_group.show_on_earth_view = show_on_earth_view
         existing_group.updated = datetime.now(timezone.utc)
         logger.info(f"Updated satellite group '{group_name}' with {len(satellite_ids)} satellites")
     else:
@@ -985,6 +1131,7 @@ async def update_satellite_group_with_removal_detection(
             identifier=tle_source_identifier,
             type=SatelliteGroupType.SYSTEM,
             satellite_ids=normalize_satellite_ids(satellite_ids),
+            show_on_earth_view=show_on_earth_view,
             added=datetime.now(timezone.utc),
             updated=datetime.now(timezone.utc),
         )

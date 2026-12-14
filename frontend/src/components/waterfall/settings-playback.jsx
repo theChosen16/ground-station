@@ -17,7 +17,7 @@
  *
  */
 
-import React, { useEffect, useState, useMemo } from 'react';
+import React, { useCallback, useEffect, useState, useMemo } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import {
     Accordion,
@@ -51,12 +51,21 @@ import StopIcon from '@mui/icons-material/Stop';
 import InfoIcon from '@mui/icons-material/Info';
 import { useTranslation } from 'react-i18next';
 import { useSocket } from '../common/socket.jsx';
-import { fetchFiles, setPage } from '../filebrowser/filebrowser-slice.jsx';
+import { fetchPlaybackRecordings, setPage } from '../filebrowser/filebrowser-slice.jsx';
 import { fetchSDRs } from '../hardware/sdr-slice.jsx';
 import RecordingDialog from '../filebrowser/recording-dialog.jsx';
-import { store } from '../common/store.jsx';
 
 const PLAYBACK_COUNTDOWN_UPDATE_MS = 250;
+
+// Only these notifications can change the playback inventory. In particular,
+// list-recordings is the response to this component's own request and must not
+// initiate another request.
+const PLAYBACK_RECORDING_REFRESH_ACTIONS = new Set([
+    'recording-stopped',
+    'delete-recording',
+    'delete-observation-bundle',
+    'delete-batch',
+]);
 
 function formatBytes(bytes) {
     if (bytes === 0) return '0 Bytes';
@@ -113,12 +122,11 @@ const PlaybackAccordion = ({
     const { socket } = useSocket();
 
     const {
-        files,
-        filesLoading,
-        filesError,
+        playbackRecordings: files,
+        playbackRecordingsLoading: filesLoading,
+        playbackRecordingsError: filesError,
         page,
         pageSize,
-        total,
     } = useSelector((state) => state.filebrowser);
 
     // Local state for sort options
@@ -130,6 +138,10 @@ const PlaybackAccordion = ({
 
     // Track playback countdown from ref
     const [playbackCountdown, setPlaybackCountdown] = useState(0);
+
+    const getPlaybackFilesRequest = useCallback(() => {
+        return { socket };
+    }, [socket]);
 
     useEffect(() => {
         if (!expanded || !isStreaming || !playbackRemainingSecondsRef) {
@@ -145,22 +157,15 @@ const PlaybackAccordion = ({
 
         updateCountdown();
 
-        let rafId = 0;
-        let lastTs = 0;
-        const tick = (ts) => {
-            if (document.hidden) {
-                rafId = requestAnimationFrame(tick);
-                return;
-            }
-            if (ts - lastTs >= PLAYBACK_COUNTDOWN_UPDATE_MS) {
-                lastTs = ts;
+        // The countdown is intentionally refreshed at this interval, so it
+        // does not need a requestAnimationFrame callback on every display frame.
+        const intervalId = setInterval(() => {
+            if (!document.hidden) {
                 updateCountdown();
             }
-            rafId = requestAnimationFrame(tick);
-        };
-        rafId = requestAnimationFrame(tick);
+        }, PLAYBACK_COUNTDOWN_UPDATE_MS);
 
-        return () => cancelAnimationFrame(rafId);
+        return () => clearInterval(intervalId);
     }, [expanded, isStreaming, playbackRemainingSecondsRef]);
 
     // Filter, sort, and paginate recordings in the frontend
@@ -210,32 +215,18 @@ const PlaybackAccordion = ({
             // Refresh SDRs to ensure SigMF Playback SDR is available
             dispatch(fetchSDRs({ socket }));
 
-            // Fetch files with current global filters to avoid corrupting file browser state
-            const currentFilters = store.getState().filebrowser.filters;
-            dispatch(fetchFiles({
-                socket,
-                showRecordings: currentFilters.showRecordings,
-                showSnapshots: currentFilters.showSnapshots,
-            }));
+            dispatch(fetchPlaybackRecordings(getPlaybackFilesRequest()));
         }
-    }, [socket, dispatch, expanded]);
+    }, [socket, dispatch, expanded, getPlaybackFilesRequest]);
 
     // Listen for file browser updates and refresh the recordings list
     useEffect(() => {
         if (!socket) return;
 
         const handleFileBrowserState = (state) => {
-            // Only refresh on specific actions to avoid infinite loops
-            // Don't refresh on 'list-files' action as that's the response to our fetch
-            const action = state?.action;
-            if (action && action !== 'list-files') {
-                // Refresh files when recording starts/stops/deleted to show changes immediately
-                const currentFilters = store.getState().filebrowser.filters;
-                dispatch(fetchFiles({
-                    socket,
-                    showRecordings: currentFilters.showRecordings,
-                    showSnapshots: currentFilters.showSnapshots,
-                }));
+            if (PLAYBACK_RECORDING_REFRESH_ACTIONS.has(state?.action)) {
+                // Keep the playback inventory current after recording mutations.
+                dispatch(fetchPlaybackRecordings(getPlaybackFilesRequest()));
             }
         };
 
@@ -244,17 +235,11 @@ const PlaybackAccordion = ({
         return () => {
             socket.off('file_browser_state', handleFileBrowserState);
         };
-    }, [socket, dispatch]);
+    }, [socket, dispatch, getPlaybackFilesRequest]);
 
     const handleRefresh = () => {
         if (socket) {
-            // Refresh with current global filters to avoid corrupting file browser state
-            const currentFilters = store.getState().filebrowser.filters;
-            dispatch(fetchFiles({
-                socket,
-                showRecordings: currentFilters.showRecordings,
-                showSnapshots: currentFilters.showSnapshots,
-            }));
+            dispatch(fetchPlaybackRecordings(getPlaybackFilesRequest()));
         }
     };
 
@@ -519,6 +504,7 @@ const PlaybackAccordion = ({
                 open={detailsOpen}
                 onClose={() => setDetailsOpen(false)}
                 recording={selectedPlaybackRecording}
+                socket={socket}
             />
         </Accordion>
     );

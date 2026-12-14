@@ -18,176 +18,34 @@
  */
 
 import PublicIcon from '@mui/icons-material/Public';
-import GpsFixedIcon from '@mui/icons-material/GpsFixed';
+import MapIcon from '@mui/icons-material/Map';
+import CalendarMonthIcon from '@mui/icons-material/CalendarMonth';
 import EngineeringIcon from '@mui/icons-material/Engineering';
-import AddHomeIcon from '@mui/icons-material/AddHome';
-import {SatelliteIcon, Satellite03Icon} from "hugeicons-react";
-import RadioIcon from '@mui/icons-material/Radio';
+import {Satellite03Icon, Saturn01Icon} from "hugeicons-react";
 import InfoIcon from '@mui/icons-material/Info';
-import MicrowaveIcon from '@mui/icons-material/Microwave';
 import GroupWorkIcon from '@mui/icons-material/GroupWork';
 import WavesIcon from '@mui/icons-material/Waves';
-import VideocamIcon from '@mui/icons-material/Videocam';
 import FolderIcon from '@mui/icons-material/Folder';
-import SettingsIcon from '@mui/icons-material/Settings';
+import SettingsApplicationsIcon from '@mui/icons-material/SettingsApplications';
 import i18n from '../i18n/config.js';
 import { CelestialSolarIcon, TleIcon } from '../components/common/custom-icons.jsx';
-import { Box, CircularProgress } from '@mui/material';
+import StatusOverlay from '../components/common/status-overlay.jsx';
+import { Box } from '@mui/material';
 import SyncIcon from '@mui/icons-material/Sync';
-import PlayArrowIcon from '@mui/icons-material/PlayArrow';
-import FiberNewIcon from '@mui/icons-material/FiberNew';
-import NotificationsActiveIcon from '@mui/icons-material/NotificationsActive';
-import FiberManualRecordIcon from '@mui/icons-material/FiberManualRecord';
-import EventNoteIcon from '@mui/icons-material/EventNote';
 import { useSelector } from 'react-redux';
 import { useLocation } from 'react-router-dom';
+import { TrackingIconWithStatus, TrackingStatusTooltip } from './tracking-navigation.jsx';
+import { SchedulerIconWithStatus, SchedulerStatusTooltip } from './scheduler-navigation.jsx';
+import { MAINTENANCE_PAGES, MAINTENANCE_PATH, SYSTEM_SETTINGS_PAGES } from './system-navigation.jsx';
 
-// Helper component to wrap icons with overlay indicators
-const IconWithOverlay = ({ children, showOverlay = false, overlayType = 'spinner', showLeftOverlay = false, leftOverlayType = null }) => {
-    return (
-        <Box sx={{ position: 'relative', display: 'inline-flex' }}>
-            {children}
-            {/* Left overlay (e.g., recording indicator) */}
-            {showLeftOverlay && leftOverlayType && (
-                <Box
-                    sx={{
-                        position: 'absolute',
-                        top: -4,
-                        left: -4,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                    }}
-                >
-                    {leftOverlayType === 'recording' && (
-                        <Box
-                            sx={{
-                                backgroundColor: 'rgba(244, 67, 54, 0.3) !important',
-                                borderRadius: '50%',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                padding: '3px',
-                            }}
-                        >
-                            <FiberManualRecordIcon
-                                sx={{
-                                    fontSize: 10,
-                                    color: '#F44336 !important',
-                                    fill: '#F44336 !important',
-                                    animation: 'pulse 1.5s ease-in-out infinite',
-                                    '@keyframes pulse': {
-                                        '0%, 100%': { opacity: 1 },
-                                        '50%': { opacity: 0.4 },
-                                    }
-                                }}
-                            />
-                        </Box>
-                    )}
-                </Box>
-            )}
-            {/* Right overlay (e.g., streaming, sync indicators) */}
-            {showOverlay && (
-                <Box
-                    sx={{
-                        position: 'absolute',
-                        top: -4,
-                        right: -4,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                    }}
-                >
-                    {overlayType === 'spinner' ? (
-                        <Box
-                            sx={{
-                                backgroundColor: 'rgba(33, 150, 243, 0.3) !important',
-                                borderRadius: '50%',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                padding: '2px',
-                            }}
-                        >
-                            <CircularProgress
-                                size={12}
-                                thickness={6}
-                                sx={{
-                                    color: '#2196F3 !important',
-                                    '& .MuiCircularProgress-circle': {
-                                        stroke: '#2196F3 !important',
-                                    }
-                                }}
-                            />
-                        </Box>
-                    ) : overlayType === 'sync' ? (
-                        <Box
-                            sx={{
-                                backgroundColor: 'rgba(255, 152, 0, 0.3) !important',
-                                borderRadius: '50%',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                padding: '2px',
-                            }}
-                        >
-                            <SyncIcon
-                                sx={{
-                                    fontSize: 12,
-                                    color: '#FF9800 !important',
-                                    fill: '#FF9800 !important',
-                                    animation: 'spin 1s linear infinite',
-                                    '@keyframes spin': {
-                                        '0%': { transform: 'rotate(0deg)' },
-                                        '100%': { transform: 'rotate(360deg)' },
-                                    }
-                                }}
-                            />
-                        </Box>
-                    ) : overlayType === 'play' ? (
-                        <Box
-                            sx={{
-                                backgroundColor: 'rgba(76, 175, 80, 0.3) !important',
-                                borderRadius: '50%',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                padding: '2px',
-                            }}
-                        >
-                            <PlayArrowIcon
-                                sx={{
-                                    fontSize: 12,
-                                    color: '#4CAF50 !important',
-                                    fill: '#4CAF50 !important',
-                                }}
-                            />
-                        </Box>
-                    ) : overlayType === 'new' ? (
-                        <Box
-                            sx={{
-                                backgroundColor: 'rgba(244, 67, 54, 0.3) !important',
-                                borderRadius: '50%',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                padding: '3px',
-                            }}
-                        >
-                            <FiberManualRecordIcon
-                                sx={{
-                                    fontSize: 10,
-                                    color: '#F44336 !important',
-                                    fill: '#F44336 !important',
-                                }}
-                            />
-                        </Box>
-                    ) : null}
-                </Box>
-            )}
-        </Box>
-    );
-};
+// Navigation keeps its base icon; overlays carry the shared operational language.
+const IconWithOverlay = ({children, showOverlay = false, overlayType = 'spinner', showLeftOverlay = false, leftOverlayType = null}) => (
+    <Box sx={{position: 'relative', display: 'inline-flex'}}>
+        {children}
+        {showLeftOverlay && <StatusOverlay type={leftOverlayType} side="left" />}
+        {showOverlay && <StatusOverlay type={overlayType} />}
+    </Box>
+);
 
 // Wrapper component for WavesIcon that reads Redux state
 const WaterfallIconWithStatus = () => {
@@ -206,13 +64,84 @@ const WaterfallIconWithStatus = () => {
     );
 };
 
-// Wrapper component for orbital sources icon that reads Redux state
-const OrbitalSourcesIconWithStatus = () => {
+// Wrapper component for the satellite data icon that reads orbital sync state.
+const SatelliteDataIconWithStatus = () => {
     const isSynchronizing = useSelector((state) => state.syncSatellite?.synchronizing);
+    const syncState = useSelector((state) => state.syncSatellite?.syncState);
+    const normalizedStatus = String(syncState?.status || '').toLowerCase();
+    const hasSyncErrors = Array.isArray(syncState?.errors) && syncState.errors.length > 0;
+    // Show a persistent red LED when the latest completed sync reported errors.
+    const hasCompletedWithErrors = normalizedStatus === 'complete' && hasSyncErrors && !isSynchronizing;
+    const showOverlay = isSynchronizing || hasCompletedWithErrors;
+    const overlayType = isSynchronizing ? 'sync' : 'error';
 
     return (
-        <IconWithOverlay showOverlay={isSynchronizing} overlayType="sync">
-            <TleIcon />
+        <IconWithOverlay showOverlay={showOverlay} overlayType={overlayType}>
+            <Satellite03Icon />
+        </IconWithOverlay>
+    );
+};
+
+// Wrapper component for celestial icon that reads Redux state
+const CelestialIconWithStatus = () => {
+    const solarLoading = useSelector((state) => state.celestial?.solarLoading);
+    const tracksLoading = useSelector((state) => state.celestial?.tracksLoading);
+    const showOverlay = Boolean(solarLoading || tracksLoading);
+
+    return (
+        <IconWithOverlay showOverlay={showOverlay} overlayType="sync">
+            <CelestialSolarIcon />
+        </IconWithOverlay>
+    );
+};
+
+export const getCelestialDataIconStatus = (celestialState = {}) => {
+    const syncState = celestialState.ephemerisSync || {};
+    const sceneHorizonsStatus = celestialState.solarScene?.meta?.horizons
+        || celestialState.celestialTracks?.meta?.horizons
+        || {};
+    const providerStatus = syncState.providerStatus || sceneHorizonsStatus;
+    const isSynchronizing = syncState.status === 'inprogress';
+    const hasSyncError = syncState.status === 'failed';
+    const providerUnavailable = providerStatus.availability === 'unavailable';
+
+    return {
+        showOverlay: isSynchronizing || hasSyncError || providerUnavailable,
+        overlayType: isSynchronizing ? 'sync' : 'error',
+    };
+};
+
+// Keep ephemeris synchronization state on the Celestial Data parent, matching
+// the working/error overlays used by the Satellite Data parent.
+const CelestialDataIconWithStatus = () => {
+    const showOverlay = useSelector((state) => getCelestialDataIconStatus(state.celestial).showOverlay);
+    const overlayType = useSelector((state) => getCelestialDataIconStatus(state.celestial).overlayType);
+
+    return (
+        <IconWithOverlay
+            showOverlay={showOverlay}
+            overlayType={overlayType}
+        >
+            <Saturn01Icon size={20} />
+        </IconWithOverlay>
+    );
+};
+
+// Wrapper component for earth view icon that reads Redux state
+const EarthViewIconWithStatus = () => {
+    const loadingSatellites = useSelector((state) => state.earthViewTrack?.loadingSatellites);
+    const passesLoading = useSelector((state) => state.earthViewTrack?.passesLoading);
+    const selectedSatGroupId = useSelector((state) => state.earthViewTrack?.selectedSatGroupId);
+    const normalizedSelectedSatGroupId = String(selectedSatGroupId || '').trim();
+    // Ignore initial/default state before any valid group is selected to avoid persistent false-positive spinner.
+    const hasSelectedSatGroup = Boolean(
+        normalizedSelectedSatGroupId && normalizedSelectedSatGroupId !== 'none'
+    );
+    const showOverlay = Boolean(hasSelectedSatGroup && (loadingSatellites || passesLoading));
+
+    return (
+        <IconWithOverlay showOverlay={showOverlay} overlayType="sync">
+            <PublicIcon />
         </IconWithOverlay>
     );
 };
@@ -223,7 +152,7 @@ const FileBrowserIconWithStatus = () => {
     const location = useLocation();
 
     // Only show notification if NOT currently on the file browser page
-    const isOnFileBrowserPage = location.pathname === '/filebrowser';
+    const isOnFileBrowserPage = location.pathname === '/files' || location.pathname === '/filebrowser';
     const showNotification = hasNewFiles && !isOnFileBrowserPage;
 
     return (
@@ -233,139 +162,149 @@ const FileBrowserIconWithStatus = () => {
     );
 };
 
-// Wrapper component for EventNoteIcon that reads Redux state
-const SchedulerIconWithStatus = () => {
-    const observations = useSelector((state) => state.scheduler?.observations || []);
-
-    // Check if any observation has status "running"
-    const hasActiveObservation = observations.some(obs => obs.status === 'running');
-
-    return (
-        <IconWithOverlay showOverlay={hasActiveObservation} overlayType="play">
-            <EventNoteIcon />
-        </IconWithOverlay>
-    );
-};
-
-export const getNavigation = ({ showCelestial = false } = {}) => {
-    const trackingSection = [
+export const getNavigation = ({ isAdmin = false } = {}) => {
+    const operationsSection = [
         {
             kind: 'header',
-            title: i18n.t('tracking', { ns: 'navigation' }),
+            title: i18n.t('operations', { ns: 'navigation', defaultValue: 'Operations' }),
         },
         {
-            segment: '',
-            title: i18n.t('birds_eye_view', { ns: 'navigation' }),
-            icon: <PublicIcon/>,
+            segment: 'solarsystem',
+            title: i18n.t('solar_system', { ns: 'navigation', defaultValue: 'Solar System' }),
+            icon: <CelestialIconWithStatus />,
         },
-        ...(showCelestial
-            ? [{
-                segment: 'celestial',
-                title: 'Celestial',
-                icon: <CelestialSolarIcon />,
-            }]
-            : []),
         {
-            segment: 'track',
-            title: i18n.t('tracking_console', { ns: 'navigation' }),
-            icon: <GpsFixedIcon/>,
+            segment: 'earthview',
+            title: i18n.t('earthview', { ns: 'navigation', defaultValue: 'Earth view' }),
+            icon: <EarthViewIconWithStatus />,
+        },
+        {
+            segment: 'tracking',
+            title: i18n.t('live_tracking', { ns: 'navigation', defaultValue: 'Live Tracking' }),
+            icon: <TrackingIconWithStatus />,
+            tooltip: <TrackingStatusTooltip />,
+        },
+        {
+            segment: 'waterfall',
+            title: i18n.t('waterfall_view', { ns: 'navigation' }),
+            icon: <WaterfallIconWithStatus />,
+        },
+        {
+            segment: 'map',
+            title: i18n.t('packet_map.title', {ns: 'navigation', defaultValue: 'Map'}),
+            icon: <MapIcon />,
+        },
+        {
+            segment: 'files',
+            title: i18n.t('files', { ns: 'navigation', defaultValue: 'Files' }),
+            icon: <FileBrowserIconWithStatus />,
+        },
+        {
+            segment: 'calendar',
+            title: i18n.t('calendar', { ns: 'navigation', defaultValue: 'Calendar' }),
+            icon: <CalendarMonthIcon />,
+        },
+        {
+            segment: 'scheduler',
+            title: i18n.t('scheduler', { ns: 'navigation', defaultValue: 'Scheduler' }),
+            icon: <SchedulerIconWithStatus />,
+            tooltip: <SchedulerStatusTooltip />,
         },
     ];
 
-    return [
-        ...trackingSection,
-    {
-        segment: 'waterfall',
-        title: i18n.t('waterfall_view', { ns: 'navigation' }),
-        icon: <WaterfallIconWithStatus />,
-    },
-    {
-        segment: 'filebrowser',
-        title: 'File Browser',
-        icon: <FileBrowserIconWithStatus />,
-    },
-    {
-        segment: 'scheduler',
-        title: 'Scheduled Observations',
-        icon: <SchedulerIconWithStatus />,
-        dynamicTooltip: true, // Flag to indicate this item needs dynamic tooltip
-    },
-    {kind: 'divider'},
-    {
-        kind: 'header',
-        title: i18n.t('hardware', { ns: 'navigation' }),
-    },
-    {
-        segment: 'hardware/rig',
-        title: i18n.t('rigs', { ns: 'navigation' }),
-        icon: <RadioIcon/>,
-    },
-    {
-        segment: 'hardware/rotator',
-        title: i18n.t('rotators', { ns: 'navigation' }),
-        icon: <SatelliteIcon/>,
-    },
-    // {
-    //     segment: 'hardware/cameras',
-    //     title: i18n.t('cameras', { ns: 'navigation' }),
-    //     icon: <VideocamIcon/>,
-    // },
-    {
-        segment: 'hardware/sdrs',
-        title: i18n.t('sdrs', { ns: 'navigation' }),
-        icon: <MicrowaveIcon/>,
-    },
-    {kind: 'divider'},
-    {
-        kind: 'header',
-        title: i18n.t('satellites', { ns: 'navigation' }),
-    },
-    {
-        segment: 'satellites/orbital-sources',
-        title: i18n.t('orbital_sources', { ns: 'navigation' }),
-        icon: <OrbitalSourcesIconWithStatus />,
-    },
-    {
-        segment: 'satellites/satellites',
-        title: i18n.t('satellites', { ns: 'navigation' }),
-        icon: <Satellite03Icon/>,
-    },
-    {
-        segment: 'satellites/groups',
-        title: i18n.t('groups', { ns: 'navigation' }),
-        icon: <GroupWorkIcon/>,
-    },
-    {kind: 'divider'},
-    {
-        kind: 'header',
-        title: i18n.t('settings', { ns: 'navigation' }),
-    },
-    {
-        segment: 'settings/preferences',
-        title: i18n.t('settings', { ns: 'navigation' }),
-        icon: <SettingsIcon/>,
-    },
-    {
-        segment: 'settings/location',
-        title: i18n.t('location', { ns: 'navigation' }),
-        icon: <AddHomeIcon/>,
-    },
-    // {
-    //     segment: 'settings/users',
-    //     title: 'Users',
-    //     icon: <PeopleIcon/>,
-    // },
-    {
-        segment: 'settings/maintenance',
-        title: i18n.t('maintenance', { ns: 'navigation' }),
-        icon: <EngineeringIcon/>,
-    },
-    {
-        segment: 'settings/about',
-        title: i18n.t('about', { ns: 'navigation' }),
-        icon: <InfoIcon/>,
-    },
+    const administrationSection = [
+        {kind: 'divider'},
+        {
+            kind: 'header',
+            title: i18n.t('data_administration', { ns: 'navigation', defaultValue: 'Data Administration' }),
+        },
+        {
+            segment: 'admin/satellites',
+            title: i18n.t('satellite_data', { ns: 'navigation', defaultValue: 'Satellite Data' }),
+            icon: <SatelliteDataIconWithStatus />,
+            children: [
+                {
+                    segment: 'orbital-data',
+                    title: i18n.t('orbital_data', { ns: 'navigation', defaultValue: 'Orbital Sync' }),
+                    icon: <Satellite03Icon />,
+                },
+                {
+                    segment: 'sources',
+                    title: i18n.t('sources', { ns: 'navigation', defaultValue: 'Sources' }),
+                    icon: <TleIcon />,
+                },
+                {
+                    segment: 'catalog',
+                    title: i18n.t('catalog', { ns: 'navigation', defaultValue: 'Catalog' }),
+                    icon: <Satellite03Icon/>,
+                },
+                {
+                    segment: 'groups',
+                    title: i18n.t('groups', { ns: 'navigation' }),
+                    icon: <GroupWorkIcon/>,
+                },
+            ],
+        },
+        {
+            segment: 'admin/celestial',
+            collapsedSegment: 'admin/celestial/ephemeris',
+            title: i18n.t('celestial_data', { ns: 'navigation', defaultValue: 'Celestial Data' }),
+            icon: <CelestialDataIconWithStatus />,
+            children: [
+                {
+                    segment: 'ephemeris',
+                    title: i18n.t('ephemeris_sync', { ns: 'navigation', defaultValue: 'Ephemeris Sync' }),
+                    icon: <SyncIcon />,
+                },
+                {
+                    segment: 'catalog',
+                    title: i18n.t('catalog', { ns: 'navigation', defaultValue: 'Catalog' }),
+                    icon: <Saturn01Icon size={20} />,
+                },
+            ],
+        },
+        {kind: 'divider'},
+        {
+            kind: 'header',
+            title: i18n.t('system', { ns: 'navigation', defaultValue: 'System' }),
+        },
+        {
+            segment: 'admin/system',
+            collapsedSegment: 'admin/system/general',
+            title: i18n.t('settings', { ns: 'navigation', defaultValue: 'Settings' }),
+            icon: <SettingsApplicationsIcon/>,
+            children: SYSTEM_SETTINGS_PAGES.map((page) => ({
+                segment: page.key,
+                title: i18n.t(page.key, {
+                    ns: 'navigation',
+                    defaultValue: i18n.t(page.labelKey, { ns: 'settings', defaultValue: page.defaultLabel }),
+                }),
+                icon: page.icon,
+            })),
+        },
+        {
+            segment: MAINTENANCE_PATH.slice(1),
+            collapsedSegment: MAINTENANCE_PAGES[0].path.slice(1),
+            title: i18n.t('maintenance', { ns: 'navigation' }),
+            icon: <EngineeringIcon/>,
+            children: MAINTENANCE_PAGES.map((page) => ({
+                segment: page.key,
+                title: i18n.t(page.labelKey, { ns: 'settings', defaultValue: page.defaultLabel }),
+                icon: page.icon,
+            })),
+        },
+        {
+            segment: 'admin/system/about',
+            title: i18n.t('about', { ns: 'navigation' }),
+            icon: <InfoIcon/>,
+        },
     ];
+
+    if (!isAdmin) {
+        return [...operationsSection];
+    }
+
+    return [...operationsSection, ...administrationSection];
 };
 
 // Keep NAVIGATION for backward compatibility but make it dynamic

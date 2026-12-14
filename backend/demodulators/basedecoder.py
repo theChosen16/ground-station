@@ -21,13 +21,19 @@ import json
 import logging
 import os
 import queue
-import threading
 import time
+from _thread import LockType
+from multiprocessing.synchronize import Lock as ProcessLock
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 import numpy as np
 
+from common.aprsstorage import AprsStorage
 from constants import get_modulation_display, payload_protocol_from_framing
+from telemetry.context import ParseContext
+from telemetry.result import failure_result
+from telemetry.service import parse_packet
 
 logger = logging.getLogger("basedecoder")
 
@@ -97,7 +103,7 @@ class BaseDecoder:
 
     # Type hints for attributes that must be defined by subclasses
     packet_count: int
-    stats_lock: threading.Lock
+    stats_lock: LockType | ProcessLock
     stats: Dict[str, Any]
     telemetry_parser: Any  # TelemetryParser
     output_dir: str
@@ -154,7 +160,9 @@ class BaseDecoder:
             # Full scale for complex samples is 1.0, so 0 dBFS = power of 1.0
             power_dbfs = 10 * np.log10(mean_power)
 
-            return power_dbfs
+            # Queue messages are later encoded as JSON by Socket.IO.  NumPy
+            # scalars (notably float32 for complex64 IQ) are not JSON serializable.
+            return float(power_dbfs)
 
         except Exception as e:
             logger.debug(f"Error measuring signal power: {e}")
@@ -186,15 +194,19 @@ class BaseDecoder:
         """
         stats = {}
         if self.current_power_dbfs is not None:
-            stats["signal_power_dbfs"] = round(self.current_power_dbfs, 1)
+            stats["signal_power_dbfs"] = round(float(self.current_power_dbfs), 1)
         if len(self.power_measurements) > 0:
-            stats["signal_power_avg_dbfs"] = round(np.mean(self.power_measurements), 1)
-            stats["signal_power_max_dbfs"] = round(np.max(self.power_measurements), 1)
-            stats["signal_power_min_dbfs"] = round(np.min(self.power_measurements), 1)
+            stats["signal_power_avg_dbfs"] = round(float(np.mean(self.power_measurements)), 1)
+            stats["signal_power_max_dbfs"] = round(float(np.max(self.power_measurements)), 1)
+            stats["signal_power_min_dbfs"] = round(float(np.min(self.power_measurements)), 1)
         return stats
 
     def _on_packet_decoded(
-        self, payload: bytes, callsigns: Optional[Dict[str, str]] = None
+        self,
+        payload: bytes,
+        callsigns: Optional[Dict[str, str]] = None,
+        *,
+        timestamp: Optional[float] = None,
     ) -> None:
         """
         Shared packet processing logic for all decoders.
@@ -209,6 +221,7 @@ class BaseDecoder:
         Args:
             payload: Raw packet bytes
             callsigns: Optional dict with 'from' and 'to' callsigns
+            timestamp: Original reception time when a decoder delays saving.
         """
         try:
             # Validate packet (subclass-specific logic)
@@ -224,133 +237,37 @@ class BaseDecoder:
             decoder_display = get_modulation_display(decoder_type)
             logger.info(f"{decoder_display} transmission decoded: {len(payload)} bytes")
 
-            # Log callsigns if available and perform NORAD ID lookup
-            identified_norad_id = None
-            identified_satellite = None
-            if callsigns:
-                logger.info(f"  Callsigns: {callsigns.get('to')} <- {callsigns.get('from')}")
+            # Preserve reception independently of parsing, identity lookup or UI
+            # metadata. Even a programming error must leave the original bytes.
+            decode_timestamp = time.time() if timestamp is None else timestamp
+            filename = self._generate_filename(decode_timestamp)
+            output_dir = self._get_packet_output_dir(decode_timestamp)
+            os.makedirs(output_dir, exist_ok=True)
+            filepath = os.path.join(output_dir, filename)
+            with open(filepath, "wb") as f:
+                f.write(payload)
 
-                # Look up NORAD ID from callsign
-                from_callsign = callsigns.get("from")
-                if from_callsign:
-                    lookup_table = _load_callsign_lookup()
-
-                    # Try exact match first
-                    identified_norad_id = lookup_table.get(from_callsign)
-
-                    # If not found and callsign ends with -1 (or other single digit SSID), try without it
-                    if not identified_norad_id and from_callsign.endswith(
-                        ("-0", "-1", "-2", "-3", "-4", "-5", "-6", "-7", "-8", "-9")
-                    ):
-                        base_callsign = from_callsign[:-2]  # Remove last 2 chars (-X)
-                        identified_norad_id = lookup_table.get(base_callsign)
-                        if identified_norad_id:
-                            identified_satellite = base_callsign
-                            logger.info(
-                                f"  Identified satellite: {identified_satellite} (NORAD {identified_norad_id}) from callsign {from_callsign}"
-                            )
-
-                    if identified_norad_id and not identified_satellite:
-                        identified_satellite = from_callsign
-                        logger.info(
-                            f"  Identified satellite: {identified_satellite} (NORAD {identified_norad_id})"
-                        )
-                    elif not identified_norad_id:
-                        logger.debug(f"  Callsign '{from_callsign}' not found in lookup table")
-
-            # Remove HDLC flags for processing
-            packet_data = self._strip_hdlc_flags(payload)
-            logger.info(f"  First 20 bytes: {packet_data[:20].hex()}")
-
-            # Parse telemetry with protocol hinting
-            protocol_hint = None
+            # Capture and reparse resolve exactly the same context and byte
+            # convention. Store it so future parser changes need no guessing.
             try:
-                protocol_hint = self._get_payload_protocol()
-            except Exception:
-                protocol_hint = None
-
-            sat_hint = None
-            try:
-                sat_hint = (self.satellite or {}).get("name")
-            except Exception:
-                sat_hint = None
-
-            # Provide parser hint with framing and resolved frame_size so proprietary parsers
-            # (e.g., GEOSCAN) can deterministically choose the correct layout (66/74).
-            parser_hint = {
-                "framing": getattr(self, "framing", None),
-                "frame_size": (getattr(self, "framing_params", None) or {}).get("frame_size"),
-            }
-            telemetry_result = self.telemetry_parser.parse(
-                packet_data,
-                protocol_hint=protocol_hint,
-                sat_hint=sat_hint,
-                parser_hint=parser_hint,
-            )
+                parse_context = self._get_parse_context()
+                telemetry_result = parse_packet(payload, parse_context, self.telemetry_parser)
+            except Exception as exc:
+                logger.exception("Could not resolve packet parsing context")
+                parse_context = ParseContext(protocol="unknown")
+                telemetry_result = failure_result(payload, "unknown", str(exc))
             if telemetry_result.get("success"):
                 logger.info(f"Telemetry parsed: {telemetry_result.get('parser', 'unknown')}")
 
-            # Backfill missing callsigns from AX.25 telemetry header (regression fix)
-            # Some framings (e.g., AX100/CSP, GEOSCAN) do not extract callsigns at the
-            # deframer stage. However, TelemetryParser may still parse an AX.25 header
-            # from the resulting bytes. If so, synthesize the callsigns object here so
-            # downstream metadata/UI continue to receive `output.callsigns.{from,to}`.
-            try:
-                # If we already have callsigns from deframer, keep them. Otherwise try to backfill
-                # from telemetry_result.frame when present (works for GEOSCAN+AX.25 too).
-                if not callsigns:
-                    frame_hdr = (
-                        (telemetry_result.get("frame") or {})
-                        if isinstance(telemetry_result, dict)
-                        else {}
-                    )
-                    src_val = frame_hdr.get("source") if isinstance(frame_hdr, dict) else None
-                    dst_val = frame_hdr.get("destination") if isinstance(frame_hdr, dict) else None
-                    if isinstance(src_val, str) and isinstance(dst_val, str):
-                        src_str: str = src_val
-                        dst_str: str = dst_val
-                        callsigns = {"from": src_str, "to": dst_str}
-
-                        # Perform NORAD lookup now that we have a from-callsign
-                        backfill_from_callsign: str = src_str
-                        lookup_table = _load_callsign_lookup()
-
-                        # Try exact match first
-                        identified_norad_id = lookup_table.get(backfill_from_callsign)
-
-                        # If not found and callsign ends with -X, try base callsign
-                        if not identified_norad_id and backfill_from_callsign.endswith(
-                            ("-0", "-1", "-2", "-3", "-4", "-5", "-6", "-7", "-8", "-9")
-                        ):
-                            base_callsign = backfill_from_callsign[:-2]
-                            identified_norad_id = lookup_table.get(base_callsign)
-                            if identified_norad_id:
-                                identified_satellite = base_callsign
-                                logger.info(
-                                    f"  Identified satellite: {identified_satellite} (NORAD {identified_norad_id}) from callsign {backfill_from_callsign}"
-                                )
-
-                        if identified_norad_id and not identified_satellite:
-                            identified_satellite = backfill_from_callsign
-                            logger.info(
-                                f"  Identified satellite: {identified_satellite} (NORAD {identified_norad_id})"
-                            )
-                        elif not identified_norad_id:
-                            logger.debug(
-                                f"  Callsign '{backfill_from_callsign}' not found in lookup table"
-                            )
-            except Exception:
-                # Non-fatal – continue without backfilled callsigns
-                pass
-
-            # Save to file
-            decode_timestamp = time.time()
-            filename = self._generate_filename(decode_timestamp)
-            filepath = os.path.join(self.output_dir, filename)
-
-            with open(filepath, "wb") as f:
-                f.write(payload)
-            logger.info(f"Saved: {filepath}")
+            # Only the validated shared AX.25 reader may supply missing callsigns.
+            frame = telemetry_result.get("frame") or {}
+            if (
+                not callsigns
+                and isinstance(frame.get("source"), str)
+                and isinstance(frame.get("destination"), str)
+            ):
+                callsigns = {"from": frame["source"], "to": frame["destination"]}
+            identified_norad_id, identified_satellite = self._identify_satellite(callsigns)
 
             # Build metadata
             metadata = self._build_metadata(
@@ -363,12 +280,22 @@ class BaseDecoder:
                 identified_norad_id,
                 identified_satellite,
             )
+            metadata["parse_context"] = parse_context.to_dict()
+
+            # Preserve bytes before parsing, then let application-aware decoders
+            # group the capture once a validated sender identity is available.
+            try:
+                filepath = self._finalize_packet_storage(filepath, metadata)
+                output_dir = os.path.dirname(filepath)
+                filename = os.path.basename(filepath)
+            except Exception:
+                logger.exception("Could not group packet; retaining the original capture path")
 
             # Save metadata JSON
             metadata_filename = filename.replace(".bin", ".json")
-            metadata_filepath = os.path.join(self.output_dir, metadata_filename)
+            metadata_filepath = os.path.join(output_dir, metadata_filename)
             with open(metadata_filepath, "w") as f:
-                json.dump(metadata, f, indent=2)
+                json.dump(metadata, f, indent=2, allow_nan=False)
             logger.info(f"Saved metadata: {metadata_filepath}")
 
             # Send to UI
@@ -391,6 +318,24 @@ class BaseDecoder:
             with self.stats_lock:
                 self.stats["errors"] += 1
 
+    def _get_packet_output_dir(self, timestamp: float) -> str:
+        """Allow decoders to group packets without changing their configured root."""
+        return self.output_dir
+
+    def _finalize_packet_storage(self, filepath: str, metadata: dict) -> str:
+        # APRS is a payload type: other AX.25 demodulators can receive it too.
+        return str(AprsStorage(self.output_dir).group(Path(filepath), metadata))
+
+    def _get_parse_context(self) -> ParseContext:
+        """Allow external codecs to preserve state needed to interpret a frame."""
+        return ParseContext.from_metadata(
+            {
+                "decoder_config": self._get_decoder_config_metadata(),
+                "decoder": {"type": self._get_decoder_type()},
+                "satellite": self.satellite or {},
+            }
+        )
+
     def _should_accept_packet(self, payload: bytes, callsigns: Optional[Dict[str, str]]) -> bool:
         """
         Determine if packet should be processed.
@@ -407,22 +352,19 @@ class BaseDecoder:
         """
         return True
 
-    def _strip_hdlc_flags(self, payload: bytes) -> bytes:
-        """
-        Remove HDLC flags (0x7E) from start/end of payload.
-
-        Args:
-            payload: Raw packet bytes
-
-        Returns:
-            bytes: Packet data without HDLC flags
-        """
-        packet_data = payload
-        if len(packet_data) > 0 and packet_data[0] == 0x7E:
-            packet_data = packet_data[1:]
-        if len(packet_data) > 0 and packet_data[-1] == 0x7E:
-            packet_data = packet_data[:-1]
-        return packet_data
+    @staticmethod
+    def _identify_satellite(callsigns):
+        """Identity enrichment must never prevent packet metadata from being saved."""
+        if not callsigns or not callsigns.get("from"):
+            return None, None
+        source = callsigns["from"]
+        lookup = _load_callsign_lookup()
+        # All AX.25 SSIDs (0–15) share the base callsign's identity.
+        for candidate in (source, source.split("-", 1)[0]):
+            norad_id = lookup.get(candidate)
+            if norad_id:
+                return norad_id, candidate
+        return None, None
 
     def _generate_filename(self, timestamp: float) -> str:
         """
@@ -680,13 +622,8 @@ class BaseDecoder:
                 "name": self.satellite_name,
             }
 
-        # Add telemetry if parsed
-        if telemetry_result.get("success"):
-            output_data["telemetry"] = {
-                "parser": telemetry_result.get("parser"),
-                "frame": telemetry_result.get("frame"),
-                "data": telemetry_result.get("telemetry"),
-            }
+        # Files and events carry the same result, including parse failures.
+        output_data["telemetry"] = telemetry_result
 
         # Add decoder config
         output_data["decoder_config"] = self._get_decoder_config_metadata()

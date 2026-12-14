@@ -28,6 +28,7 @@ import {
     Button,
     Checkbox,
     FormControlLabel,
+    IconButton,
     InputAdornment,
     MenuItem,
     TextField,
@@ -40,6 +41,7 @@ import Dialog from "@mui/material/Dialog";
 import DialogContent from "@mui/material/DialogContent";
 import DialogActions from "@mui/material/DialogActions";
 import WarningAmberOutlinedIcon from '@mui/icons-material/WarningAmberOutlined';
+import EditOutlinedIcon from '@mui/icons-material/EditOutlined';
 import { alpha } from '@mui/material/styles';
 import {useSocket} from "../common/socket.jsx";
 import { toast } from '../../utils/toast-with-timestamp.jsx';
@@ -52,13 +54,15 @@ import {
     setOpenAddDialog,
     setFormValues,
     resetFormValues,
-} from './rotaror-slice.jsx';
+} from './rotator-slice.jsx';
 import Paper from "@mui/material/Paper";
+import CapsButton from '../common/capsbutton.jsx';
 import {toRowSelectionModel, toSelectedIds} from '../../utils/datagrid-selection.js';
 import SelectionActionBar from './selection-action-bar.jsx';
 import { useLocation, useNavigate } from 'react-router-dom';
 import RotatorEditDialog from './rotator-edit-dialog.jsx';
 import {
+    applyAzimuthModeDefaults,
     DEFAULT_ROTATOR,
     prepareRotatorPayload,
     validateRotatorForm,
@@ -150,7 +154,9 @@ export default function AntennaRotatorTable() {
             flex: 1,
             minWidth: 140,
             valueFormatter: (value) =>
-                value === '-180_180'
+                value === '0_450'
+                    ? t('rotator.azimuth_mode_0_450')
+                    : value === '-180_180'
                     ? t('rotator.azimuth_mode_neg180_180')
                     : t('rotator.azimuth_mode_0_360')
         },
@@ -202,6 +208,37 @@ export default function AntennaRotatorTable() {
             minWidth: 110,
             valueFormatter: (value) => formatDegrees(value)
         },
+        {
+            field: 'tracking_lead_seconds',
+            headerName: t('rotator.tracking_lead', {defaultValue: 'Tracking Lead'}),
+            type: 'number',
+            flex: 1,
+            minWidth: 125,
+            valueFormatter: (value) => `${value ?? 2}s`
+        },
+        {
+            field: 'row_actions',
+            headerName: '',
+            width: 56,
+            sortable: false,
+            filterable: false,
+            disableColumnMenu: true,
+            align: 'center',
+            headerAlign: 'center',
+            renderCell: (params) => (
+                <IconButton
+                    size="small"
+                    aria-label={t('rotator.edit')}
+                    onClick={(event) => {
+                        event.stopPropagation();
+                        dispatch(setFormValues(params.row));
+                        dispatch(setOpenAddDialog(true));
+                    }}
+                >
+                    <EditOutlinedIcon fontSize="small" />
+                </IconButton>
+            ),
+        },
     ];
 
     // useEffect(() => {
@@ -213,6 +250,10 @@ export default function AntennaRotatorTable() {
 
     const handleChange = (e) => {
         const {name, value} = e.target;
+        if (name === 'azimuth_mode') {
+            dispatch(setFormValues(applyAzimuthModeDefaults(formValues, value)));
+            return;
+        }
         dispatch(setFormValues({...formValues, [name]: value}));
     };
 
@@ -244,12 +285,8 @@ export default function AntennaRotatorTable() {
     };
 
     return (
-        <Paper elevation={3} sx={{padding: 2, marginTop: 0, borderRadius: 0}}>
-            <Alert severity="info">
-                <AlertTitle>{t('rotator.title')}</AlertTitle>
-                {t('rotator.subtitle')}
-            </Alert>
-            <Box component="form" sx={{mt: 2}}>
+        <Paper elevation={3} sx={{ px: 2, pb: 2, pt: 1, marginTop: 0, borderRadius: 0 }}>
+            <Box component="form">
                 <Box sx={{width: '100%'}}>
                     <DataGrid
                         loading={loading}
@@ -277,7 +314,7 @@ export default function AntennaRotatorTable() {
                         }}
                         sx={{
                             border: 0,
-                            marginTop: 2,
+                            marginTop: 1,
                             [`& .${gridClasses.cell}:focus, & .${gridClasses.cell}:focus-within`]: {
                                 outline: 'none',
                             },
@@ -290,7 +327,9 @@ export default function AntennaRotatorTable() {
                                     theme.palette.primary.main,
                                     theme.palette.mode === 'dark' ? 0.18 : 0.10
                                 ),
-                                borderBottom: (theme) => `2px solid ${alpha(theme.palette.primary.main, 0.45)}`,
+                                // Keep the separator inside MUI's measured header height to avoid wheel-catching overflow.
+                                borderBottom: 0,
+                                boxShadow: (theme) => `inset 0 -2px 0 ${alpha(theme.palette.primary.main, 0.45)}`,
                             },
                             '& .MuiDataGrid-columnHeader': {
                                 backgroundColor: 'transparent',
@@ -312,7 +351,7 @@ export default function AntennaRotatorTable() {
                         onClearSelection={() => setSelected([])}
                         primaryActions={
                             <>
-                                <Button
+                                <CapsButton
                                     variant="contained"
                                     onClick={() => {
                                         dispatch(resetFormValues());
@@ -321,8 +360,8 @@ export default function AntennaRotatorTable() {
                                     disabled={loading}
                                 >
                                     {t('rotator.add')}
-                                </Button>
-                                <Button
+                                </CapsButton>
+                                <CapsButton
                                     variant="contained"
                                     disabled={selected.length !== 1 || loading}
                                     onClick={() => {
@@ -334,8 +373,8 @@ export default function AntennaRotatorTable() {
                                     }}
                                 >
                                     {t('rotator.edit')}
-                                </Button>
-                                <Button
+                                </CapsButton>
+                                <CapsButton
                                     variant="contained"
                                     disabled={selected.length < 1 || loading}
                                     color="error"
@@ -345,7 +384,7 @@ export default function AntennaRotatorTable() {
                                     }}
                                 >
                                     {t('rotator.delete')}
-                                </Button>
+                                </CapsButton>
                             </>
                         }
                     />
@@ -484,36 +523,40 @@ export default function AntennaRotatorTable() {
                                     gap: 1.5,
                                 }}
                             >
-                                <Button
+                                <CapsButton
                                     onClick={() => dispatch(setOpenDeleteConfirm(false))}
                                     variant="outlined"
                                     color="inherit"
                                     sx={{
                                         minWidth: 100,
-                                        textTransform: 'none',
+
                                         fontWeight: 500,
                                     }}
                                 >
                                     {t('rotator.cancel')}
-                                </Button>
-                                <Button
+                                </CapsButton>
+                                <CapsButton
                                     variant="contained"
                                     onClick={handleDelete}
                                     color="error"
                                     disabled={!canConfirmDelete || loading}
                                     sx={{
                                         minWidth: 100,
-                                        textTransform: 'none',
+
                                         fontWeight: 600,
                                     }}
                                 >
                                     {t('rotator.delete')}
-                                </Button>
+                                </CapsButton>
                             </DialogActions>
                         </Dialog>
                     </Stack>
                 </Box>
             </Box>
+            <Alert severity="info" sx={{ mt: 2 }}>
+                <AlertTitle>{t('rotator.title')}</AlertTitle>
+                {t('rotator.subtitle')}
+            </Alert>
         </Paper>
 
     );

@@ -19,6 +19,7 @@
  */
 
 import { createSlice, createAsyncThunk } from '@reduxjs/toolkit';
+import { resolveDecodedAssetUrl } from '../../utils/decoded-assets.js';
 
 // Async thunk to fetch satellite info from backend
 export const fetchDetectedSatellite = createAsyncThunk(
@@ -26,13 +27,19 @@ export const fetchDetectedSatellite = createAsyncThunk(
     async ({ socket, noradId }, { rejectWithValue }) => {
         try {
             return await new Promise((resolve, reject) => {
-                socket.emit('data_request', 'get-satellite', noradId, (response) => {
-                    if (response.success) {
-                        resolve({ noradId, data: response.data });
-                    } else {
-                        reject(new Error('Failed to fetch satellite'));
-                    }
-                });
+                socket.emit("api.call", {
+  cmd: 'get-satellite',
+  data: noradId
+}, response => {
+  if (response.success) {
+    resolve({
+      noradId,
+      data: response.data
+    });
+  } else {
+    reject(new Error('Failed to fetch satellite'));
+  }
+});
             });
         } catch (error) {
             return rejectWithValue(error.message);
@@ -46,6 +53,7 @@ const initialState = {
 
     // Current socket session ID (used to clean up stale decoders on reconnect)
     currentSessionId: null,
+    observedSessionIds: [],
 
     // Decoded output history (limited to last 100 items)
     outputs: [],
@@ -59,28 +67,69 @@ const initialState = {
     // UI state
     ui: {
         selectedOutput: null,      // Currently viewing output ID
-        galleryFilter: 'all',      // all, sstv, afsk, morse, gmsk, etc.
+        galleryFilter: 'all',      // all, sstv, aprs, morse, gmsk, etc.
         showGallery: false,
         showDecoderPanel: false,
     }
+};
+
+// Radiosonde workers finish with "stopped" rather than "closed".
+const TERMINAL_DECODER_STATUSES = new Set(['idle', 'error', 'closed', 'stopped']);
+export const isTerminalDecoderStatus = (status) => TERMINAL_DECODER_STATUSES.has(status);
+
+export const isStaleDecoderStatus = (existing, incoming) => {
+    if (!existing) return false;
+
+    const { decoder_id, decoder_type, worker_started_at, status, timestamp } = incoming;
+    if (decoder_id && existing.retiredDecoderIds?.includes(decoder_id)) return true;
+
+    // Transcription workers include their creation time, which also orders
+    // statuses emitted after a replacement has begun.
+    if (decoder_type === 'transcription' && existing.decoder_type === 'transcription' &&
+        worker_started_at !== undefined && existing.worker_started_at !== undefined &&
+        worker_started_at < existing.worker_started_at) return true;
+
+    if (decoder_id && existing.decoder_id && decoder_id !== existing.decoder_id) {
+        // Terminal events only close the instance that currently owns the VFO.
+        if (isTerminalDecoderStatus(status)) return true;
+        // Queued events from an unseen older process can arrive after the new start.
+        if (Number.isFinite(timestamp) && Number.isFinite(existing.started_at) &&
+            timestamp < existing.started_at) return true;
+    }
+
+    return false;
 };
 
 export const decodersSlice = createSlice({
     name: 'decoders',
     initialState,
     reducers: {
+        setObservedSessionIds: (state, action) => {
+            // A stopped background observation may no longer have a room in
+            // which to publish its final decoder status. Prune it on discovery.
+            for (const [key, decoder] of Object.entries(state.active)) {
+                if (state.observedSessionIds.includes(decoder.session_id)
+                    && !action.payload.includes(decoder.session_id)
+                    && decoder.session_id !== state.currentSessionId) delete state.active[key];
+            }
+            state.observedSessionIds = action.payload;
+        },
         // Decoder status changed
         decoderStatusChanged: (state, action) => {
-            const { session_id, status, mode, decoder_type, decoder_id, vfo, timestamp, progress, info } = action.payload;
+            const { session_id, status, mode, decoder_type, decoder_id, worker_started_at, vfo, timestamp, progress, info } = action.payload;
 
             // Create unique key combining session_id and VFO number
             const decoderKey = vfo ? `${session_id}_vfo${vfo}` : session_id;
+            const existing = state.active[decoderKey];
 
-            if (status === 'idle' || status === 'error' || status === 'closed') {
+            if (isStaleDecoderStatus(existing, action.payload)) {
+                return;
+            }
+
+            if (isTerminalDecoderStatus(status)) {
                 // Only remove from active decoders if the decoder_id matches
                 // This prevents stale "closed" messages from old decoder instances
                 // from clearing the status of newly restarted decoders
-                const existing = state.active[decoderKey];
                 if (existing) {
                     // If decoder_id is provided, only delete if it matches
                     // If no decoder_id (legacy), delete anyway for backward compatibility
@@ -92,15 +141,20 @@ export const decodersSlice = createSlice({
                 }
             } else {
                 // Update or create active decoder entry
-                if (!state.active[decoderKey]) {
+                const instanceChanged = existing?.decoder_id && decoder_id && existing.decoder_id !== decoder_id;
+                if (!existing || instanceChanged) {
                     state.active[decoderKey] = {
                         decoder_type,
                         decoder_id,  // Track decoder instance ID
                         session_id,
                         vfo,
                         started_at: timestamp,
+                        worker_started_at,
                         progress: null,
                         info: null,  // Initialize info field
+                        retiredDecoderIds: instanceChanged
+                            ? [...(existing.retiredDecoderIds || []), existing.decoder_id].slice(-16)
+                            : [],
                     };
                 } else {
                     // Update decoder_id and decoder_type if provided (handles decoder restarts and type changes)
@@ -109,6 +163,9 @@ export const decodersSlice = createSlice({
                     }
                     if (decoder_type) {
                         state.active[decoderKey].decoder_type = decoder_type;
+                    }
+                    if (worker_started_at !== undefined) {
+                        state.active[decoderKey].worker_started_at = worker_started_at;
                     }
                 }
 
@@ -135,12 +192,15 @@ export const decodersSlice = createSlice({
 
         // Progress update
         decoderProgressUpdated: (state, action) => {
-            const { session_id, vfo, progress, timestamp, info } = action.payload;
+            const { session_id, decoder_id, vfo, progress, timestamp, info } = action.payload;
 
             // Create unique key combining session_id and VFO number
             const decoderKey = vfo ? `${session_id}_vfo${vfo}` : session_id;
 
-            if (state.active[decoderKey]) {
+            // Progress belongs to the decoder instance that produced it.
+            if (state.active[decoderKey] &&
+                (!decoder_id || !state.active[decoderKey].decoder_id ||
+                    decoder_id === state.active[decoderKey].decoder_id)) {
                 state.active[decoderKey].progress = progress;
                 state.active[decoderKey].last_update = timestamp;
 
@@ -216,6 +276,23 @@ export const decodersSlice = createSlice({
             state.outputs = [];
         },
 
+        // Clear GNSS outputs for a specific decoder stream restart.
+        clearGnssOutputsForDecoder: (state, action) => {
+            const { session_id, vfo } = action.payload || {};
+            state.outputs = state.outputs.filter((output) => {
+                if (output.decoder_type !== 'gnss') {
+                    return true;
+                }
+                if (session_id && output.session_id !== session_id) {
+                    return true;
+                }
+                if (vfo !== undefined && vfo !== null && output.vfo !== vfo) {
+                    return true;
+                }
+                return false;
+            });
+        },
+
         // Clear errors only
         clearDecoderErrors: (state) => {
             state.errors = [];
@@ -234,16 +311,19 @@ export const decodersSlice = createSlice({
 
         // Delete output by filename (for file deletion sync)
         deleteOutputByFilename: (state, action) => {
-            const { filename } = action.payload;
+            const { filename, url } = action.payload;
+            const matches = (entry) => url
+                ? resolveDecodedAssetUrl(entry.output?.filepath, entry.output?.filename) === url
+                : entry.output?.filename === filename;
 
             // Find the output with matching filename before deletion
             const outputToDelete = state.outputs.find(
-                output => output.output?.filename === filename
+                matches
             );
 
             // Remove from outputs array
             state.outputs = state.outputs.filter(
-                output => output.output?.filename !== filename
+                output => !matches(output)
             );
 
             // Deselect if currently selected output was deleted
@@ -296,7 +376,10 @@ export const decodersSlice = createSlice({
             if (state.currentSessionId && state.currentSessionId !== newSessionId) {
                 console.log(`Session ID changed from ${state.currentSessionId} to ${newSessionId}, clearing stale decoders`);
                 const internalDecoders = Object.entries(state.active)
-                    .filter(([_, decoder]) => decoder.session_id && decoder.session_id.startsWith('internal:'))
+                    .filter(([_, decoder]) => decoder.session_id && (
+                        decoder.session_id.startsWith('internal:')
+                        || state.observedSessionIds.includes(decoder.session_id)
+                    ))
                     .reduce((acc, [key, decoder]) => {
                         acc[key] = decoder;
                         return acc;
@@ -321,6 +404,7 @@ export const decodersSlice = createSlice({
                     if (decoder.session_id === state.currentSessionId) {
                         return false;
                     }
+                    if (state.observedSessionIds.includes(decoder.session_id)) return false;
                     // Keep internal sessions (automated observations)
                     if (decoder.session_id && decoder.session_id.startsWith('internal:')) {
                         return false;
@@ -340,6 +424,13 @@ export const decodersSlice = createSlice({
     },
     extraReducers: (builder) => {
         builder
+            .addCase('waterfallState/setIsStreaming', (state, action) => {
+                if (!action.payload) {
+                    state.active = Object.fromEntries(Object.entries(state.active)
+                        .filter(([, decoder]) => decoder.session_id?.startsWith('internal:')));
+                    state.observedSessionIds = [];
+                }
+            })
             // fetchDetectedSatellite cases
             .addCase(fetchDetectedSatellite.pending, (state, action) => {
                 const { noradId } = action.meta.arg;
@@ -378,11 +469,13 @@ export const decodersSlice = createSlice({
 
 export const {
     decoderStatusChanged,
+    setObservedSessionIds,
     decoderProgressUpdated,
     decoderOutputReceived,
     clearDecoderSession,
     clearDecoderHistory,
     clearDecoderOutputs,
+    clearGnssOutputsForDecoder,
     clearDecoderErrors,
     deleteOutput,
     deleteOutputByFilename,

@@ -10,34 +10,63 @@ jobs:
   backend-tests:
     name: Backend Unit Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 180
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.12'
+      - name: Free up disk space
+        run: |
+          echo "Disk space before cleanup:"
+          df -h
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force
+          sudo apt-get autoremove -y
+          sudo apt-get clean
+          echo "Disk space after cleanup:"
+          df -h
 
-    - name: Install dependencies
-      working-directory: ./backend
-      run: |
-        python -m pip install --upgrade pip
-        pip install -r requirements.txt
-        pip install -r requirements-dev.txt
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
-    - name: Run tests with coverage
-      working-directory: ./backend
-      run: |
-        py.test
+      - name: Build backend Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ground-station-backend:test
+          cache-from: type=gha,scope=e2e-test
+          cache-to: type=gha,mode=max,scope=e2e-test
 
-    - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v4
-      if: always()
-      with:
-        file: ./backend/coverage.xml
-        flags: backend
-        fail_ci_if_error: false
+      - name: Run backend tests in container
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/workspace" \
+            -w /workspace/backend \
+            ground-station-backend:test \
+            /bin/bash -lc "/app/venv/bin/python -m pip install --no-cache-dir -r requirements-dev.txt && ALEMBIC_CONTEXT=1 GS_REQUIRE_LORA=1 /app/venv/bin/pytest"
+
+      - name: Check configurable Nginx listener
+        run: |
+          docker run --rm --entrypoint /bin/sh \
+            -e GS_HTTP_PORT=8080 ground-station-backend:test \
+            -c '/app/configure-nginx.sh && grep -Fq "listen 8080;" /etc/nginx/conf.d/ground-station.conf && grep -Fq "listen [::]:8080;" /etc/nginx/conf.d/ground-station.conf'
+          if docker run --rm --entrypoint /app/configure-nginx.sh \
+            -e GS_HTTP_PORT=7001 ground-station-backend:test; then
+            echo "Reserved backend port was accepted as the public port"
+            exit 1
+          fi
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        if: always()
+        with:
+          file: ./backend/coverage.xml
+          flags: backend
+          fail_ci_if_error: false
 
   frontend-unit-tests:
     name: Frontend Unit Tests
@@ -49,7 +78,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
@@ -82,7 +111,8 @@ jobs:
 
   frontend-e2e-tests:
     name: Frontend E2E Tests
-    runs-on: ubuntu-latest
+    # Playwright 1.59 does not support ubuntu-latest's Ubuntu 26 image yet.
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
 
     steps:
@@ -119,16 +149,15 @@ jobs:
           docker run -d \
             --name ground-station-backend \
             -p 7000:7000 \
+            -e GS_ENVIRONMENT=test \
             -v $(pwd)/data:/app/backend/data \
-            -e GS_BACKEND_HOST=0.0.0.0 \
-            -e GS_BACKEND_PORT=7000 \
             ground-station-backend:test
 
       - name: Wait for backend to be ready
         run: |
           echo "Waiting for backend to start..."
           for i in {1..90}; do
-            if curl -f http://localhost:7000/api/health 2>/dev/null || curl -f http://localhost:7000/ 2>/dev/null; then
+            if curl -fsS http://localhost:7000/api/ready >/dev/null 2>&1; then
               echo "✓ Backend is ready!"
               exit 0
             fi
@@ -144,7 +173,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 

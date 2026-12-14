@@ -7,10 +7,12 @@ import FullscreenIcon from '@mui/icons-material/Fullscreen';
 import FullscreenExitIcon from '@mui/icons-material/FullscreenExit';
 import ZoomInIcon from '@mui/icons-material/ZoomIn';
 import ZoomOutIcon from '@mui/icons-material/ZoomOut';
+import StraightenIcon from '@mui/icons-material/Straighten';
 import ErrorIcon from '@mui/icons-material/Error';
 import CameraAltIcon from '@mui/icons-material/CameraAlt';
 import LockIcon from '@mui/icons-material/Lock';
 import BookmarkIcon from '@mui/icons-material/Bookmark';
+import SelectAllIcon from '@mui/icons-material/SelectAll';
 import {
     VFO1Icon,
     VFO2Icon,
@@ -27,7 +29,11 @@ import {
 import SatelliteAltIcon from '@mui/icons-material/SatelliteAlt';
 import { useTranslation } from 'react-i18next';
 import { shallowEqual, useSelector, useDispatch } from 'react-redux';
-import { setShowNeighboringTransmitters, setShowBookmarkSource } from './waterfall-slice';
+import {
+    setRecordingBandSelectionEnabled,
+    setShowNeighboringTransmitters,
+    setShowBookmarkSource,
+} from './waterfall-slice';
 import { useTheme } from '@mui/material/styles';
 import { BOOKMARK_SOURCE_KEYS, getBookmarkSourceStyle } from './bookmark-source-styles.js';
 
@@ -37,6 +43,7 @@ const WaterfallToolbar = ({
                               startStreaming,
                               stopStreaming,
                               isStreaming,
+                              joinedSdrId,
                               showLeftSideWaterFallAccessories,
                               toggleLeftSideWaterFallAccessories,
                               showRightSideWaterFallAccessories,
@@ -49,6 +56,9 @@ const WaterfallToolbar = ({
                               handleZoomIn,
                               handleZoomOut,
                               handleZoomReset,
+                              bandwidthRulerEnabled = false,
+                              onBandwidthRulerEnabledChange,
+                              bandwidthRulerAvailable = false,
                               vfoColors,
                               vfoActive,
                               toggleVfo,
@@ -62,6 +72,11 @@ const WaterfallToolbar = ({
     const theme = useTheme();
     const dispatch = useDispatch();
     const showNeighboringTransmitters = useSelector((state) => state.waterfall.showNeighboringTransmitters);
+    const { isRecording, recordingBandSelectionEnabled, backgroundStreaming } = useSelector((state) => ({
+        isRecording: state.waterfall.isRecording,
+        recordingBandSelectionEnabled: state.waterfall.recordingBandSelectionEnabled,
+        backgroundStreaming: state.waterfall.backgroundStreaming,
+    }), shallowEqual);
     const [menuAnchorEl, setMenuAnchorEl] = React.useState(null);
     const [experimentMenuAnchorEl, setExperimentMenuAnchorEl] = React.useState(null);
     const menuOpen = Boolean(menuAnchorEl);
@@ -72,8 +87,9 @@ const WaterfallToolbar = ({
         satdump: true,
         satnogs: true,
         'gr-satellites': true,
+        tinygs: true,
     };
-    const visibleSourceCount = BOOKMARK_SOURCE_KEYS.filter((source) => Boolean(bookmarkSourceState[source])).length;
+    const visibleSourceCount = BOOKMARK_SOURCE_KEYS.filter((source) => bookmarkSourceState[source] !== false).length;
     const hasSourceFiltering = visibleSourceCount < BOOKMARK_SOURCE_KEYS.length;
     const bookmarkButtonTitle = hasSourceFiltering
         ? `${t('toolbar.bookmark_source_filters', 'Bookmark source filters')} (${visibleSourceCount}/${BOOKMARK_SOURCE_KEYS.length} enabled)`
@@ -83,6 +99,7 @@ const WaterfallToolbar = ({
         { key: 'satnogs', label: t('toolbar.bookmark_source_satnogs', 'SATNOGS') },
         { key: 'gr-satellites', label: t('toolbar.bookmark_source_gr_satellites', 'gr-satellites') },
         { key: 'satdump', label: t('toolbar.bookmark_source_satdump', 'Satdump') },
+        { key: 'tinygs', label: t('toolbar.bookmark_source_tinygs', 'TinyGS') },
     ];
     const autoScalePreset = useSelector((state) => state.waterfall.autoScalePreset);
     const vfoLockedState = useSelector((state) => ({
@@ -109,7 +126,7 @@ const WaterfallToolbar = ({
     };
 
     const toggleBookmarkSource = (sourceKey) => {
-        const currentValue = bookmarkSourceState[sourceKey];
+        const currentValue = bookmarkSourceState[sourceKey] !== false;
         dispatch(setShowBookmarkSource({ source: sourceKey, value: !currentValue }));
     };
 
@@ -175,7 +192,9 @@ const WaterfallToolbar = ({
                 <IconButton
                     disabled={!isStreaming}
                     onClick={stopStreaming}
-                    title={t('toolbar.stop_streaming')}
+                    title={joinedSdrId ? t('toolbar.leave_stream') : backgroundStreaming
+                        ? t('background.detach_stream', { defaultValue: 'Detach and keep receiving in background' })
+                        : t('toolbar.stop_streaming')}
                     sx={{
                         borderRadius: 0,
                         color: 'action.stop',
@@ -186,6 +205,7 @@ const WaterfallToolbar = ({
                 >
                     <StopIcon/>
                 </IconButton>
+
 
                 <IconButton
                     color={showLeftSideWaterFallAccessories ? 'warning' : 'primary'}
@@ -306,6 +326,18 @@ const WaterfallToolbar = ({
                     title={t('toolbar.reset_zoom')}
                 >
                     <ResetZoomIcon/>
+                </IconButton>
+
+                <IconButton
+                    sx={{ borderRadius: 0, bgcolor: bandwidthRulerEnabled ? 'action.selected' : undefined }}
+                    onClick={() => onBandwidthRulerEnabledChange(!bandwidthRulerEnabled)}
+                    color={bandwidthRulerEnabled ? 'warning' : 'primary'}
+                    disabled={!bandwidthRulerAvailable}
+                    title={t('bandwidth_ruler.title')}
+                    aria-label={t('bandwidth_ruler.title')}
+                    aria-pressed={bandwidthRulerEnabled}
+                >
+                    <StraightenIcon />
                 </IconButton>
 
                 {/* New toggle button for rotator dotted lines */}
@@ -509,6 +541,19 @@ const WaterfallToolbar = ({
                         <ErrorIcon />
                     </IconButton>
                 )}
+
+                <IconButton
+                    sx={{ borderRadius: 0 }}
+                    onClick={() => dispatch(setRecordingBandSelectionEnabled(!recordingBandSelectionEnabled))}
+                    color={recordingBandSelectionEnabled ? 'warning' : 'primary'}
+                    title={recordingBandSelectionEnabled
+                        ? t('toolbar.disable_recording_band', 'Disable recording-band selection')
+                        : t('toolbar.enable_recording_band', 'Enable recording-band selection')}
+                    aria-pressed={recordingBandSelectionEnabled}
+                    disabled={isRecording}
+                >
+                    <SelectAllIcon />
+                </IconButton>
             </Stack>
         </Box>
 
@@ -607,7 +652,7 @@ const WaterfallToolbar = ({
                         <ListItemIcon>
                             <Checkbox
                                 edge="start"
-                                checked={Boolean(bookmarkSourceState[sourceItem.key])}
+                                checked={bookmarkSourceState[sourceItem.key] !== false}
                                 tabIndex={-1}
                                 disableRipple
                             />

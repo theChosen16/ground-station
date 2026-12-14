@@ -7,9 +7,10 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Optional, TypedDict, cast
 
+import httpx
 import psutil
-import requests
 
+from common.aircraft import aircraft_database
 from common.logger import logger
 
 # Path to the version.json file containing the base version
@@ -26,19 +27,25 @@ class UpdateCheckData(TypedDict):
     latestTag: Optional[str]
     latestUrl: Optional[str]
     publishedAt: Optional[str]
+    checkedAt: str
     isUpdateAvailable: bool
 
 
 class UpdateCheckCache(TypedDict):
     timestamp: float
     data: Optional[UpdateCheckData]
+    error: Optional[str]
 
 
 _version_info = None
-_update_check_cache: UpdateCheckCache = {"timestamp": 0.0, "data": None}
+_update_check_cache: UpdateCheckCache = {"timestamp": 0.0, "data": None, "error": None}
 
 # GitHub releases endpoint (public)
 GITHUB_RELEASES_URL = "https://api.github.com/repos/sgoudelis/ground-station/releases/latest"
+
+
+class UpdateCheckError(RuntimeError):
+    """Raised when GitHub release information cannot be retrieved or validated."""
 
 
 def _normalize_version(raw: str) -> str:
@@ -83,7 +90,7 @@ def _compare_versions(a: str, b: str) -> int:
     return 0
 
 
-def _fetch_latest_release() -> dict[str, Any]:
+async def _fetch_latest_release() -> dict[str, Any]:
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "ground-station",
@@ -92,17 +99,32 @@ def _fetch_latest_release() -> dict[str, Any]:
     if token:
         headers["Authorization"] = f"Bearer {token}"
 
-    response = requests.get(GITHUB_RELEASES_URL, headers=headers, timeout=5)
-    response.raise_for_status()
-    return cast(dict[str, Any], response.json())
+    # Keep external I/O off FastAPI's event loop so a slow GitHub response does
+    # not pause unrelated HTTP and Socket.IO traffic.
+    async with httpx.AsyncClient(headers=headers, timeout=5.0) as client:
+        response = await client.get(GITHUB_RELEASES_URL)
+        response.raise_for_status()
+        payload = response.json()
+
+    if not isinstance(payload, dict):
+        raise ValueError("GitHub returned an unexpected release response")
+    return cast(dict[str, Any], payload)
 
 
-def get_update_check(cache_ttl_seconds: int = 21600) -> UpdateCheckData:
+async def get_update_check(
+    cache_ttl_seconds: int = 21600,
+    failure_cache_ttl_seconds: int = 300,
+    force_refresh: bool = False,
+) -> UpdateCheckData:
     """Return update availability based on GitHub releases with in-memory caching."""
     now = time.time()
     cached = _update_check_cache.get("data")
-    if cached and now - _update_check_cache["timestamp"] < cache_ttl_seconds:
+    cached_error = _update_check_cache.get("error")
+    cache_age = now - _update_check_cache["timestamp"]
+    if not force_refresh and cached and cache_age < cache_ttl_seconds:
         return cached
+    if not force_refresh and cached_error and cache_age < failure_cache_ttl_seconds:
+        raise UpdateCheckError(cached_error)
 
     current_base = _normalize_version(get_version_base())
     data: UpdateCheckData = {
@@ -111,12 +133,15 @@ def get_update_check(cache_ttl_seconds: int = 21600) -> UpdateCheckData:
         "latestTag": None,
         "latestUrl": None,
         "publishedAt": None,
+        "checkedAt": datetime.now(timezone.utc).isoformat(),
         "isUpdateAvailable": False,
     }
 
     try:
-        release = _fetch_latest_release()
+        release = await _fetch_latest_release()
         tag = release.get("tag_name") or release.get("name") or ""
+        if not isinstance(tag, str) or not tag.strip():
+            raise ValueError("GitHub release did not include a version tag")
         latest_version = _normalize_version(tag)
         data.update(
             {
@@ -128,10 +153,18 @@ def get_update_check(cache_ttl_seconds: int = 21600) -> UpdateCheckData:
             }
         )
     except Exception as exc:
-        logger.warning(f"Update check failed: {exc}")
+        message = f"Unable to check GitHub Releases: {exc}"
+        logger.warning(message)
+        # Cache the failure briefly to avoid repeatedly contacting GitHub during
+        # an outage while still returning an explicit error to every client.
+        _update_check_cache["timestamp"] = now
+        _update_check_cache["data"] = None
+        _update_check_cache["error"] = message
+        raise UpdateCheckError(message) from exc
 
     _update_check_cache["timestamp"] = now
     _update_check_cache["data"] = data
+    _update_check_cache["error"] = None
     return data
 
 
@@ -180,32 +213,21 @@ def get_version_info():
     # Determine environment (development by default)
     environment = os.environ.get("GS_ENVIRONMENT", "development")
 
-    # Check if version is provided by environment (e.g., from the CI pipeline)
-    if "BUILD_VERSION" in os.environ:
-        version_info = {
-            "version": os.environ["BUILD_VERSION"],
-            "buildDate": os.environ.get("BUILD_DATE", get_build_date()),
-            "gitCommit": os.environ.get("GIT_COMMIT", "unknown"),
-            "environment": environment,
-        }
-    else:
-        # Otherwise generate a version from components
-        git_hash = get_git_revision_short_hash()
-        build_date = get_build_date()
+    # Docker sets these variables to empty strings when build args are omitted.
+    build_date = os.environ.get("BUILD_DATE") or get_build_date()
+    git_hash = os.environ.get("GIT_COMMIT") or get_git_revision_short_hash()
+    version = os.environ.get("BUILD_VERSION")
+    if not version:
         version_base = get_version_base()
-
-        # Include environment indicator in dev builds
         env_suffix = "" if environment == "production" else f"-{environment}"
         version = f"{version_base}{env_suffix}-{build_date}-{git_hash}"
 
-        version_info = {
-            "version": version,
-            "buildDate": build_date,
-            "gitCommit": git_hash,
-            "environment": environment,
-        }
-
-    return version_info
+    return {
+        "version": version,
+        "buildDate": build_date,
+        "gitCommit": git_hash,
+        "environment": environment,
+    }
 
 
 def _get_cpu_usage_percent_nonblocking(prime: bool = False) -> float:
@@ -271,13 +293,24 @@ def get_system_info(
             "usage_percent": disk.percent,
         }
 
+        # Prefer the distribution's human-readable name on Linux while keeping
+        # the existing kernel fields for diagnostics and non-Linux platforms.
+        os_pretty_name = None
+        try:
+            os_pretty_name = platform.freedesktop_os_release().get("PRETTY_NAME")
+        except (AttributeError, OSError):
+            pass
+
         # OS information
         os_info = {
             "system": platform.system(),  # e.g., 'Linux', 'Darwin', 'Windows'
             "release": platform.release(),
             "version": platform.version(),
+            "pretty_name": os_pretty_name,
         }
         result = {
+            "hostname": platform.node(),
+            "uptime_seconds": max(0, int(time.time() - psutil.boot_time())),
             "cpu": cpu_info,
             "memory": memory_info,
             "disk": disk_info,
@@ -385,6 +418,7 @@ def get_full_version_info():
 
     # Do not include live system info here; only provide static version data
     full_info = _version_info.copy()
+    full_info["aircraftDatabase"] = aircraft_database().info or None
     try:
         full_info["cpuArchitecture"] = platform.machine()
     except Exception:

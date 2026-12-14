@@ -17,27 +17,34 @@
 Tests for tlesync/utils.py utility functions.
 """
 
+import logging
 from datetime import datetime, timezone
 
 import pytest
 import requests
+from sqlalchemy import select
 
+from db.models import Groups, SatelliteGroupType
 from tlesync.utils import (
     create_final_success_message,
     create_initial_sync_state,
     create_progress_tracker,
     create_satellite_from_tle_data,
+    create_satellite_orbit_from_source_data,
     detect_duplicate_satellites,
+    detect_satellite_modifications,
     get_norad_id_from_tle,
     get_norad_ids,
     get_satellite_by_norad_id,
     get_transmitter_info_by_norad_id,
     normalize_satellite_ids,
+    orbit_fingerprint,
     parse_date,
     parse_norad_id_from_line1,
     resolve_sync_source_urls,
     simple_parse_3le,
     sync_fetch,
+    update_satellite_group_with_removal_detection,
 )
 
 
@@ -59,6 +66,14 @@ class TestParseNoradId:
         line1 = "1 99999U 98067A   23109.65481637  .00012345  00000-0  21914-3 0  9997"
         assert parse_norad_id_from_line1(line1) == 99999
 
+    def test_parse_norad_id_from_line1_alpha5(self):
+        line1 = "1 A0956U 26229B   26283.52765152  .00001496  00000-0  13368-3 0  9999"
+        assert parse_norad_id_from_line1(line1) == 100956
+
+    def test_parse_norad_id_from_line1_alpha5_skips_i(self):
+        line1 = "1 J0000U 26229B   26283.52765152  .00001496  00000-0  13368-3 0  9999"
+        assert parse_norad_id_from_line1(line1) == 180000
+
     def test_get_norad_id_from_tle_with_name(self):
         """Test extracting NORAD ID from 3LE format with name."""
         tle = """ISS (ZARYA)
@@ -71,6 +86,12 @@ class TestParseNoradId:
         tle = """1 25544U 98067A   23109.65481637  .00012345  00000-0  21914-3 0  9997
 2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.72125391563537"""
         assert get_norad_id_from_tle(tle) == 25544
+
+    def test_get_norad_id_from_tle_alpha5(self):
+        tle = """Surve-Yonsei-OE6ISP
+1 A0956U 26229B   26283.52765152  .00001496  00000-0  13368-3 0  9999
+2 A0956  97.6979  19.6361 0010065  81.6992 278.5371 14.97363145   525"""
+        assert get_norad_id_from_tle(tle) == 100956
 
     def test_get_norad_id_from_tle_with_extra_whitespace(self):
         """Test extracting NORAD ID with extra whitespace."""
@@ -115,6 +136,58 @@ class TestCreateSatelliteFromTleData:
 
         assert satellite.norad_id == 25544
         assert satellite.source == "tlesync"
+
+
+class TestCreateSatelliteOrbitFromSourceData:
+    """Orbit lifecycle timestamps distinguish fetching from changed data."""
+
+    @staticmethod
+    def _record(fetched_at, epoch="2026-09-30T01:00:00+00:00"):
+        return {
+            "model_kind": "omm",
+            "central_body": "earth",
+            "orbit_epoch": epoch,
+            "orbit_payload": {"NORAD_CAT_ID": "25544", "EPOCH": epoch},
+            "source_object_id": "1998-067A",
+            "fetched_at": fetched_at,
+        }
+
+    def test_fetch_updates_fetched_time_without_changing_content_time(self):
+        first_fetch = datetime(2026, 9, 30, 1, 5, tzinfo=timezone.utc)
+        second_fetch = datetime(2026, 9, 30, 2, 5, tzinfo=timezone.utc)
+        orbit = create_satellite_orbit_from_source_data(
+            self._record(first_fetch),
+            25544,
+        )
+
+        create_satellite_orbit_from_source_data(
+            self._record(second_fetch),
+            25544,
+            existing_orbit=orbit,
+        )
+
+        assert orbit.epoch == datetime(2026, 9, 30, 1, 0, tzinfo=timezone.utc)
+        assert orbit.first_seen_at == first_fetch
+        assert orbit.fetched_at == second_fetch
+        assert orbit.changed_at == first_fetch
+
+    def test_new_orbit_content_advances_changed_time(self):
+        first_fetch = datetime(2026, 9, 30, 1, 5, tzinfo=timezone.utc)
+        second_fetch = datetime(2026, 9, 30, 2, 5, tzinfo=timezone.utc)
+        orbit = create_satellite_orbit_from_source_data(
+            self._record(first_fetch),
+            25544,
+        )
+
+        create_satellite_orbit_from_source_data(
+            self._record(second_fetch, epoch="2026-09-30T02:00:00+00:00"),
+            25544,
+            existing_orbit=orbit,
+        )
+
+        assert orbit.first_seen_at == first_fetch
+        assert orbit.fetched_at == second_fetch
+        assert orbit.changed_at == second_fetch
 
 
 class TestSimpleParse3le:
@@ -272,6 +345,46 @@ class TestNormalizeSatelliteIds:
 
     def test_normalize_satellite_ids_rejects_invalid_value(self):
         assert normalize_satellite_ids("not-json") == []
+
+
+@pytest.mark.asyncio
+class TestUpdateSatelliteGroupWithRemovalDetection:
+    """Test system-group updates during orbital-source synchronization."""
+
+    async def test_existing_group_name_updates_when_source_name_changes(self, db_session):
+        existing_group = Groups(
+            name="Old Source Name",
+            identifier="source-identifier-1",
+            type=SatelliteGroupType.SYSTEM,
+            satellite_ids=[25544],
+        )
+        db_session.add(existing_group)
+        await db_session.commit()
+
+        class MockLogger:
+            def info(self, msg):
+                pass
+
+        removed = await update_satellite_group_with_removal_detection(
+            session=db_session,
+            tle_source_identifier="source-identifier-1",
+            satellite_ids=[25544, 43017],
+            group_name="Renamed Source Name",
+            logger=MockLogger(),
+        )
+        await db_session.commit()
+
+        result = await db_session.execute(
+            select(Groups).filter_by(
+                identifier="source-identifier-1",
+                type=SatelliteGroupType.SYSTEM,
+            )
+        )
+        updated_group = result.scalar_one()
+
+        assert updated_group.name == "Renamed Source Name"
+        assert updated_group.satellite_ids == [25544, 43017]
+        assert removed == {"satellites": [], "transmitters": []}
 
 
 class TestGetSatelliteByNoradId:
@@ -663,3 +776,27 @@ class TestResolveSyncSourceUrls:
     def test_list_filters_invalid_entries(self):
         value = ["http://one", "", "  ", 123, "http://two"]
         assert resolve_sync_source_urls(value, "http://default") == ["http://one", "http://two"]
+
+
+def test_omm_only_element_change_appears_in_modified_sync_results():
+    first = {
+        "model_kind": "omm",
+        "central_body": "earth",
+        "orbit_epoch": "2026-10-01T00:00:00Z",
+        "orbit_payload": {"NORAD_CAT_ID": "100000", "MEAN_MOTION": "15.0"},
+    }
+    orbit = create_satellite_orbit_from_source_data(first, 100000)
+    old_fingerprint = orbit_fingerprint(orbit)
+    updated = {**first, "orbit_payload": {**first["orbit_payload"], "MEAN_MOTION": "15.1"}}
+    create_satellite_orbit_from_source_data(updated, 100000, existing_orbit=orbit)
+
+    state = create_initial_sync_state()
+    changed = detect_satellite_modifications(
+        100000,
+        {"name": "OMM only", "orbit": orbit_fingerprint(orbit)},
+        {100000: {"name": "OMM only", "orbit": old_fingerprint}},
+        state,
+        logging.getLogger(__name__),
+    )
+    assert changed
+    assert list(state["modified"]["satellites"][0]["changes"]) == ["orbit"]

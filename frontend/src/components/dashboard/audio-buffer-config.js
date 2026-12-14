@@ -1,8 +1,12 @@
 // Centralized frontend audio buffering constants (UI playback path)
 
-export const AUDIO_WORKER_MAX_QUEUE_SIZE = 3;
-export const AUDIO_WORKER_MAX_QUEUE_FOR_CATCHUP = 5;
-export const AUDIO_WORKER_CATCHUP_RETAIN_CHUNKS = 2;
+// Lead applied when a VFO starts (or recovers from an underrun). Incoming
+// chunks are scheduled this far ahead of the AudioContext clock, so a main
+// thread stall shorter than this stays inaudible. Costs the same amount of
+// latency.
+export const AUDIO_JITTER_BUFFER_SECONDS = 0.15;
 
-export const AUDIO_AUTO_FLUSH_MAX_BUFFER_SECONDS = 0.65;
-export const AUDIO_AUTO_FLUSH_CHECK_INTERVAL_MS = 250;
+// Allow room for ordinary packet bursts before starting catch-up. Once
+// catching up, skip new chunks until scheduled playback approaches the target.
+export const AUDIO_MAX_BUFFER_SECONDS = 0.4;
+export const AUDIO_CATCHUP_TARGET_SECONDS = 0.2;

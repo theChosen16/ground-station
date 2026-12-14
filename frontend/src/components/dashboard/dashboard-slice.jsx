@@ -26,6 +26,7 @@ const rigsSlice = createSlice({
         isEditing: false,
         connecting: true,
         connected: false,
+        connectedAt: null,
         disconnected: false,
         reconnecting: false,
         reConnectAttempt: 0,
@@ -36,6 +37,7 @@ const rigsSlice = createSlice({
             total: 0,
         },
         showLocationSetupDialog: false,
+        manualRotatorDialogPosition: {x: 0, y: 0},
     },
     reducers: {
         setIsEditing: (state, action) => {
@@ -44,8 +46,13 @@ const rigsSlice = createSlice({
         setConnecting: (state, action) => {
             state.connecting = action.payload;
         },
-        setConnected: (state, action) => {
-            state.connected = action.payload;
+        setConnected: {
+            reducer: (state, action) => {
+                if (action.payload && (!state.connected || !state.connectedAt)) state.connectedAt = action.meta.connectedAt;
+                if (!action.payload) state.connectedAt = null;
+                state.connected = action.payload;
+            },
+            prepare: (connected) => ({ payload: connected, meta: { connectedAt: Date.now() } }),
         },
         setDisconnected: (state, action) => {
             state.disconnected = action.payload;
@@ -68,6 +75,29 @@ const rigsSlice = createSlice({
         setShowLocationSetupDialog: (state, action) => {
             state.showLocationSetupDialog = action.payload;
         },
+        setManualRotatorDialogPosition: (state, action) => {
+            const {x, y} = action.payload;
+            if (Number.isFinite(x) && Number.isFinite(y)) {
+                state.manualRotatorDialogPosition = {x, y};
+            }
+        },
+        resetRuntimeSessionState: (state) => {
+            // Force a clean runtime bootstrap for each authenticated session.
+            // Without this reset, logout/login cycles can briefly reuse stale
+            // "connected + data loaded" flags from the previous session.
+            state.connecting = true;
+            state.connected = false;
+            state.connectedAt = null;
+            state.disconnected = false;
+            state.reconnecting = false;
+            state.reConnectAttempt = 0;
+            state.connectionError = null;
+            state.initialDataLoading = true;
+            state.initialDataProgress = {
+                completed: 0,
+                total: 0,
+            };
+        },
     },
 });
 
@@ -82,6 +112,8 @@ export const {
     setInitialDataLoading,
     setInitialDataProgress,
     setShowLocationSetupDialog,
+    setManualRotatorDialogPosition,
+    resetRuntimeSessionState,
 } = rigsSlice.actions;
 
 export default rigsSlice.reducer;

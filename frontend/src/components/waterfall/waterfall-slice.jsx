@@ -32,84 +32,28 @@ const getDefaultWaterfallRendererMode = () => {
     return 'worker';
 };
 
-const SDR_PARAMS_CACHE_KEY = 'ground-station.waterfall.sdr-params.v1';
-const SDR_PARAMS_CACHE_VERSION = 1;
-
-function canCacheSDRParams(selectedSDRId) {
-    return Boolean(selectedSDRId) && selectedSDRId !== 'none' && selectedSDRId !== 'sigmf-playback';
-}
-
-function readSDRParamsCacheMap() {
-    try {
-        const raw = localStorage.getItem(SDR_PARAMS_CACHE_KEY);
-        if (!raw) {
-            return {};
-        }
-        const parsed = JSON.parse(raw);
-        if (parsed?.version !== SDR_PARAMS_CACHE_VERSION || typeof parsed?.items !== 'object' || parsed.items === null) {
-            return {};
-        }
-        return parsed.items;
-    } catch (error) {
-        console.warn('Failed to read SDR params cache from localStorage:', error);
-        return {};
-    }
-}
-
-function writeSDRParamsCacheMap(items) {
-    try {
-        localStorage.setItem(
-            SDR_PARAMS_CACHE_KEY,
-            JSON.stringify({
-                version: SDR_PARAMS_CACHE_VERSION,
-                items,
-            })
-        );
-    } catch (error) {
-        console.warn('Failed to write SDR params cache to localStorage:', error);
-    }
-}
-
-export function getCachedSDRConfigParameters(selectedSDRId) {
-    if (!canCacheSDRParams(selectedSDRId)) {
-        return null;
-    }
-    const items = readSDRParamsCacheMap();
-    return items?.[selectedSDRId] ?? null;
-}
-
-function setCachedSDRConfigParameters(selectedSDRId, data) {
-    if (!canCacheSDRParams(selectedSDRId) || !data) {
-        return;
-    }
-    const items = readSDRParamsCacheMap();
-    items[selectedSDRId] = data;
-    writeSDRParamsCacheMap(items);
-}
-
 export const getSDRConfigParameters = createAsyncThunk(
     'waterfall/getSDRConfigParameters',
-    async ({socket, selectedSDRId, forceRefresh = false}, {rejectWithValue}) => {
-        if (!forceRefresh) {
-            const cached = getCachedSDRConfigParameters(selectedSDRId);
-            if (cached) {
-                return cached;
-            }
-        }
+    async ({socket, selectedSDRId}, {rejectWithValue}) => {
+        // The backend cache owns freshness and serializes probes with worker startup.
         return new Promise((resolve, reject) => {
-            socket.emit('data_request', 'get-sdr-parameters', selectedSDRId, (response) => {
-                if (response.success) {
-                    setCachedSDRConfigParameters(selectedSDRId, response.data);
-                    resolve(response.data);
-                } else {
-                    reject(rejectWithValue(response.error));
-                }
-            });
+            socket.emit("api.call", {
+  cmd: 'get-sdr-parameters',
+  data: selectedSDRId
+}, response => {
+  if (response.success) {
+    resolve(response.data);
+  } else {
+    reject(rejectWithValue(response.error));
+  }
+});
         });
     }
 );
 
 function applySDRConfigParametersToState(state, payload, sdrId) {
+    // A probe can finish after the user has selected a different device.
+    if (sdrId !== state.selectedSDRId) return;
     state.gainValues = payload['gain_values'];
     state.sampleRateValues = payload['sample_rate_values'];
     if (sdrId) {
@@ -124,26 +68,52 @@ function applySDRConfigParametersToState(state, payload, sdrId) {
     state.hasSoapyAgc = payload['has_soapy_agc'];
 }
 
+function selectSDR(state, sdrId) {
+    if (state.selectedSDRId !== sdrId) {
+        // Capability choices and the selected port belong to one physical SDR.
+        // Clear them for normal selections as well as joins while parameters load.
+        state.gainValues = [];
+        state.sampleRateValues = [];
+        state.fftSizeValues = [];
+        state.fftWindowValues = [];
+        state.antennasList = { tx: [], rx: [] };
+        state.selectedAntenna = 'none';
+        state.hasBiasT = false;
+        state.hasTunerAgc = false;
+        state.hasRtlAgc = false;
+        state.hasSoapyAgc = false;
+        state.gettingSDRParameters = false;
+        state.liveFftTargetRate = null;
+    }
+    state.selectedSDRId = sdrId;
+}
+
 export const startRecording = createAsyncThunk(
     'waterfall/startRecording',
-    async ({socket, recordingName, selectedSDRId}, {getState, rejectWithValue}) => {
+    async ({socket, recordingName, selectedSDRId, decimationFactor = 1, storageFormat = 'cf32_le', recordingCenterFrequency = null}, {getState, rejectWithValue}) => {
         return new Promise((resolve, reject) => {
             const state = getState();
             const targetNoradId = state.targetSatTrack?.trackingState?.norad_id || '';
             const targetSatelliteName = state.targetSatTrack?.satelliteData?.details?.name || '';
 
-            socket.emit('sdr_data', 'start-recording', {
-                recordingName,
-                selectedSDRId,
-                targetSatelliteNoradId: targetNoradId,
-                targetSatelliteName: targetSatelliteName
-            }, (response) => {
-                if (response && response.success) {
-                    resolve(response.data);
-                } else {
-                    reject(rejectWithValue(response?.error || 'Failed to start recording'));
-                }
-            });
+            socket.emit("api.call", {
+  cmd: "sdr.start-recording",
+  data: {
+    recordingName,
+    selectedSDRId,
+    decimationFactor,
+    storageFormat,
+    recordingCenterFrequency,
+    targetSatelliteNoradId: targetNoradId,
+    targetSatelliteName: targetSatelliteName
+  }
+}, response => {
+  if (response && response.success) {
+    resolve(response.data);
+  } else {
+    reject(rejectWithValue(response?.error || 'Failed to start recording'));
+  }
+});
         });
     }
 );
@@ -152,41 +122,55 @@ export const stopRecording = createAsyncThunk(
     'waterfall/stopRecording',
     async ({socket, selectedSDRId, waterfallImage, skipAutoWaterfall}, {rejectWithValue}) => {
         return new Promise((resolve, reject) => {
-            socket.emit('sdr_data', 'stop-recording', {
-                selectedSDRId,
-                waterfallImage,
-                skipAutoWaterfall
-            }, (response) => {
-                if (response && response.success) {
-                    resolve(response.data);
-                } else {
-                    reject(rejectWithValue(response?.error || 'Failed to stop recording'));
-                }
-            });
+            socket.emit("api.call", {
+  cmd: "sdr.stop-recording",
+  data: {
+    selectedSDRId,
+    waterfallImage,
+    skipAutoWaterfall
+  }
+}, response => {
+  if (response && response.success) {
+    resolve(response.data);
+  } else {
+    reject(rejectWithValue(response?.error || 'Failed to stop recording'));
+  }
+});
         });
     }
 );
 
 export const saveWaterfallSnapshot = createAsyncThunk(
     'waterfall/saveWaterfallSnapshot',
-    async ({socket, waterfallImage, snapshotName}, {rejectWithValue}) => {
+    async ({socket, waterfallImage, snapshotName}, {getState, rejectWithValue}) => {
+        const target = getState().targetSatTrack;
+        // Snapshot pixels do not retain structured satellite identity. Save
+        // the current target alongside them so NORAD search remains possible.
+        const metadata = {
+            target_satellite_name: target?.satelliteData?.details?.name || '',
+            target_satellite_norad_id: target?.trackingState?.norad_id || '',
+        };
         return new Promise((resolve, reject) => {
-            socket.emit('sdr_data', 'save-waterfall-snapshot', {
-                waterfallImage,
-                snapshotName: snapshotName || ''
-            }, (response) => {
-                if (response && response.success) {
-                    resolve(response.data);
-                } else {
-                    reject(rejectWithValue(response?.error || 'Failed to save waterfall snapshot'));
-                }
-            });
+            socket.emit("api.call", {
+  cmd: "sdr.save-waterfall-snapshot",
+  data: {
+    waterfallImage,
+    snapshotName: snapshotName || '',
+    metadata,
+  }
+}, response => {
+  if (response && response.success) {
+    resolve(response.data);
+  } else {
+    reject(rejectWithValue(response?.error || 'Failed to save waterfall snapshot'));
+  }
+});
         });
     }
 );
 
 const initialState = {
-    waterfallRendererMode: getDefaultWaterfallRendererMode(), // 'worker' | 'dom-tiles'
+    waterfallRendererMode: getDefaultWaterfallRendererMode(), // internal: 'worker' | 'dom-tiles'
     fftDataOverflow: false,
     fftDataOverflowLimit: 20,
     colorMaps: getAvailableColorMaps(),
@@ -198,6 +182,8 @@ const initialState = {
     fftWindow: 'hanning',
     fftWindows: ['hanning', 'hamming', 'blackman', 'kaiser', 'bartlett'],
     fftAveraging: 1,
+    fftTargetRate: 8,
+    liveFftTargetRate: null,
     fftOverlapPercent: 50,
     fftOverlapDepth: 16,
     bandscopeSmoothing: 'medium',
@@ -208,13 +194,21 @@ const initialState = {
         28.0, 29.7, 32.8, 33.8, 36.4, 37.2, 38.6, 40.2, 42.1, 43.4, 43.9, 44.5, 48.0, 49.6],
     sampleRate: "none",
     centerFrequency: 100000000,
+    // Runtime request tracking is deliberately excluded from persisted settings.
+    sdrConfigRequestsById: {},
+    sdrConfirmedFrequencyById: {},
+    sdrConfigVersionsById: {},
     selectedOffsetMode: "",
     selectedOffsetValue: 0,
     errorMessage: null,
     errorDialogOpen: false,
     isStreaming: false,
+    joinedSdrId: null,
+    continuousObservation: null,
+    receivingSessionId: null,
+    backgroundStreaming: false,
     isPlaying: false,
-    targetFPS: 10,
+    targetFPS: 15,
     settingsDialogOpen: false,
     autoDBRange: false,
     gridEditable: false,
@@ -238,13 +232,14 @@ const initialState = {
     showLeftSideWaterFallAccessories: true,
     expandedPanels: ['recording', 'playback', 'sdr', 'freqControl', 'fft', 'vfo'],
     selectedSDRId: "none",
-    selectedTransmitterId: "none",
     startStreamingLoading: false,
     gettingSDRParameters: false,
     gainValues: [],
     sampleRateValues: [],
     sdrCapabilities: {},
     sdrSettingsById: {},
+    sdrBandwidthById: {},
+    sdrReceiverById: {},
     hasBiasT: false,
     hasTunerAgc: false,
     hasRtlAgc: false,
@@ -257,6 +252,7 @@ const initialState = {
     hasSoapyAgc: false,
     selectedAntenna: 'none',
     startStreamValidationErrors: {
+        sdr: false,
         gain: false,
         sampleRate: false,
         antenna: false,
@@ -269,6 +265,13 @@ const initialState = {
     recordingDuration: 0,
     recordingStartTime: null, // ISO timestamp when recording started
     recordingName: '',
+    recordingDecimationFactor: 1,
+    recordingStorageFormat: 'cf32_le',
+    // A selected recording band is optional. Keeping its offset (rather than
+    // an absolute frequency) lets it follow normal SDR tuning changes.
+    recordingBandSelectionEnabled: false,
+    recordingBandCenterOffsetHz: 0,
+    recordingBandDragStepHz: 1000,
     // Playback state
     selectedPlaybackRecording: null, // Selected recording for playback
     playbackRecordingPath: '', // Path to the selected recording file
@@ -284,6 +287,7 @@ const initialState = {
         satdump: true,
         satnogs: true,
         'gr-satellites': true,
+        tinygs: true,
     },
 };
 
@@ -319,6 +323,25 @@ export const waterfallSlice = createSlice({
         setCenterFrequency: (state, action) => {
             state.centerFrequency = action.payload;
         },
+        beginSDRConfigRequest: (state, action) => {
+            const { sdrId, request } = action.payload;
+            const previous = state.sdrConfigRequestsById[sdrId];
+            state.sdrConfigRequestsById[sdrId] = {
+                ...request,
+                pending: true,
+                confirmedSequence: previous?.origin === request.origin ? previous.confirmedSequence : 0,
+            };
+        },
+        finishSDRConfigRequest: (state, action) => {
+            const { sdrId, request, success } = action.payload;
+            const current = state.sdrConfigRequestsById[sdrId];
+            if (current?.origin !== request.origin || current.sequence !== request.sequence) return;
+            current.pending = false;
+            if (!success && state.selectedSDRId === sdrId
+                && state.sdrConfirmedFrequencyById[sdrId] !== undefined) {
+                state.centerFrequency = state.sdrConfirmedFrequencyById[sdrId];
+            }
+        },
         setSelectedOffsetMode: (state, action) => {
             state.selectedOffsetMode = action.payload;
         },
@@ -330,6 +353,25 @@ export const waterfallSlice = createSlice({
         },
         setIsStreaming: (state, action) => {
             state.isStreaming = action.payload;
+            if (!action.payload) {
+                state.liveFftTargetRate = null;
+                state.continuousObservation = null;
+                state.receivingSessionId = null;
+                state.backgroundStreaming = false;
+                state.isRecording = false;
+                state.recordingStartTime = null;
+                state.recordingDuration = 0;
+            }
+        },
+        setReceivingSession: (state, action) => {
+            state.receivingSessionId = action.payload?.session_id || null;
+            state.backgroundStreaming = Boolean(action.payload?.enabled);
+        },
+        setContinuousObservation: (state, action) => {
+            state.continuousObservation = action.payload;
+        },
+        setJoinedSdrId: (state, action) => {
+            state.joinedSdrId = action.payload;
         },
         setTargetFPS: (state, action) => {
             state.targetFPS = action.payload;
@@ -475,7 +517,14 @@ export const waterfallSlice = createSlice({
             state.expandedPanels = action.payload;
         },
         setSelectedSDRId(state, action) {
-            state.selectedSDRId = action.payload;
+            selectSDR(state, action.payload);
+        },
+        selectSdrForJoin(state, action) {
+            selectSDR(state, action.payload);
+        },
+        restoreSdrSelection(state, action) {
+            // A canceled selection must restore both its controls and capability lists.
+            Object.assign(state, action.payload);
         },
         setStartStreamingLoading(state, action) {
             state.startStreamingLoading = action.payload;
@@ -507,6 +556,7 @@ export const waterfallSlice = createSlice({
         setStartStreamValidationErrors(state, action) {
             const payload = action.payload || {};
             state.startStreamValidationErrors = {
+                sdr: Boolean(payload.sdr),
                 gain: Boolean(payload.gain),
                 sampleRate: Boolean(payload.sampleRate),
                 antenna: Boolean(payload.antenna),
@@ -514,6 +564,7 @@ export const waterfallSlice = createSlice({
         },
         clearStartStreamValidationErrors(state) {
             state.startStreamValidationErrors = {
+                sdr: false,
                 gain: false,
                 sampleRate: false,
                 antenna: false,
@@ -521,7 +572,7 @@ export const waterfallSlice = createSlice({
         },
         clearStartStreamValidationError(state, action) {
             const field = action.payload;
-            if (!['gain', 'sampleRate', 'antenna'].includes(field)) {
+            if (!['sdr', 'gain', 'sampleRate', 'antenna'].includes(field)) {
                 return;
             }
             state.startStreamValidationErrors[field] = false;
@@ -529,14 +580,14 @@ export const waterfallSlice = createSlice({
         setHasSoapyAgc(state, action) {
             state.hasSoapyAgc = action.payload;
         },
-        setSelectedTransmitterId(state, action) {
-            state.selectedTransmitterId = action.payload;
-        },
         setFFTdataOverflow: (state, action) => {
             state.fftDataOverflow = action.payload;
         },
         setFFTAveraging: (state, action) => {
             state.fftAveraging = action.payload;
+        },
+        setFFTTargetRate: (state, action) => {
+            state.fftTargetRate = action.payload;
         },
         setFFTOverlapPercent: (state, action) => {
             state.fftOverlapPercent = action.payload;
@@ -553,23 +604,101 @@ export const waterfallSlice = createSlice({
         updateSDRConfig: (state, action) => {
             // Update all SDR configuration parameters at once
             const config = action.payload;
-            if (config.center_freq !== undefined) state.centerFrequency = config.center_freq;
-            if (config.sample_rate !== undefined) state.sampleRate = config.sample_rate;
-            if (config.gain !== undefined) state.gain = config.gain;
-            if (config.fft_size !== undefined) state.fftSize = config.fft_size;
-            if (config.fft_window !== undefined) state.fftWindow = config.fft_window;
+            const version = state.sdrConfigVersionsById[config.sdr_id];
+            if (config.config_epoch && config.config_revision !== undefined) {
+                if (version?.epoch === config.config_epoch && config.config_revision < version.revision) return;
+                state.sdrConfigVersionsById[config.sdr_id] = {
+                    epoch: config.config_epoch, revision: config.config_revision,
+                };
+            }
+            const request = state.sdrConfigRequestsById[config.sdr_id];
+            const echo = config.config_request;
+            const ownEcho = request && echo?.origin === request.origin;
+            const staleEcho = ownEcho && echo.sequence < request.sequence;
+            if (config.center_freq !== undefined
+                && (!ownEcho || echo.sequence >= (request.confirmedSequence || 0))) {
+                state.sdrConfirmedFrequencyById[config.sdr_id] = config.center_freq;
+                if (ownEcho) request.confirmedSequence = echo.sequence;
+            }
+            // An old acceptance must not undo newer user input, even after the
+            // newer acknowledgement has already arrived. Explicit joins and
+            // conflict resolutions can still restore authoritative settings.
+            if (staleEcho && !config.force_live) return;
+            const protectFrequency = request?.pending && !echo && !config.force_live;
+            if (ownEcho && echo.sequence === request.sequence) request.pending = false;
+            if (request && (config.force_live || (echo && !ownEcho))) request.pending = false;
+            if (config.sdr_id && Object.prototype.hasOwnProperty.call(config, 'bandwidth_status')) {
+                state.sdrBandwidthById ??= {};
+                state.sdrBandwidthById[config.sdr_id] = config.bandwidth_status;
+            }
+            if (config.sdr_id && Object.prototype.hasOwnProperty.call(config, 'receiver_status')) {
+                state.sdrReceiverById ??= {};
+                state.sdrReceiverById[config.sdr_id] = config.receiver_status;
+            }
+            if (config.center_freq !== undefined && !protectFrequency) state.centerFrequency = config.center_freq;
+            if (config.sample_rate !== undefined) {
+                state.sampleRate = config.sample_rate;
+                if (!Array.isArray(state.sampleRateValues)) state.sampleRateValues = [];
+                if (!state.sampleRateValues.includes(config.sample_rate)) state.sampleRateValues.push(config.sample_rate);
+            }
+            if (config.gain !== undefined) {
+                state.gain = config.gain;
+                if (!Array.isArray(state.gainValues)) state.gainValues = [];
+                if (!state.gainValues.includes(config.gain)) state.gainValues.push(config.gain);
+            }
+            if (config.fft_size !== undefined) {
+                state.fftSize = config.fft_size;
+                if (!Array.isArray(state.fftSizeValues)) state.fftSizeValues = [];
+                if (!state.fftSizeValues.includes(config.fft_size)) state.fftSizeValues.push(config.fft_size);
+            }
+            if (config.fft_window !== undefined) {
+                state.fftWindow = config.fft_window;
+                if (!Array.isArray(state.fftWindowValues)) state.fftWindowValues = [];
+                if (!state.fftWindowValues.includes(config.fft_window)) state.fftWindowValues.push(config.fft_window);
+            }
             if (config.fft_overlap_percent !== undefined) {
                 state.fftOverlapPercent = config.fft_overlap_percent;
             }
             if (config.fft_overlap_depth !== undefined) {
                 state.fftOverlapDepth = config.fft_overlap_depth;
             }
+            if (config.fft_target_rate !== undefined) {
+                // The shared stream's rate does not replace this browser's preference.
+                state.liveFftTargetRate = config.fft_target_rate;
+            }
+            if (config.antenna !== undefined) {
+                // Config echoes describe a selection, not hardware capabilities.
+                // An old port must never become an available option on another SDR.
+                state.selectedAntenna = config.antenna;
+            }
+            if (config.recording_path !== undefined && config.sdr_id === 'sigmf-playback') {
+                state.playbackRecordingPath = config.recording_path;
+            }
+            if (config.offset_freq !== undefined) {
+                state.selectedOffsetValue = config.offset_freq;
+                const presetOffsets = new Set([
+                    -6800000000, 125000000, -10700000000, -9750000000, -1998000000, 120000000,
+                ]);
+                state.selectedOffsetMode = config.offset_freq === 0
+                    ? 'none'
+                    : (presetOffsets.has(Number(config.offset_freq)) ? String(config.offset_freq) : 'manual');
+            }
+            if (config.sdr_settings && config.sdr_id) {
+                if (!state.sdrSettingsById[config.sdr_id]) {
+                    state.sdrSettingsById[config.sdr_id] = { draft: {}, applied: {} };
+                }
+                if (state.joinedSdrId === config.sdr_id || config.force_live) {
+                    state.sdrSettingsById[config.sdr_id].draft = { ...config.sdr_settings };
+                }
+                state.sdrSettingsById[config.sdr_id].applied = { ...config.sdr_settings };
+            }
             if (config.bias_t !== undefined && config.sdr_id) {
                 if (!state.sdrSettingsById[config.sdr_id]) {
                     state.sdrSettingsById[config.sdr_id] = { draft: {}, applied: {} };
                 }
                 state.sdrSettingsById[config.sdr_id].applied.biasT = config.bias_t;
-                if (state.sdrSettingsById[config.sdr_id].draft.biasT === undefined) {
+                if (state.joinedSdrId === config.sdr_id || config.force_live
+                    || state.sdrSettingsById[config.sdr_id].draft.biasT === undefined) {
                     state.sdrSettingsById[config.sdr_id].draft.biasT = config.bias_t;
                 }
             }
@@ -578,7 +707,8 @@ export const waterfallSlice = createSlice({
                     state.sdrSettingsById[config.sdr_id] = { draft: {}, applied: {} };
                 }
                 state.sdrSettingsById[config.sdr_id].applied.tunerAgc = config.tuner_agc;
-                if (state.sdrSettingsById[config.sdr_id].draft.tunerAgc === undefined) {
+                if (state.joinedSdrId === config.sdr_id || config.force_live
+                    || state.sdrSettingsById[config.sdr_id].draft.tunerAgc === undefined) {
                     state.sdrSettingsById[config.sdr_id].draft.tunerAgc = config.tuner_agc;
                 }
             }
@@ -587,7 +717,8 @@ export const waterfallSlice = createSlice({
                     state.sdrSettingsById[config.sdr_id] = { draft: {}, applied: {} };
                 }
                 state.sdrSettingsById[config.sdr_id].applied.rtlAgc = config.rtl_agc;
-                if (state.sdrSettingsById[config.sdr_id].draft.rtlAgc === undefined) {
+                if (state.joinedSdrId === config.sdr_id || config.force_live
+                    || state.sdrSettingsById[config.sdr_id].draft.rtlAgc === undefined) {
                     state.sdrSettingsById[config.sdr_id].draft.rtlAgc = config.rtl_agc;
                 }
             }
@@ -596,7 +727,8 @@ export const waterfallSlice = createSlice({
                     state.sdrSettingsById[config.sdr_id] = { draft: {}, applied: {} };
                 }
                 state.sdrSettingsById[config.sdr_id].applied.soapyAgc = config.soapy_agc;
-                if (state.sdrSettingsById[config.sdr_id].draft.soapyAgc === undefined) {
+                if (state.joinedSdrId === config.sdr_id || config.force_live
+                    || state.sdrSettingsById[config.sdr_id].draft.soapyAgc === undefined) {
                     state.sdrSettingsById[config.sdr_id].draft.soapyAgc = config.soapy_agc;
                 }
             }
@@ -616,6 +748,21 @@ export const waterfallSlice = createSlice({
         },
         setRecordingName: (state, action) => {
             state.recordingName = action.payload;
+        },
+        setRecordingDecimationFactor: (state, action) => {
+            state.recordingDecimationFactor = action.payload;
+        },
+        setRecordingStorageFormat: (state, action) => {
+            state.recordingStorageFormat = action.payload;
+        },
+        setRecordingBandSelectionEnabled: (state, action) => {
+            state.recordingBandSelectionEnabled = action.payload;
+        },
+        setRecordingBandCenterOffsetHz: (state, action) => {
+            state.recordingBandCenterOffsetHz = action.payload;
+        },
+        setRecordingBandDragStepHz: (state, action) => {
+            state.recordingBandDragStepHz = action.payload;
         },
         setRecordingStartTime: (state, action) => {
             state.recordingStartTime = action.payload;
@@ -668,9 +815,10 @@ export const waterfallSlice = createSlice({
                     satdump: true,
                     satnogs: true,
                     'gr-satellites': true,
+                    tinygs: true,
                 };
             }
-            if (source && Object.prototype.hasOwnProperty.call(state.showBookmarkSources, source)) {
+            if (source && (source === 'tinygs' || Object.prototype.hasOwnProperty.call(state.showBookmarkSources, source))) {
                 state.showBookmarkSources[source] = value;
             }
         },
@@ -690,11 +838,13 @@ export const waterfallSlice = createSlice({
                 state.errorMessage = null;
             })
             .addCase(getSDRConfigParameters.fulfilled, (state, action) => {
-                state.gettingSDRParameters = false;
                 const sdrId = action.meta?.arg?.selectedSDRId;
+                if (sdrId !== state.selectedSDRId) return;
+                state.gettingSDRParameters = false;
                 applySDRConfigParametersToState(state, action.payload, sdrId);
             })
             .addCase(getSDRConfigParameters.rejected, (state, action) => {
+                if (action.meta?.arg?.selectedSDRId !== state.selectedSDRId) return;
                 state.gettingSDRParameters = false;
                 state.errorMessage = action.payload;
             })
@@ -724,7 +874,12 @@ export const waterfallSlice = createSlice({
     }
 });
 
+export const selectEffectiveFftTargetRate = ({ waterfall }) =>
+    (waterfall.isStreaming ? waterfall.liveFftTargetRate : null) ?? waterfall.fftTargetRate;
+
 export const {
+    beginSDRConfigRequest,
+    finishSDRConfigRequest,
     setFFTdataOverflow,
     setColorMap,
     setWaterfallRendererMode,
@@ -733,6 +888,7 @@ export const {
     setFFTSize,
     setFFTSizeOptions,
     setFFTAveraging,
+    setFFTTargetRate,
     setFFTOverlapPercent,
     setFFTOverlapDepth,
     setBandscopeSmoothing,
@@ -743,6 +899,9 @@ export const {
     setCenterFrequency,
     setErrorMessage,
     setIsStreaming,
+    setJoinedSdrId,
+    setContinuousObservation,
+    setReceivingSession,
     setTargetFPS,
     setIsPlaying,
     setSettingsDialogOpen,
@@ -765,6 +924,8 @@ export const {
     setWaterFallPositionX,
     setExpandedPanels,
     setSelectedSDRId,
+    selectSdrForJoin,
+    restoreSdrSelection,
     setStartStreamingLoading,
     setErrorDialogOpen,
     setWaterFallCanvasHeight,
@@ -778,7 +939,6 @@ export const {
     clearStartStreamValidationErrors,
     clearStartStreamValidationError,
     setHasSoapyAgc,
-    setSelectedTransmitterId,
     setSelectedOffsetMode,
     setSelectedOffsetValue,
     setShowRotatorDottedLines,
@@ -786,6 +946,11 @@ export const {
     setIsRecording,
     setRecordingDuration,
     setRecordingName,
+    setRecordingDecimationFactor,
+    setRecordingStorageFormat,
+    setRecordingBandSelectionEnabled,
+    setRecordingBandCenterOffsetHz,
+    setRecordingBandDragStepHz,
     setRecordingStartTime,
     incrementRecordingDuration,
     setSelectedPlaybackRecording,

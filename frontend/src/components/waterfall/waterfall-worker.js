@@ -22,6 +22,7 @@
 import { getColorForPower } from './worker-modules/color-maps.js';
 import { updateSmoothedFftData } from './worker-modules/smoothing.js';
 import { storeFFTDataInHistory, autoScaleDbRange } from './worker-modules/auto-scaling.js';
+import { createFftRateMeter } from './fft-rate.js';
 import {
     drawBandscope as drawBandscopeModule,
     updateWaterfallLeftMargin as updateWaterfallLeftMarginModule
@@ -36,6 +37,9 @@ let waterfallCtx = null;
 let ringCanvas = null;
 let ringCtx = null;
 let ringHeadY = 0; // points to the next row to write (newest row will be at ringHeadY after write-1)
+// Transparent ring that keeps rotator markers aligned with their FFT rows.
+let rotatorOverlayCanvas = null;
+let rotatorOverlayCtx = null;
 let bandscopeCtx = null;
 let dBAxisCtx = null;
 let waterFallLeftMarginCtx = null;
@@ -45,23 +49,19 @@ let leftMarginStateCtx = null;
 let bandscopeZoomScale = 1;
 let targetFPS = 15;
 let fftData = new Array(1024).fill(-120);
+let hasReceivedFftData = false;
 let fftSize = 8192;
 let colorMap = 'cosmic';
 let dbRange = [-120, 30];
 let scrollOffset = 0;
 let imageData = null;
 // colorCache now in color-maps.js module
-let fftUpdateCount = 0;
-let fftRateStartTime = Date.now();
-let fftUpdatesPerSecond = 0;
+let fftRateMeter = createFftRateMeter();
 let fftRateIntervalId = null;
-let binsUpdateCount = 0;
-let binsPerSecond = 0;
 let lastBandscopeDrawTime = 0;
 let bandscopeDrawInterval = 200;
 // Internal switch: default is per-FFT updates (no rate limiting).
 let bandscopeRateLimitEnabled = false;
-let dottedLineImageData = null;
 let rotatorEventQueue = [];
 let lastTimestamp = new Date();
 let timezone = 'UTC';
@@ -134,10 +134,13 @@ let smoothedFftData = new Array(1024).fill(-120);
 let palette = null; // Uint8Array of length 256*3
 let paletteDirty = true;
 let presentLoopRunning = false;
-let presentRafId = null;
 let presentTimeoutId = null;
 let pendingRowsToPresent = 0;
 let needsPresent = false;
+// Only presentation is clipped; the ring retains history for resizing and snapshots.
+let visibleWaterfallHeight = null;
+const ROTATOR_MARKER_DASH_WIDTH = 4;
+const ROTATOR_MARKER_DASH_GAP = 12;
 
 function initLeftMarginStateCanvas(options = {}) {
     if (!waterfallLeftMarginCanvas) return;
@@ -180,17 +183,94 @@ function advanceHeadlessLeftMargin() {
     const marginResult = updateWaterfallLeftMarginModule({
         waterFallLeftMarginCtx: leftMarginStateCtx,
         waterfallLeftMarginCanvas: leftMarginStateCanvas,
-        waterfallCanvas: null,
-        waterfallCtx: null,
         rotatorEventQueue,
-        showRotatorDottedLines,
         theme,
         timezone,
         lastTimestamp,
-        dottedLineImageData: null,
         recordingDatetime
     });
     lastTimestamp = marginResult.lastTimestamp;
+    if (marginResult.hasRotatorEvent) {
+        stampRotatorOverlayRow(ringHeadY);
+    }
+}
+
+function initializeRotatorOverlay(width, height, reset) {
+    const needsCreate = !rotatorOverlayCanvas
+        || rotatorOverlayCanvas.width !== width
+        || rotatorOverlayCanvas.height !== height;
+
+    if (needsCreate) {
+        rotatorOverlayCanvas = new OffscreenCanvas(width, height);
+        rotatorOverlayCtx = rotatorOverlayCanvas.getContext('2d', {
+            alpha: true,
+            desynchronized: true,
+            willReadFrequently: false,
+        });
+    }
+
+    if (rotatorOverlayCtx && (needsCreate || reset)) {
+        rotatorOverlayCtx.clearRect(0, 0, width, height);
+    }
+}
+
+function stampRotatorOverlayRow(y) {
+    if (!showRotatorDottedLines || !rotatorOverlayCtx || !rotatorOverlayCanvas) {
+        return;
+    }
+
+    // The overlay uses the same ring coordinates as FFT rows, so the marker
+    // follows the waterfall through every composition and CSS transform.
+    rotatorOverlayCtx.clearRect(0, y, rotatorOverlayCanvas.width, 1);
+    rotatorOverlayCtx.fillStyle = 'rgba(255, 255, 255, 0.5)';
+    for (let x = 0; x < rotatorOverlayCanvas.width; x += ROTATOR_MARKER_DASH_GAP) {
+        rotatorOverlayCtx.fillRect(x, y, ROTATOR_MARKER_DASH_WIDTH, 1);
+    }
+}
+
+function composeWaterfall(fullHeight = false) {
+    if (!waterfallCanvas) return;
+
+    const h = waterfallCanvas.height;
+    const presentRows = fullHeight || visibleWaterfallHeight === null
+        ? h
+        : Math.min(h, visibleWaterfallHeight);
+    if (presentRows <= 0) return;
+    if (!waterfallCtx || !ringCanvas) return;
+
+    // Ring coordinates rotate, so a row below the visible boundary can still
+    // be the newest row. Crop only the final composition, including wraparound.
+    const w = waterfallCanvas.width;
+    const topStart = ringHeadY;
+    const heightA = Math.min(presentRows, h - topStart);
+    const heightB = presentRows - heightA;
+
+    if (heightA > 0) {
+        waterfallCtx.drawImage(ringCanvas, 0, topStart, w, heightA, 0, 0, w, heightA);
+    }
+    if (heightB > 0) {
+        waterfallCtx.drawImage(ringCanvas, 0, 0, w, heightB, 0, heightA, w, heightB);
+    }
+
+    // Draw the transparent marker ring after the FFT pixels. Keeping this in
+    // worker canvas space makes it inherit the existing zoom and pan exactly.
+    if (!showRotatorDottedLines || !rotatorOverlayCanvas) {
+        return;
+    }
+    if (heightA > 0) {
+        waterfallCtx.drawImage(rotatorOverlayCanvas, 0, topStart, w, heightA, 0, 0, w, heightA);
+    }
+    if (heightB > 0) {
+        waterfallCtx.drawImage(rotatorOverlayCanvas, 0, 0, w, heightB, 0, heightA, w, heightB);
+    }
+}
+
+function attachWaterfallContext() {
+    waterfallCtx = waterfallCanvas?.getContext('2d', {
+        alpha: true,
+        desynchronized: true,
+        willReadFrequently: false,
+    }) || null;
 }
 
 function rebuildPalette() {
@@ -224,11 +304,7 @@ self.onmessage = function(eventMessage) {
             bandscopeCanvas = eventMessage.data.bandscopeCanvas;
             dBAxisCanvas = eventMessage.data.dBAxisCanvas;
             waterfallLeftMarginCanvas = eventMessage.data.waterfallLeftMarginCanvas;
-            waterfallCtx = waterfallCanvas.getContext('2d', {
-                alpha: true,
-                desynchronized: true,
-                willReadFrequently: false, // true breaks Webview on android and Hermit browser
-            });
+            attachWaterfallContext();
             bandscopeCtx = bandscopeCanvas.getContext('2d', {
                 alpha: true,
                 desynchronized: true,
@@ -245,8 +321,6 @@ self.onmessage = function(eventMessage) {
                 willReadFrequently: false, // true breaks Webview on android and Hermit browser
             });
 
-            // Waterfall is pixel-accurate; disable smoothing for best performance
-            waterfallCtx.imageSmoothingEnabled = false;
             // Note: imageSmoothingQuality is ignored when smoothing is disabled
             bandscopeCtx.imageSmoothingEnabled = true;
             bandscopeCtx.imageSmoothingQuality = 'high';
@@ -255,6 +329,11 @@ self.onmessage = function(eventMessage) {
 
             // Preserve ring-buffer history when (re)attaching visible canvases.
             setupCanvas(eventMessage.data.config, { preserveRing: true });
+            composeWaterfall();
+            // A stopped stream has no next FFT frame to paint these new canvases.
+            if (hasReceivedFftData) {
+                throttledDrawBandscope(true);
+            }
 
             // Start monitoring when canvas is initialized
             startFftRateMonitoring();
@@ -266,7 +345,17 @@ self.onmessage = function(eventMessage) {
             startFftRateMonitoring();
             break;
 
+        case 'replaceWaterfallCanvas':
+            waterfallCanvas = eventMessage.data.waterfallCanvas;
+            attachWaterfallContext();
+            setupCanvas(eventMessage.data.config, { preserveRing: true });
+            composeWaterfall();
+            break;
+
         case 'start':
+            // Rotator markers describe the current stream. Drop any status
+            // changes accumulated while the waterfall was idle.
+            rotatorEventQueue = [];
             // Reset auto-scale flags/history for new sessions
             hasPerformedInitialAutoScale = false;
             waterfallHistory = []; // Clear any existing history
@@ -283,20 +372,31 @@ self.onmessage = function(eventMessage) {
             updateFPS(eventMessage.data.fps || eventMessage.data?.data?.fps);
             break;
 
+        case 'setVisibleWaterfallHeight': {
+            const height = Number(eventMessage.data.height);
+            if (!Number.isFinite(height) || height < 0) break;
+            const nextHeight = Math.floor(height);
+            if (visibleWaterfallHeight === nextHeight) break;
+            visibleWaterfallHeight = nextHeight;
+            // A resize can reveal older rows while streaming is paused.
+            composeWaterfall();
+            break;
+        }
+
         case 'toggleRotatorDottedLines':
             // Toggle the visibility of dotted lines for rotator events
-            showRotatorDottedLines = eventMessage.data.show;
+            showRotatorDottedLines = Boolean(eventMessage.data.show);
+            // Recompose immediately so hiding or showing existing markers does
+            // not require another FFT frame.
+            composeWaterfall();
             break;
 
         case 'updateFFTData': {
-            // Increment the counter for rate calculation
-            fftUpdateCount++;
-
-            // Increment the fft bin counter
-            binsUpdateCount += eventMessage.data.fft.length;
+            fftRateMeter.record(eventMessage.data.fft.length);
 
             // Store the new FFT data
             fftData = eventMessage.data.fft;
+            hasReceivedFftData = true;
 
             // Update playback timing info if present (for playback mode)
             if (eventMessage.data.recording_datetime) {
@@ -496,6 +596,8 @@ self.onmessage = function(eventMessage) {
             // Capture waterfall canvas as PNG
             if (waterfallCanvas && waterfallCtx) {
                 try {
+                    // Snapshots still use the complete retained history.
+                    composeWaterfall(true);
                     // Get the original canvas dimensions
                     const originalWidth = waterfallCanvas.width;
                     const originalHeight = waterfallCanvas.height;
@@ -557,7 +659,7 @@ self.onmessage = function(eventMessage) {
 // Store FFT data in history for auto-scaling analysis
 
 // Function to throttle bandscope drawing
-function throttledDrawBandscope() {
+function throttledDrawBandscope(force = false) {
     if (!bandscopeCtx || !bandscopeCanvas || !dBAxisCtx || !dBAxisCanvas) {
         return;
     }
@@ -565,7 +667,7 @@ function throttledDrawBandscope() {
     const now = Date.now();
 
     // Draw on every FFT frame unless internal rate limiting is enabled.
-    const canDrawNow = !bandscopeRateLimitEnabled || now - lastBandscopeDrawTime >= bandscopeDrawInterval;
+    const canDrawNow = force || !bandscopeRateLimitEnabled || now - lastBandscopeDrawTime >= bandscopeDrawInterval;
     if (canDrawNow) {
         // Compute smoothing only when the bandscope is actually redrawn.
         // This avoids expensive per-packet smoothing work when FFT ingest
@@ -600,40 +702,26 @@ function throttledDrawBandscope() {
 function startFftRateMonitoring() {
     stopFftRateMonitoring();
 
-    // Reset counters
-    fftUpdateCount = 0;
-    renderWaterfallCount = 0; // Reset renderWaterfall counter
-    fftRateStartTime = Date.now();
+    fftRateMeter = createFftRateMeter();
+    renderWaterfallCount = 0;
+    let lastReport = performance.now();
 
     // Calculate and report rate every second
     fftRateIntervalId = setInterval(() => {
-        const now = Date.now();
-        const elapsedSeconds = (now - fftRateStartTime) / 1000;
-
-        // Calculate rates
-        fftUpdatesPerSecond = fftUpdateCount / elapsedSeconds;
+        const now = performance.now();
+        const elapsedSeconds = (now - lastReport) / 1000;
         const renderWaterfallPerSecond = renderWaterfallCount / elapsedSeconds;
 
-        // Calculate bins per second
-        binsPerSecond = binsUpdateCount / elapsedSeconds;
-
-        // Report the rates to the main thread
         self.postMessage({
             type: 'metrics',
             data: {
-                fftUpdatesPerSecond: parseFloat(fftUpdatesPerSecond.toFixed(1)),
-                binsPerSecond: binsPerSecond,
-                renderWaterfallPerSecond: parseFloat(renderWaterfallPerSecond.toFixed(1)),
-                totalUpdates: fftUpdateCount,
-                timeElapsed: elapsedSeconds,
+                ...fftRateMeter.read(now),
+                renderWaterfallPerSecond: Number(renderWaterfallPerSecond.toFixed(1)),
             }
         });
 
-        // Reset for next interval
-        fftUpdateCount = 0;
         renderWaterfallCount = 0;
-        binsUpdateCount = 0;
-        fftRateStartTime = now;
+        lastReport = now;
     }, 1000);
 }
 
@@ -685,6 +773,8 @@ function setupCanvas(config = {}, options = {}) {
         needsPresent = false;
     }
 
+    initializeRotatorOverlay(width, height, shouldResetRing);
+
     // Initialize imageData from the ring context, so headless mode can render too.
     if (!imageData || imageData.width !== width) {
         imageData = ringCtx?.createImageData(width, 1) || null;
@@ -721,6 +811,7 @@ function setupCanvas(config = {}, options = {}) {
 
     // Clear visible canvas when attached.
     if (waterfallCtx && waterfallCanvas) {
+        waterfallCtx.imageSmoothingEnabled = false;
         waterfallCtx.fillStyle = theme.palette.background.default;
         waterfallCtx.fillRect(0, 0, waterfallCanvas.width, waterfallCanvas.height);
     }
@@ -743,8 +834,8 @@ function startRendering(fps) {
     // Clear any existing loop first
     stopRendering();
 
-    // Clear last rotator events
-    rotatorEventQueue = [];
+    // Keep markers received while the worker was starting. The first FFT row
+    // should show the current rotator state even when tracking began first.
 
     targetFPS = fps;
     startPresentLoop();
@@ -766,13 +857,9 @@ function startPresentLoop() {
 
 function stopPresentLoop() {
     presentLoopRunning = false;
-    if (presentRafId !== null && typeof self.cancelAnimationFrame === 'function') {
-        self.cancelAnimationFrame(presentRafId);
-    }
     if (presentTimeoutId !== null) {
         clearTimeout(presentTimeoutId);
     }
-    presentRafId = null;
     presentTimeoutId = null;
     pendingRowsToPresent = 0;
     needsPresent = false;
@@ -781,19 +868,20 @@ function stopPresentLoop() {
 function scheduleNextPresent() {
     if (!presentLoopRunning) return;
 
-    if (typeof self.requestAnimationFrame === 'function') {
-        presentRafId = self.requestAnimationFrame(presentTick);
-        return;
-    }
-
-    // Fallback for environments without rAF support in workers
-    presentTimeoutId = setTimeout(presentTick, 16);
+    // Android WebView-derived browsers can expose worker rAF but stall it.
+    // Use a target-FPS timer so pending rows keep presenting without relying
+    // on compositor-driven callbacks inside the worker.
+    const intervalMs = Math.max(1, Math.round(1000 / (Number(targetFPS) || 10)));
+    presentTimeoutId = setTimeout(presentTick, intervalMs);
 }
 
 function presentTick() {
     if (!presentLoopRunning) return;
-    presentWaterfall();
+    // Let drawing use the current interval instead of adding its duration to
+    // the next delay. Keep just one pending timer, including when a draw runs
+    // over budget, so stop/FPS changes can still cancel the next presentation.
     scheduleNextPresent();
+    presentWaterfall();
 }
 
 function ingestWaterfallRow(frame) {
@@ -806,6 +894,9 @@ function ingestWaterfallRow(frame) {
     ringHeadY = (ringHeadY - 1 + h) % h;
 
     // Render the new row in the ring buffer and mark presentation as needed.
+    // A ring slot is about to receive a new FFT row, so discard any marker
+    // from its previous trip through the ring before it can wrap into view.
+    rotatorOverlayCtx?.clearRect(0, ringHeadY, ringCanvas.width, 1);
     renderFFTRowIntoRing(frame, ringHeadY);
     if (waterfallCanvas && waterfallCtx) {
         pendingRowsToPresent = Math.min(pendingRowsToPresent + 1, ringCanvas.height);
@@ -823,46 +914,29 @@ function presentWaterfall() {
     // Increment the counter for rate calculation
     renderWaterfallCount++;
 
-    // Composite the ring buffer to the visible canvas with the NEWEST row at the TOP
-    // The newest row is at ringHeadY, so start composition there
-    const h = waterfallCanvas.height;
-    const w = waterfallCanvas.width;
-    const topStart = ringHeadY; // row index in ring that should appear at y=0
-    const heightA = h - topStart;
-
-    // Segment A: from topStart..h-1 -> to y=0..heightA-1 (places newest row at the very top)
-    if (heightA > 0) {
-        waterfallCtx.drawImage(ringCanvas, 0, topStart, w, heightA, 0, 0, w, heightA);
-    }
-    // Segment B: from 0..topStart-1 -> to y=heightA..h-1
-    if (topStart > 0) {
-        waterfallCtx.drawImage(ringCanvas, 0, 0, w, topStart, 0, heightA, w, topStart);
-    }
-
     // Left margin should advance one pixel per ingested waterfall row.
     if (pendingRowsToPresent > 0) {
         for (let i = 0; i < pendingRowsToPresent; i++) {
             const marginResult = updateWaterfallLeftMarginModule({
                 waterFallLeftMarginCtx,
                 waterfallLeftMarginCanvas,
-                waterfallCanvas,
-                waterfallCtx,
                 rotatorEventQueue,
-                showRotatorDottedLines,
                 theme,
                 timezone,
                 lastTimestamp,
-                dottedLineImageData,
                 recordingDatetime  // Pass recording datetime for playback mode
             });
             lastTimestamp = marginResult.lastTimestamp;
-            dottedLineImageData = marginResult.dottedLineImageData;
+            if (marginResult.hasRotatorEvent) {
+                stampRotatorOverlayRow(ringHeadY);
+            }
         }
         // Keep persistent left-margin state aligned with what was rendered visibly.
         if (leftMarginStateCtx && leftMarginStateCanvas && waterfallLeftMarginCanvas) {
             leftMarginStateCtx.drawImage(waterfallLeftMarginCanvas, 0, 0);
         }
     }
+    composeWaterfall();
     pendingRowsToPresent = 0;
     needsPresent = false;
 

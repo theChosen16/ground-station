@@ -4,17 +4,25 @@
 
 import { test, expect } from '@playwright/test';
 
+async function ensureSourcesPageReady(page) {
+  const addButton = page.getByRole('button', { name: /^add$/i }).first();
+  // /admin/satellites/sources now renders the Sources page directly. The old
+  // nested Sync Now / Sources tablist is no longer part of this route.
+  await expect(addButton).toBeVisible({ timeout: 15000 });
+}
+
 test.describe('TLE Sources', () => {
   test.beforeEach(async ({ page }) => {
-    await page.goto('/satellites/orbital-sources');
+    await page.goto('/admin/satellites/sources');
     await page.waitForLoadState('domcontentloaded');
+    await ensureSourcesPageReady(page);
   });
 
   test('should display TLE sources page', async ({ page }) => {
     await page.waitForTimeout(2000);
 
     // Verify we're on the TLE sources page
-    expect(page.url()).toContain('/satellites/orbital-sources');
+    expect(page.url()).toContain('/admin/satellites/sources');
   });
 
   test('should have TLE source management controls', async ({ page }) => {
@@ -43,7 +51,7 @@ test.describe('TLE Sources', () => {
 
 test.describe('Satellites Management', () => {
   test.beforeEach(async ({ page }) => {
-    await page.goto('/satellites/satellites');
+    await page.goto('/admin/satellites/catalog');
     await page.waitForLoadState('domcontentloaded');
   });
 
@@ -51,7 +59,7 @@ test.describe('Satellites Management', () => {
     await page.waitForTimeout(2000);
 
     // Verify we're on the satellites page
-    expect(page.url()).toContain('/satellites/satellites');
+    expect(page.url()).toContain('/admin/satellites/catalog');
   });
 
   test('should have satellite list or grid', async ({ page }) => {
@@ -86,13 +94,13 @@ test.describe('Satellites Management', () => {
     await expect(content).toBeVisible();
 
     // Page should be loaded
-    expect(page.url()).toContain('/satellites/satellites');
+    expect(page.url()).toContain('/admin/satellites/catalog');
   });
 });
 
 test.describe('Satellite Groups', () => {
   test.beforeEach(async ({ page }) => {
-    await page.goto('/satellites/groups');
+    await page.goto('/admin/satellites/groups');
     await page.waitForLoadState('domcontentloaded');
   });
 
@@ -135,19 +143,19 @@ test.describe('Satellite Groups', () => {
 test.describe('Satellite Navigation Flow', () => {
   test('should navigate between satellite pages', async ({ page }) => {
     // TLE Sources
-    await page.goto('/satellites/orbital-sources');
+    await page.goto('/admin/satellites/sources');
     await page.waitForLoadState('networkidle');
-    expect(page.url()).toContain('/satellites/orbital-sources');
+    expect(page.url()).toContain('/admin/satellites/sources');
 
     // Satellites
-    await page.goto('/satellites/satellites');
+    await page.goto('/admin/satellites/catalog');
     await page.waitForLoadState('networkidle');
-    expect(page.url()).toContain('/satellites/satellites');
+    expect(page.url()).toContain('/admin/satellites/catalog');
 
     // Groups
-    await page.goto('/satellites/groups');
+    await page.goto('/admin/satellites/groups');
     await page.waitForLoadState('networkidle');
-    expect(page.url()).toContain('/satellites/groups');
+    expect(page.url()).toContain('/admin/satellites/groups');
   });
 
 });
@@ -155,17 +163,17 @@ test.describe('Satellite Navigation Flow', () => {
 test.describe('Satellite Info Page', () => {
   test('should handle direct satellite info navigation with NORAD ID', async ({ page }) => {
     // Test with a common satellite NORAD ID (ISS = 25544)
-    await page.goto('/satellite/25544');
+    await page.goto('/satellites/25544');
     await page.waitForLoadState('domcontentloaded');
     await page.waitForTimeout(2000);
 
     // Should navigate to satellite info page
-    expect(page.url()).toContain('/satellite/25544');
+    expect(page.url()).toContain('/satellites/25544');
   });
 
   test('should display satellite information when valid NORAD ID provided', async ({ page }) => {
     // Navigate to a satellite info page
-    await page.goto('/satellite/25544');
+    await page.goto('/satellites/25544');
     await page.waitForLoadState('domcontentloaded');
     await page.waitForTimeout(3000);
 
@@ -177,21 +185,24 @@ test.describe('Satellite Info Page', () => {
 
 test.describe('Satellite List CRUD', () => {
   test('should allow adding, editing, and deleting a satellite', async ({ page }) => {
-    await page.goto('/satellites/satellites');
+    await page.goto('/admin/satellites/catalog');
     await page.waitForLoadState('domcontentloaded');
 
-    const baseId = Date.now() % 100000;
-    const noradId = String(80000 + baseId);
+    // Keep a deterministic 5-digit NORAD ID to avoid invalid values.
+    const noradId = String(10000 + (Date.now() % 90000));
     const name = `E2E Sat ${noradId}`;
     const updatedName = `${name} Updated`;
     const tle1 = '1 25544U 98067A   20029.54791585  .00001264  00000-0  29621-4 0  9994';
     const tle2 = '2 25544  51.6449  18.9183 0004869  73.6915  35.7994 15.49191311210139';
 
+    // Catalog rows change the grid height; wait until the toolbar has settled below them.
+    await expect(page.getByRole('grid')).toHaveAttribute('aria-busy', 'false');
     await page.getByRole('button', { name: /^add$/i }).click();
     const addDialog = page.getByRole('dialog', { name: /add satellite/i });
     await expect(addDialog).toBeVisible();
     await addDialog.getByRole('textbox', { name: /^name$/i }).fill(name);
     await addDialog.locator('input[name="norad_id"]').fill(noradId);
+    await addDialog.getByRole('tab', { name: /^orbital$/i }).click();
     await addDialog.getByRole('textbox', { name: /tle line 1/i }).fill(tle1);
     await addDialog.getByRole('textbox', { name: /tle line 2/i }).fill(tle2);
     await addDialog.getByRole('button', { name: /^submit$/i }).click();
@@ -211,6 +222,7 @@ test.describe('Satellite List CRUD', () => {
     const editDialog = page.getByRole('dialog', { name: /edit satellite/i });
     await expect(editDialog).toBeVisible();
     await editDialog.getByRole('textbox', { name: /^name$/i }).fill(updatedName);
+    await editDialog.getByRole('tab', { name: /^orbital$/i }).click();
     await editDialog.getByRole('textbox', { name: /tle line 1/i }).fill(tle1);
     await editDialog.getByRole('textbox', { name: /tle line 2/i }).fill(tle2);
     await editDialog.getByRole('button', { name: /^edit$/i }).click();
@@ -231,14 +243,15 @@ test.describe('Satellite List CRUD', () => {
 
 test.describe('TLE Sources CRUD', () => {
   test('should allow adding, editing, and deleting a TLE source', async ({ page }) => {
-    await page.goto('/satellites/orbital-sources');
+    await page.goto('/admin/satellites/sources');
     await page.waitForLoadState('domcontentloaded');
+    await ensureSourcesPageReady(page);
 
     const sourceName = `E2E Source ${Date.now()}`;
     const updatedName = `${sourceName} Updated`;
     const url = `https://example.com/${Date.now()}.txt`;
 
-    await page.getByRole('button', { name: /add/i }).click();
+    await page.getByRole('button', { name: /^add$/i }).click();
 
     const addDialog = page.getByRole('dialog');
     await addDialog.getByLabel(/name/i).fill(sourceName);
@@ -271,23 +284,25 @@ test.describe('TLE Sources CRUD', () => {
 
 test.describe('Satellite Groups CRUD', () => {
   test('should allow adding and deleting a satellite group', async ({ page }) => {
-    await page.goto('/satellites/groups');
+    await page.goto('/admin/satellites/groups');
     await page.waitForLoadState('domcontentloaded');
 
     const groupName = `E2E Group ${Date.now()}`;
 
-    await page.getByRole('button', { name: /add/i }).click();
+    await page.getByRole('button', { name: /^add$/i }).click();
 
-    const formDialog = page.getByRole('dialog').filter({ hasText: /add a new satellite group/i }).first();
+    const formDialog = page.getByRole('dialog').filter({
+      has: page.getByRole('heading', { name: /^add group/i }),
+    });
     await formDialog.getByRole('textbox', { name: /^name$/i }).fill(groupName);
-    await formDialog.getByRole('button', { name: /submit/i }).click();
+    await formDialog.getByRole('button', { name: /^submit$/i }).click();
     await expect(formDialog).toBeHidden();
 
     const row = page.locator('.MuiDataGrid-row').filter({ hasText: groupName });
     await expect(row).toBeVisible();
     await row.getByRole('checkbox').check({ force: true });
 
-    await page.getByRole('button', { name: /^delete$/i }).click();
+    await page.getByRole('button', { name: /^delete selected$/i }).click();
     const deleteDialog = page.getByRole('dialog');
     await deleteDialog.getByRole('button', { name: /^delete$/i }).click();
     await expect(page.locator('.MuiDataGrid-row').filter({ hasText: groupName })).toHaveCount(0);

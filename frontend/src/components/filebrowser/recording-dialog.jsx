@@ -17,23 +17,29 @@
  *
  */
 
-import React from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {Alert,Box,Typography,Chip,Dialog,DialogTitle,DialogContent,DialogActions,IconButton,Stack,Paper,Tooltip,} from '@mui/material';
+import FileDialogDetails from './file-dialog-details.jsx';
 import {
-    Box,
-    Typography,
-    Chip,
-    Button,
-    Dialog,
-    DialogTitle,
-    DialogContent,
-    DialogActions,
-    Stack,
-} from '@mui/material';
+    fileDialogActionsSx,
+    fileDialogContentSx,
+    fileDialogPaperSx,
+    fileDialogSectionHeaderSx,
+    fileDialogSectionSx,
+    fileDialogTitleSx,
+} from './file-dialog-styles.js';
+import GraphicEqIcon from '@mui/icons-material/GraphicEq';
+import CloseIcon from '@mui/icons-material/Close';
 import DownloadIcon from '@mui/icons-material/Download';
+import DescriptionIcon from '@mui/icons-material/Description';
+import ImageIcon from '@mui/icons-material/Image';
 import { useSelector } from 'react-redux';
-import ZoomableImage from '../common/zoomable-image.jsx';
+import WaterfallViewer from './waterfall-viewer.jsx';
+import { useTranslation } from 'react-i18next';
+import CapsButton from '../common/capsbutton.jsx';
 
 function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes < 0) return 'Unknown size';
     if (bytes === 0) return '0 Bytes';
     const k = 1024;
     const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB', 'PB'];
@@ -41,7 +47,94 @@ function formatBytes(bytes) {
     return Math.round(bytes / Math.pow(k, i) * 100) / 100 + ' ' + sizes[i];
 }
 
-export default function RecordingDialog({ open, onClose, recording }) {
+function formatDimensions(width, height) {
+    return Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0
+        ? `${width}×${height}`
+        : null;
+}
+
+function buildAssociatedFiles(recording) {
+    if (!recording) return [];
+
+    const files = [];
+
+    if (recording.data_file) {
+        files.push({
+            key: 'data',
+            type: 'IQ Data',
+            filename: recording.data_file,
+            size: recording.data_size,
+            url: recording.download_urls?.data,
+        });
+    }
+
+    if (recording.meta_file) {
+        files.push({
+            key: 'metadata',
+            type: 'Metadata',
+            filename: recording.meta_file,
+            size: recording.meta_size,
+            url: recording.download_urls?.meta,
+        });
+    }
+
+    if (recording.snapshot) {
+        files.push({
+            key: 'snapshot',
+            type: 'Waterfall Snapshot',
+            filename: recording.snapshot.filename,
+            size: recording.snapshot.size,
+            url: recording.snapshot.url,
+            previewUrl: recording.snapshot.thumbnail_url || recording.snapshot.url,
+            dimensions: formatDimensions(recording.snapshot.width, recording.snapshot.height),
+        });
+
+        const thumbnail = recording.snapshot.thumbnail;
+        if (thumbnail || recording.snapshot.thumbnail_url) {
+            files.push({
+                key: 'thumbnail',
+                type: 'Thumbnail',
+                filename: thumbnail?.filename || 'Generated thumbnail',
+                size: thumbnail?.size,
+                url: thumbnail?.url || recording.snapshot.thumbnail_url,
+                previewUrl: thumbnail?.url || recording.snapshot.thumbnail_url,
+                dimensions: formatDimensions(thumbnail?.width, thumbnail?.height),
+            });
+        }
+    }
+
+    return files;
+}
+
+export default function RecordingDialog({ open, onClose, recording, socket }) {
+    const { t } = useTranslation('filebrowser');
+    const [transmitterResult, setTransmitterResult] = useState(null);
+    const targetNoradId = Number(recording?.metadata?.target_satellite_norad_id);
+    const hasTargetSatellite = Number.isInteger(targetNoradId) && targetNoradId > 0;
+
+    useEffect(() => {
+        setTransmitterResult(null);
+        if (!open || !hasTargetSatellite || !socket) return undefined;
+
+        let active = true;
+        socket.emit('api.call', {
+            cmd: 'get-transmitters',
+            data: { norad_cat_id: targetNoradId },
+        }, (response) => {
+            // A response for a previously opened recording must not annotate the new one.
+            if (active) {
+                setTransmitterResult({
+                    noradId: targetNoradId,
+                    transmitters: response?.success && Array.isArray(response.data) ? response.data : [],
+                });
+            }
+        });
+        return () => { active = false; };
+    }, [hasTargetSatellite, open, socket, targetNoradId]);
+
+    const transmitters = hasTargetSatellite && transmitterResult?.noradId === targetNoradId
+        ? transmitterResult.transmitters
+        : [];
     // Get timezone preference
     const timezone = useSelector((state) => {
         const tzPref = state.preferences?.preferences?.find(p => p.name === 'timezone');
@@ -54,21 +147,7 @@ export default function RecordingDialog({ open, onClose, recording }) {
         return date.toLocaleString('en-US', { timeZone: timezone });
     };
 
-    const sectionSx = {
-        p: 2,
-        mb: 2,
-        border: '1px solid',
-        borderColor: 'divider',
-        borderRadius: 1.5,
-        bgcolor: (theme) => (theme.palette.mode === 'dark' ? 'grey.900' : 'grey.50'),
-    };
-
-    const rowSx = {
-        display: 'grid',
-        gridTemplateColumns: { xs: '1fr', sm: '160px 1fr' },
-        gap: { xs: 0.5, sm: 2 },
-        py: 0.5,
-    };
+    const associatedFiles = useMemo(() => buildAssociatedFiles(recording), [recording]);
 
     const formatFrequency = (frequencyHz) => {
         if (frequencyHz === null || frequencyHz === undefined) return '';
@@ -83,63 +162,6 @@ export default function RecordingDialog({ open, onClose, recording }) {
         }
         return `${frequencyHz.toFixed(0)} Hz`;
     };
-
-
-    const getImageCursorInfo = ({ event, containerRect, naturalWidth, naturalHeight, pan, zoom }) => {
-        if (!containerRect || !naturalWidth || !naturalHeight) return null;
-
-        const localX = event.clientX - containerRect.left;
-        const localY = event.clientY - containerRect.top;
-        const centeredX = localX - containerRect.width / 2;
-        const centeredY = localY - containerRect.height / 2;
-        const unscaledX = (centeredX - pan.x) / zoom;
-        const unscaledY = (centeredY - pan.y) / zoom;
-
-        const scaleToContain = Math.min(containerRect.width / naturalWidth, containerRect.height / naturalHeight);
-        const contentWidth = naturalWidth * scaleToContain;
-        const contentHeight = naturalHeight * scaleToContain;
-
-        const halfWidth = contentWidth / 2;
-        const halfHeight = contentHeight / 2;
-        if (unscaledX < -halfWidth || unscaledX > halfWidth || unscaledY < -halfHeight || unscaledY > halfHeight) {
-            return null;
-        }
-
-        const imageX = (unscaledX + halfWidth) / contentWidth * naturalWidth;
-        const imageY = (unscaledY + halfHeight) / contentHeight * naturalHeight;
-
-        const centerFrequency = recording?.metadata?.center_frequency;
-        const sampleRate = recording?.metadata?.sample_rate;
-        const startTime = recording?.metadata?.start_time;
-        const endTime = recording?.metadata?.finalized_time || recording?.modified || recording?.created;
-
-        const hasFrequencyData = Number.isFinite(centerFrequency) && Number.isFinite(sampleRate);
-        const hasTimeData = Boolean(startTime && endTime);
-
-        let frequency = null;
-        if (hasFrequencyData) {
-            const startFreq = centerFrequency - sampleRate / 2;
-            frequency = startFreq + (imageX / naturalWidth) * sampleRate;
-        }
-
-        let timeLabel = '';
-        if (hasTimeData) {
-            const startMs = new Date(startTime).getTime();
-            const endMs = new Date(endTime).getTime();
-            if (!Number.isNaN(startMs) && !Number.isNaN(endMs) && endMs >= startMs) {
-                const timeMs = startMs + (imageY / naturalHeight) * (endMs - startMs);
-                timeLabel = formatDate(new Date(timeMs).toISOString());
-            }
-        }
-
-        return {
-            x: localX,
-            y: localY,
-            frequency,
-            timeLabel,
-        };
-    };
-
     if (!recording) return null;
 
     return (
@@ -148,369 +170,243 @@ export default function RecordingDialog({ open, onClose, recording }) {
             onClose={onClose}
             maxWidth="lg"
             fullWidth
-            PaperProps={{
-                sx: {
-                    bgcolor: 'background.paper',
-                    border: (theme) => `1px solid ${theme.palette.divider}`,
-                    borderRadius: 2,
-                },
-            }}
+            PaperProps={{ sx: fileDialogPaperSx }}
         >
-            <DialogTitle
-                sx={{
-                    bgcolor: (theme) => (theme.palette.mode === 'dark' ? 'grey.900' : 'grey.100'),
-                    borderBottom: (theme) => `1px solid ${theme.palette.divider}`,
-                    py: 2.5,
-                    px: 3,
-                }}
-            >
-                <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <Typography variant="h6">Recording Details</Typography>
-                    <Box>
-                        {recording?.snapshot?.width && recording?.snapshot?.height && (
-                            <Chip
-                                label={`${recording.snapshot.width}×${recording.snapshot.height}`}
-                                size="small"
-                                sx={{ mr: 1, height: '20px', fontSize: '0.65rem', '& .MuiChip-label': { px: 0.75 } }}
-                            />
-                        )}
-                        <Chip label={formatBytes(recording?.data_size || 0)} size="small" sx={{ height: '20px', fontSize: '0.65rem', '& .MuiChip-label': { px: 0.75 } }} />
+            <DialogTitle sx={fileDialogTitleSx}>
+                <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 1, minWidth: 0 }}>
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flex: '1 1 auto', minWidth: 0 }}>
+                        <GraphicEqIcon color="primary" />
+                        <Typography variant="h6" noWrap sx={{ minWidth: 0 }}>
+                            {t('recording_dialog.recording_details', { defaultValue: 'Recording Details' })}
+                        </Typography>
+                    </Box>
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, flexShrink: 0 }}>
+                        <Box sx={{ display: 'flex', gap: 0.5, overflow: 'hidden', maxWidth: { xs: '35vw', sm: 'none' } }}>
+                            {recording?.snapshot?.width && recording?.snapshot?.height && (
+                                <Chip
+                                    label={`${recording.snapshot.width}×${recording.snapshot.height}`}
+                                    size="small"
+                                    variant="outlined"
+                                />
+                            )}
+                            <Chip label={recording.iq_data_deleted
+                                ? t('recording_dialog.waterfall_only')
+                                : formatBytes(recording?.data_size || 0)} size="small" variant="outlined" />
+                        </Box>
+                        <IconButton onClick={onClose} size="small" aria-label={t('common:close', { defaultValue: 'Close' })}>
+                            <CloseIcon fontSize="small" />
+                        </IconButton>
                     </Box>
                 </Box>
             </DialogTitle>
-            <DialogContent
-                sx={{
-                    bgcolor: (theme) => (theme.palette.mode === 'dark' ? 'rgba(0, 0, 0, 0.36)' : 'grey.100'),
-                    px: 3,
-                    py: 3,
-                }}
-            >
-                {recording && (
-                    <Box sx={{ mt: 3 }}>
-                        {recording.snapshot && (
-                            <ZoomableImage
-                                src={recording.snapshot.url}
-                                alt={recording.name}
-                                resetKey={`${open}-${recording.snapshot.url}`}
-                                getCursorInfo={getImageCursorInfo}
-                                containerSx={{
-                                    mb: 2,
-                                    height: { xs: 280, sm: 360, md: 440 },
-                                    '&:hover': {
-                                        boxShadow: '0 0 0 2px rgba(66, 135, 245, 0.25)',
-                                        borderStyle: 'dashed',
-                                    },
-                                }}
-                                renderOverlay={({ cursorInfo }) => (
-                                    cursorInfo ? (
-                                        <>
-                                            <Box
-                                                sx={{
-                                                    position: 'absolute',
-                                                    top: 0,
-                                                    bottom: 0,
-                                                    left: cursorInfo.x,
-                                                    width: '1px',
-                                                    bgcolor: 'rgba(255, 255, 255, 0.5)',
-                                                    pointerEvents: 'none',
-                                                }}
-                                            />
-                                            <Box
-                                                sx={{
-                                                    position: 'absolute',
-                                                    left: 0,
-                                                    right: 0,
-                                                    top: cursorInfo.y,
-                                                    height: '1px',
-                                                    bgcolor: 'rgba(255, 255, 255, 0.5)',
-                                                    pointerEvents: 'none',
-                                                }}
-                                            />
-                                            {cursorInfo.frequency !== null && (
-                                                <Box
-                                                    sx={{
-                                                        position: 'absolute',
-                                                        top: 8,
-                                                        left: cursorInfo.x,
-                                                        transform: 'translateX(-50%)',
-                                                        px: 1,
-                                                        py: 0.4,
-                                                        borderRadius: 1,
-                                                        bgcolor: 'rgba(0, 0, 0, 0.7)',
-                                                        color: 'common.white',
-                                                        fontSize: '0.7rem',
-                                                        letterSpacing: '0.02em',
-                                                        pointerEvents: 'none',
-                                                        whiteSpace: 'nowrap',
-                                                    }}
-                                                >
-                                                    {formatFrequency(cursorInfo.frequency)}
-                                                </Box>
-                                            )}
-                                            {cursorInfo.timeLabel && (
-                                                <Box
-                                                    sx={{
-                                                        position: 'absolute',
-                                                        left: 8,
-                                                        top: cursorInfo.y,
-                                                        transform: 'translateY(-50%)',
-                                                        px: 1,
-                                                        py: 0.4,
-                                                        borderRadius: 1,
-                                                        bgcolor: 'rgba(0, 0, 0, 0.7)',
-                                                        color: 'common.white',
-                                                        fontSize: '0.7rem',
-                                                        letterSpacing: '0.02em',
-                                                        pointerEvents: 'none',
-                                                        whiteSpace: 'nowrap',
-                                                    }}
-                                                >
-                                                    {cursorInfo.timeLabel}
-                                                </Box>
-                                            )}
-                                        </>
-                                    ) : null
-                                )}
+            <DialogContent sx={fileDialogContentSx}>
+                {recording.iq_data_deleted && (
+                    <Alert severity="info" sx={{ mb: 2 }}>
+                        {t('recording_dialog.iq_deleted_after_waterfall')}
+                    </Alert>
+                )}
+                {recording.snapshot && (
+                    <WaterfallViewer
+                        src={recording.snapshot.url}
+                        alt={recording.name}
+                        centerFrequency={recording?.metadata?.center_frequency}
+                        sampleRate={recording?.metadata?.sample_rate}
+                        transmitters={transmitters}
+                        startTime={recording?.metadata?.start_time || recording?.captured_at}
+                        endTime={
+                            recording?.metadata?.finalized_time ||
+                            recording?.completed_at ||
+                            recording?.modified ||
+                            recording?.created
+                        }
+                        formatDate={formatDate}
+                        formatFrequency={formatFrequency}
+                        containerSx={{
+                            mb: 2,
+                            height: { xs: 280, sm: 360, md: 440 },
+                            '&:hover': {
+                                boxShadow: '0 0 0 2px rgba(66, 135, 245, 0.25)',
+                                borderStyle: 'dashed',
+                            },
+                        }}
+                    />
+                )}
+
+                <FileDialogDetails
+                    title={t('recording_dialog.recording', { defaultValue: 'Recording' })}
+                    details={[{ label: t('recording_dialog.name', { defaultValue: 'Name' }), value: recording.name, mono: true, multiline: true }]}
+                />
+
+                <Paper variant="outlined" sx={fileDialogSectionSx}>
+                    <Box sx={fileDialogSectionHeaderSx}>
+                        <Box>
+                            <Typography variant="subtitle2" fontWeight={700}>{t('recording_dialog.recording_files', { defaultValue: 'Recording files' })}</Typography>
+                            <Typography variant="caption" color="text.secondary">{t('recording_dialog.source_data_and_generated_visual_products', { defaultValue: 'Source data and generated visual products' })}</Typography>
+                        </Box>
+                        <Chip label={`${associatedFiles.length} files`} size="small" variant="outlined" />
+                    </Box>
+                    <Box sx={{ p: 1 }}>
+                        {associatedFiles.map((file) => {
+                            const isImage = file.key === 'snapshot' || file.key === 'thumbnail';
+                            const fileIcon = file.key === 'data'
+                                ? <GraphicEqIcon />
+                                : file.key === 'metadata'
+                                    ? <DescriptionIcon />
+                                    : <ImageIcon />;
+                            const accentColor = file.key === 'data'
+                                ? 'primary.main'
+                                : file.key === 'metadata'
+                                    ? 'info.main'
+                                    : 'success.main';
+
+                            return (
+                                <Box
+                                    key={file.key}
+                                    sx={{
+                                        display: 'grid',
+                                        gridTemplateColumns: { xs: '52px minmax(0, 1fr) auto', sm: '64px minmax(0, 1fr) auto' },
+                                        alignItems: 'center',
+                                        gap: { xs: 1.25, sm: 1.5 },
+                                        p: 1.25,
+                                        borderRadius: 1.5,
+                                        '&:hover': { bgcolor: 'action.hover' },
+                                    }}
+                                >
+                                    <Box
+                                        sx={{
+                                            width: { xs: 52, sm: 64 },
+                                            height: { xs: 42, sm: 48 },
+                                            borderRadius: 1.25,
+                                            bgcolor: isImage ? 'grey.900' : 'action.selected',
+                                            color: accentColor,
+                                            border: '1px solid',
+                                            borderColor: isImage ? 'divider' : 'transparent',
+                                            display: 'flex',
+                                            alignItems: 'center',
+                                            justifyContent: 'center',
+                                            overflow: 'hidden',
+                                        }}
+                                    >
+                                        {file.previewUrl ? (
+                                            <Box component="img" src={file.previewUrl} alt={`${file.type} preview`} sx={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
+                                        ) : fileIcon}
+                                    </Box>
+                                    <Box sx={{ minWidth: 0 }}>
+                                        <Typography variant="caption" sx={{ color: accentColor, fontWeight: 700, letterSpacing: '0.05em', textTransform: 'uppercase' }}>
+                                            {file.type}
+                                        </Typography>
+                                        <Tooltip title={file.filename} placement="top-start">
+                                            <Typography variant="body2" noWrap sx={{ fontFamily: 'monospace', fontWeight: 600 }}>
+                                                {file.filename}
+                                            </Typography>
+                                        </Tooltip>
+                                        <Typography variant="caption" color="text.secondary" component="div">
+                                            {formatBytes(file.size)}{file.dimensions ? ` · ${file.dimensions}` : ''}
+                                        </Typography>
+                                    </Box>
+                                    <Tooltip title={`Download ${file.type}`}>
+                                        <span>
+                                            <IconButton
+                                                aria-label={`Download ${file.type}`}
+                                                size="small"
+                                                color="primary"
+                                                disabled={!file.url}
+                                                onClick={() => window.open(file.url, '_blank', 'noopener,noreferrer')}
+                                            >
+                                                <DownloadIcon fontSize="small" />
+                                            </IconButton>
+                                        </span>
+                                    </Tooltip>
+                                </Box>
+                            );
+                        })}
+                    </Box>
+                </Paper>
+
+                {recording.metadata && (
+                    <>
+                        {(recording.metadata.target_satellite_name || recording.metadata.target_satellite_norad_id) && (
+                            <FileDialogDetails
+                                title={t('recording_dialog.target_satellite', { defaultValue: 'Target Satellite' })}
+                                details={[
+                                    { label: t('recording_dialog.name', { defaultValue: 'Name' }), value: recording.metadata.target_satellite_name },
+                                    { label: t('recording_dialog.norad_id', { defaultValue: 'NORAD ID' }), value: recording.metadata.target_satellite_norad_id, mono: true },
+                                ].filter((detail) => detail.value)}
                             />
                         )}
+                        <FileDialogDetails
+                            title={t('recording_dialog.metadata', { defaultValue: 'Metadata' })}
+                            details={[
+                                { label: t('recording_dialog.data_type', { defaultValue: 'Data Type' }), value: recording.metadata.datatype, mono: true },
+                                { label: t('recording_dialog.sample_rate', { defaultValue: 'Sample Rate' }), value: recording.metadata.sample_rate && `${recording.metadata.sample_rate} Hz`, mono: true },
+                                { label: t('recording_dialog.start_time', { defaultValue: 'Start Time' }), value: recording.metadata.start_time && formatDate(recording.metadata.start_time) },
+                                { label: t('recording_dialog.end_time', { defaultValue: 'End Time' }), value: recording.metadata.finalized_time && formatDate(recording.metadata.finalized_time) },
+                                { label: t('recording_dialog.sigmf_version', { defaultValue: 'SigMF Version' }), value: recording.metadata.version, mono: true },
+                                { label: t('recording_dialog.recorder', { defaultValue: 'Recorder' }), value: recording.metadata.recorder },
+                                { label: t('recording_dialog.description', { defaultValue: 'Description' }), value: recording.metadata.description, multiline: true },
+                            ].filter((detail) => detail.value)}
+                        />
 
-                        <Typography variant="subtitle2" gutterBottom>
-                            Recording
-                        </Typography>
-                        <Box sx={sectionSx}>
-                            <Box sx={rowSx}>
-                                <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                    Name
-                                </Typography>
-                                <Typography variant="body2" sx={{ fontFamily: 'monospace', wordBreak: 'break-word' }}>
-                                    {recording.name}
-                                </Typography>
-                            </Box>
-                            <Box sx={rowSx}>
-                                <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                    Files
-                                </Typography>
-                                <Box sx={{ fontFamily: 'monospace', fontSize: '0.875rem' }}>
-                                    <Box sx={{ mb: 0.5 }}>
-                                        {recording.data_file} ({formatBytes(recording.data_size)})
-                                    </Box>
-                                    <Box sx={{ mb: recording.snapshot ? 0.5 : 0 }}>
-                                        {recording.meta_file}
-                                    </Box>
-                                    {recording.snapshot && (
-                                        <Box>
-                                            {recording.snapshot.filename} ({recording.snapshot.width}×{recording.snapshot.height})
-                                        </Box>
-                                    )}
-                                </Box>
-                            </Box>
-                        </Box>
-
-                        {recording.metadata && (
+                        {recording.metadata.captures?.length > 0 && (
                             <>
-                                {(recording.metadata.target_satellite_name || recording.metadata.target_satellite_norad_id) && (
-                                    <>
-                                        <Typography variant="subtitle2" gutterBottom>
-                                            Target Satellite
-                                        </Typography>
-                                        <Box sx={sectionSx}>
-                                            {recording.metadata.target_satellite_name && (
-                                                <Box sx={rowSx}>
-                                                    <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                                        Name
-                                                    </Typography>
-                                                    <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
-                                                        {recording.metadata.target_satellite_name}
-                                                    </Typography>
-                                                </Box>
-                                            )}
-                                            {recording.metadata.target_satellite_norad_id && (
-                                                <Box sx={rowSx}>
-                                                    <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                                        NORAD ID
-                                                    </Typography>
-                                                    <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
-                                                        {recording.metadata.target_satellite_norad_id}
-                                                    </Typography>
-                                                </Box>
-                                            )}
-                                        </Box>
-                                    </>
-                                )}
-
                                 <Typography variant="subtitle2" gutterBottom>
-                                    Metadata
+                                    {t('recording_dialog.capture_segments', { defaultValue: 'Capture Segments (' })}{recording.metadata.captures.length})
                                 </Typography>
-                                <Box sx={sectionSx}>
-                                    {recording.metadata.datatype && (
-                                        <Box sx={rowSx}>
-                                            <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                                Data Type
-                                            </Typography>
-                                            <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
-                                                {recording.metadata.datatype}
-                                            </Typography>
-                                        </Box>
-                                    )}
-                                    {recording.metadata.sample_rate && (
-                                        <Box sx={rowSx}>
-                                            <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                                Sample Rate
-                                            </Typography>
-                                            <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
-                                                {recording.metadata.sample_rate} Hz
-                                            </Typography>
-                                        </Box>
-                                    )}
-                                    {recording.metadata.start_time && (
-                                        <Box sx={rowSx}>
-                                            <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                                Start Time
-                                            </Typography>
-                                            <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
-                                                {formatDate(recording.metadata.start_time)}
-                                            </Typography>
-                                        </Box>
-                                    )}
-                                    {recording.metadata.finalized_time && (
-                                        <Box sx={rowSx}>
-                                            <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                                End Time
-                                            </Typography>
-                                            <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
-                                                {formatDate(recording.metadata.finalized_time)}
-                                            </Typography>
-                                        </Box>
-                                    )}
-                                    {recording.metadata.version && (
-                                        <Box sx={rowSx}>
-                                            <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                                SigMF Version
-                                            </Typography>
-                                            <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
-                                                {recording.metadata.version}
-                                            </Typography>
-                                        </Box>
-                                    )}
-                                    {recording.metadata.recorder && (
-                                        <Box sx={rowSx}>
-                                            <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                                Recorder
-                                            </Typography>
-                                            <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
-                                                {recording.metadata.recorder}
-                                            </Typography>
-                                        </Box>
-                                    )}
-                                    {recording.metadata.description && (
-                                        <Box sx={rowSx}>
-                                            <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                                Description
-                                            </Typography>
-                                            <Typography variant="body2" sx={{ fontFamily: 'monospace', whiteSpace: 'pre-wrap' }}>
-                                                {recording.metadata.description}
-                                            </Typography>
-                                        </Box>
-                                    )}
-                                </Box>
-
-                                {recording.metadata.captures?.length > 0 && (
-                                    <>
-                                        <Typography variant="subtitle2" gutterBottom>
-                                            Capture Segments ({recording.metadata.captures.length})
-                                        </Typography>
-                                        <Stack spacing={1} sx={{ mb: 2 }}>
-                                            {recording.metadata.captures.map((capture, index) => (
-                                                <Box
-                                                    key={index}
-                                                    sx={{
-                                                        p: 2,
-                                                        border: '1px solid',
-                                                        borderColor: 'divider',
-                                                        borderRadius: 1.5,
-                                                        bgcolor: (theme) => (theme.palette.mode === 'dark' ? 'grey.900' : 'common.white'),
-                                                        boxShadow: '0 1px 2px rgba(0, 0, 0, 0.08)',
-                                                    }}
-                                                >
-                                                    <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 1 }}>
-                                                        <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>
-                                                            Segment {index + 1}
-                                                        </Typography>
-                                                        <Chip
-                                                            label={`${Object.keys(capture).length} fields`}
-                                                            size="small"
-                                                            sx={{ height: '20px', fontSize: '0.65rem', '& .MuiChip-label': { px: 0.75 } }}
-                                                        />
-                                                    </Box>
-                                                    <Box sx={{ fontFamily: 'monospace', fontSize: '0.8125rem' }}>
-                                                        {Object.entries(capture).map(([key, value]) => (
-                                                            <Box key={key} sx={rowSx}>
-                                                                <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 600, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                                                                    {key}
-                                                                </Typography>
-                                                                <Typography variant="body2" sx={{ fontFamily: 'monospace', wordBreak: 'break-word' }}>
-                                                                    {typeof value === 'object' ? JSON.stringify(value) : String(value)}
-                                                                </Typography>
-                                                            </Box>
-                                                        ))}
-                                                    </Box>
-                                                </Box>
-                                            ))}
-                                        </Stack>
-                                    </>
-                                )}
+                                <Stack spacing={1} sx={{ mb: 2 }}>
+                                    {recording.metadata.captures.map((capture, index) => (
+                                        <FileDialogDetails
+                                            key={index}
+                                            title={`${t('recording_dialog.segment', { defaultValue: 'Segment' })} ${index + 1}`}
+                                            action={<Chip label={`${Object.keys(capture).length} fields`} size="small" variant="outlined" />}
+                                            details={Object.entries(capture).map(([key, value]) => ({
+                                                label: key,
+                                                value: typeof value === 'object' ? JSON.stringify(value) : String(value),
+                                                mono: true,
+                                                multiline: true,
+                                            }))}
+                                        />
+                                    ))}
+                                </Stack>
                             </>
                         )}
-                    </Box>
+                    </>
                 )}
             </DialogContent>
             <DialogActions
-                sx={{
-                    bgcolor: (theme) => (theme.palette.mode === 'dark' ? 'grey.900' : 'grey.100'),
-                    borderTop: (theme) => `1px solid ${theme.palette.divider}`,
-                    px: 3,
-                    py: 2.5,
-                    gap: 1,
-                    flexWrap: 'wrap',
-                    justifyContent: 'flex-end',
-                }}
+                disableSpacing
+                sx={fileDialogActionsSx}
             >
-                <Button
-                    onClick={() => window.open(recording?.download_urls.data, '_blank')}
-                    startIcon={<DownloadIcon />}
-                    variant="outlined"
-                >
-                    Download Data
-                </Button>
-                <Button
+                {recording.download_urls?.data && (
+                    <CapsButton
+                        onClick={() => window.open(recording.download_urls.data, '_blank')}
+                        startIcon={<DownloadIcon />}
+                        variant="outlined"
+                    >
+                        {t('recording_dialog.download_data', { defaultValue: 'Download Data' })}
+                    </CapsButton>
+                )}
+                <CapsButton
                     onClick={() => window.open(recording?.download_urls.meta, '_blank')}
                     startIcon={<DownloadIcon />}
                     variant="outlined"
                 >
-                    Download Metadata
-                </Button>
+                    {t('recording_dialog.download_metadata', { defaultValue: 'Download Metadata' })}
+                </CapsButton>
                 {recording?.snapshot && (
-                    <Button
+                    <CapsButton
                         onClick={() => window.open(recording.snapshot.url, '_blank')}
                         startIcon={<DownloadIcon />}
                         variant="outlined"
                     >
-                        Download Snapshot
-                    </Button>
+                        {t('recording_dialog.download_snapshot', { defaultValue: 'Download Snapshot' })}
+                    </CapsButton>
                 )}
-                <Button
+                <CapsButton
                     onClick={onClose}
                     variant="outlined"
-                    sx={{
-                        borderColor: (theme) => (theme.palette.mode === 'dark' ? 'grey.700' : 'grey.400'),
-                        '&:hover': {
-                            borderColor: (theme) => (theme.palette.mode === 'dark' ? 'grey.600' : 'grey.500'),
-                            bgcolor: (theme) => (theme.palette.mode === 'dark' ? 'grey.800' : 'grey.200'),
-                        },
-                    }}
                 >
-                    Close
-                </Button>
+                    {t('recording_dialog.close', { defaultValue: 'Close' })}
+                </CapsButton>
             </DialogActions>
         </Dialog>
     );

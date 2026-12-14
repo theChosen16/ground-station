@@ -23,6 +23,8 @@ jobs:
 
       - name: Extract version information
         id: version
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
           VERSION_BASE=$(cat backend/server/version.json | grep -o '"version"[[:space:]]*:[[:space:]]*"[^"]*"' | cut -d'"' -f4)
           echo "version_base=$VERSION_BASE" >> $GITHUB_OUTPUT
@@ -36,21 +38,26 @@ jobs:
           BUILD_DATE=$(date -u +'%Y%m%d')
           echo "build_date=$BUILD_DATE" >> $GITHUB_OUTPUT
 
-          TAG_VERSION="${{ github.ref_name }}"
+          TAG_VERSION="$REF_NAME"
           TAG_VERSION="${TAG_VERSION#v}"
           echo "tag_version=$TAG_VERSION" >> $GITHUB_OUTPUT
 
       - name: Get previous tag
         id: prev_tag
+        env:
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          PREV_TAG=$(git tag --sort=-version:refname | grep -A1 "${{ github.ref_name }}" | tail -n1)
+          PREV_TAG=$(git tag --sort=-version:refname | grep -A1 "$REF_NAME" | tail -n1)
           echo "prev_tag=$PREV_TAG" >> $GITHUB_OUTPUT
 
       - name: Generate commit list
         id: commits
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          PREV_TAG: ${{ steps.prev_tag.outputs.prev_tag }}
         run: |
-          if [ -n "${{ steps.prev_tag.outputs.prev_tag }}" ]; then
-            COMMIT_LIST=$(git log ${{ steps.prev_tag.outputs.prev_tag }}..${{ github.ref_name }} --pretty=format:"- %h %s" --no-merges)
+          if [ -n "$PREV_TAG" ]; then
+            COMMIT_LIST=$(git log "$PREV_TAG..$REF_NAME" --pretty=format:"- %h %s" --no-merges)
             echo "commit_list<<EOF" >> $GITHUB_OUTPUT
             echo "$COMMIT_LIST" >> $GITHUB_OUTPUT
             echo "EOF" >> $GITHUB_OUTPUT
@@ -107,13 +114,12 @@ jobs:
             docker run -d \
               --platform linux/amd64 \
               --network host \
+              -e GS_HTTP_PORT=7000 \
               --name ground-station \
               --restart unless-stopped \
               --device=/dev/bus/usb \
               --privileged \
               -v /path/to/data:/app/backend/data \
-              -e GS_ENVIRONMENT=${{ steps.version.outputs.env_type }} \
-              -e GR_BUFFER_TYPE=vmcirc_mmap_tmpfile \
               ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag_version }}
             ```
 
@@ -122,13 +128,12 @@ jobs:
             docker run -d \
               --platform linux/arm64 \
               --network host \
+              -e GS_HTTP_PORT=7000 \
               --name ground-station \
               --restart unless-stopped \
               -v /dev:/dev \
               --privileged \
               -v /path/to/data:/app/backend/data \
-              -e GS_ENVIRONMENT=${{ steps.version.outputs.env_type }} \
-              -e GR_BUFFER_TYPE=vmcirc_mmap_tmpfile \
               ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag_version }}
             ```
 
@@ -146,8 +151,6 @@ jobs:
               --device=/dev/bus/usb \
               --privileged \
               -v /path/to/data:/app/backend/data \
-              -e GS_ENVIRONMENT=${{ steps.version.outputs.env_type }} \
-              -e GR_BUFFER_TYPE=vmcirc_mmap_tmpfile \
               ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag_version }}
             ```
 
@@ -161,14 +164,21 @@ jobs:
               -v /dev:/dev \
               --privileged \
               -v /path/to/data:/app/backend/data \
-              -e GS_ENVIRONMENT=${{ steps.version.outputs.env_type }} \
-              -e GR_BUFFER_TYPE=vmcirc_mmap_tmpfile \
               ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag_version }}
             ```
 
-            > **Note:** Replace `/path/to/data` with your desired data directory path. Option 1 (host networking) is required for automatic mDNS discovery of SoapySDR remote servers. Option 2 works for local SDRs and all other features. For ARM64, using `-v /dev:/dev` ensures all USB devices are accessible.
+            > **Port selection:** In host-network mode, change `GS_HTTP_PORT=7000` to your desired HTTP port, such as `GS_HTTP_PORT=8080`. Docker ignores `-p` in this mode. In bridge mode, change the host side of `-p 7000:7000`, such as `-p 8080:7000`; keep the container side at 7000. The backend remains on `127.0.0.1:7001` inside the container.
 
-            After starting the container, access the web interface at `http://<YOUR_HOST>:7000`
+            > **Note:** Replace `/path/to/data` with your desired data directory path. For ARM64, using `-v /dev:/dev` ensures all USB devices are accessible.
+
+            After starting the container, access the web interface at `http://<YOUR_HOST>:<HTTP_PORT>` (7000 by default).
+
+            > **First startup note:** On first run, it can take up to ~30 seconds after container startup for the frontend to become available.
+            >
+            > You can watch startup progress with:
+            > ```bash
+            > docker logs -f --tail=100 ground-station
+            > ```
 
             ### Upgrading an existing container:
             ```bash
@@ -179,7 +189,7 @@ jobs:
             # Pull the new version
             docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.tag_version }}
 
-            # Run the container again (use the appropriate command above for your architecture)
+            # Run the container again (use the appropriate command above for your architecture and retain your HTTP port choice)
             ```
 
             ### Multi-arch support:

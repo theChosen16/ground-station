@@ -38,29 +38,41 @@ const normalizeTargetOption = (rawOption) => {
     if (targetType === TARGET_TYPES.MISSION) {
         const command = String(rawOption?.command || '').trim();
         if (!command) return null;
+        const mission_id_value = String(rawOption?.mission_id || '').trim().toLowerCase();
+        const normalizedMissionId = mission_id_value.startsWith('mission:')
+            ? mission_id_value.slice('mission:'.length)
+            : (mission_id_value.includes(':') ? '' : mission_id_value);
         const displayName = String(rawOption?.target_name || rawOption?.display_name || command).trim();
+        const missionTargetKey = String(rawOption?.target_key || '').trim();
+        if (!missionTargetKey) return null;
         return {
             ...rawOption,
-            id: String(rawOption?.id || `mission:${command.toLowerCase()}`),
+            id: missionTargetKey,
             target_type: TARGET_TYPES.MISSION,
+            target_key: missionTargetKey,
             target_name: displayName,
             target_identifier: String(rawOption?.target_identifier || command).trim(),
+            mission_id: normalizedMissionId || null,
             command,
             display_name: String(rawOption?.display_name || displayName).trim(),
+            transmitters: Array.isArray(rawOption?.transmitters) ? rawOption.transmitters : [],
         };
     }
     if (targetType === TARGET_TYPES.BODY) {
         const bodyId = String(rawOption?.body_id || rawOption?.bodyId || '').trim().toLowerCase();
-        if (!bodyId) return null;
+        const bodyTargetKey = String(rawOption?.target_key || '').trim();
+        if (!bodyId || !bodyTargetKey) return null;
         const displayName = String(rawOption?.target_name || rawOption?.name || bodyId).trim();
         return {
             ...rawOption,
-            id: String(rawOption?.id || `body:${bodyId}`),
+            id: bodyTargetKey,
+            target_key: bodyTargetKey,
             target_type: TARGET_TYPES.BODY,
             target_name: displayName,
             target_identifier: String(rawOption?.target_identifier || bodyId).trim().toLowerCase(),
             body_id: bodyId,
             name: String(rawOption?.name || displayName).trim(),
+            transmitters: Array.isArray(rawOption?.transmitters) ? rawOption.transmitters : [],
         };
     }
     const noradId = rawOption?.norad_id;
@@ -178,6 +190,7 @@ const SatelliteSearchAutocomplete = React.memo(function SatelliteSearchAutocompl
 
     React.useEffect(() => {
         if (!socket || disabled || !open) {
+            setLoading(false);
             return;
         }
         const keyword = String(inputValue || '').trim();
@@ -190,25 +203,33 @@ const SatelliteSearchAutocomplete = React.memo(function SatelliteSearchAutocompl
         requestRef.current = requestId;
         const timer = setTimeout(() => {
             setLoading(true);
-            socket.emit("data_request", "get-target-search", { query: keyword, limit: 20 }, (response) => {
-                if (requestId !== requestRef.current) {
-                    return;
-                }
-                if (response?.success) {
-                    const nextOptions = (Array.isArray(response?.data) ? response.data : [])
-                        .map((entry) => normalizeTargetOption(entry))
-                        .filter(Boolean);
-                    setOptions(nextOptions);
-                } else {
-                    toast.error(response?.error || 'Error searching targets', {
-                        autoClose: 5000,
-                    });
-                    setOptions([]);
-                }
-                setLoading(false);
-            });
+            socket.emit("api.call", {
+  cmd: "get-target-search",
+  data: {
+    query: keyword,
+    limit: 20
+  }
+}, response => {
+  if (requestId !== requestRef.current) {
+    return;
+  }
+  if (response?.success) {
+    const nextOptions = (Array.isArray(response?.data) ? response.data : []).map(entry => normalizeTargetOption(entry)).filter(Boolean);
+    setOptions(nextOptions);
+  } else {
+    toast.error(response?.error || 'Error searching targets', {
+      autoClose: 5000
+    });
+    setOptions([]);
+  }
+  setLoading(false);
+});
         }, 220);
-        return () => clearTimeout(timer);
+        return () => {
+            clearTimeout(timer);
+            // Late replies must not repopulate a cleared, closed, or disabled search.
+            requestRef.current += 1;
+        };
     }, [disabled, inputValue, open, socket]);
 
     const handleOpen = () => {
@@ -341,7 +362,7 @@ const SatelliteSearchAutocomplete = React.memo(function SatelliteSearchAutocompl
                         </Box>
                         <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, flexShrink: 0 }}>
                             {monitored ? (
-                                <Chip size="small" color="success" label="Monitored" sx={{ height: 18, fontSize: '0.62rem' }} />
+                                <Chip size="small" color="success" label={t('satellite_search.monitored', { defaultValue: 'Monitored' })} sx={{ height: 18, fontSize: '0.62rem' }} />
                             ) : null}
                             <Chip
                                 size="small"

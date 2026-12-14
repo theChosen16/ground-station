@@ -17,15 +17,206 @@
 
 import json
 import logging
-from typing import Dict, Union
+from typing import Dict, List, Union
 
 import numpy as np
-from skyfield.api import EarthSatellite, Loader, Topos
+from skyfield.api import Topos, load
 
 from common.common import ModelEncoder
-from orbits import CentralBody, OrbitServiceError, get_propagation_input
+from orbits import (
+    CentralBody,
+    OrbitModelKind,
+    OrbitServiceError,
+    build_skyfield_satellite,
+    get_propagation_input,
+)
 
 logger = logging.getLogger("passes-worker")
+
+
+def _normalize_azimuth(azimuth: float) -> float:
+    """Normalize azimuth values into the [0, 360) range."""
+    return float(azimuth) % 360.0
+
+
+def _signed_circular_delta(start: float, end: float) -> float:
+    """
+    Return the shortest signed delta from start -> end in degrees.
+
+    The result is constrained to (-180, 180].
+    """
+    delta = (end - start + 180.0) % 360.0 - 180.0
+    if delta == -180.0:
+        return 180.0
+    return delta
+
+
+def _unwrap_azimuths(azimuths: List[float]) -> List[float]:
+    """Unwrap normalized azimuth samples into a continuous sequence."""
+    if not azimuths:
+        return []
+    normalized = [_normalize_azimuth(azimuth) for azimuth in azimuths]
+    unwrapped = [normalized[0]]
+    for index in range(1, len(normalized)):
+        previous = normalized[index - 1]
+        current = normalized[index]
+        unwrapped.append(unwrapped[-1] + _signed_circular_delta(previous, current))
+    return unwrapped
+
+
+def _path_crosses_reference(unwrapped_azimuths: List[float], reference_angle: float) -> bool:
+    """
+    Detect whether an unwrapped path crosses a reference azimuth.
+
+    Reference checks are periodic every 360 degrees:
+      - north crossing -> reference_angle=0
+      - south crossing -> reference_angle=180
+    """
+    if len(unwrapped_azimuths) < 2:
+        return False
+
+    epsilon = 1e-6
+    for start, end in zip(unwrapped_azimuths, unwrapped_azimuths[1:]):
+        segment_min = min(start, end)
+        segment_max = max(start, end)
+        minimum_k = int(np.floor((segment_min - reference_angle) / 360.0))
+        maximum_k = int(np.ceil((segment_max - reference_angle) / 360.0))
+        for multiplier in range(minimum_k, maximum_k + 1):
+            candidate = reference_angle + 360.0 * multiplier
+            if segment_min - epsilon <= candidate <= segment_max + epsilon:
+                return True
+    return False
+
+
+def _azimuth_lateral_side(azimuth: float) -> Union[str, None]:
+    """
+    Classify azimuth into east/west side of the local sky.
+
+    Returns:
+      - "E" for 0° < az < 180°
+      - "W" for 180° < az < 360°
+      - None for boundary bearings (near north/south), where east/west is ambiguous.
+    """
+    normalized = _normalize_azimuth(azimuth)
+    epsilon = 1e-6
+    if normalized <= epsilon or abs(normalized - 180.0) <= epsilon:
+        return None
+    if normalized < 180.0:
+        return "E"
+    return "W"
+
+
+def _classify_east_west_flow(normalized_samples: List[float]) -> Union[str, None]:
+    """
+    Determine whether a pass moves from east to west or west to east.
+
+    We intentionally skip exact north/south boundary bearings, then compare the
+    first and last unambiguous side seen in the pass samples.
+    """
+    if len(normalized_samples) < 2:
+        return None
+
+    start_side = None
+    end_side = None
+
+    for sample in normalized_samples:
+        side = _azimuth_lateral_side(sample)
+        if side is not None:
+            start_side = side
+            break
+
+    for sample in reversed(normalized_samples):
+        side = _azimuth_lateral_side(sample)
+        if side is not None:
+            end_side = side
+            break
+
+    if start_side == "E" and end_side == "W":
+        return "E_TO_W"
+    if start_side == "W" and end_side == "E":
+        return "W_TO_E"
+    return None
+
+
+def classify_pass_geometry(
+    start_azimuth: float,
+    peak_azimuth: float,
+    end_azimuth: float,
+    peak_altitude: float,
+    azimuth_samples: Union[List[float], None] = None,
+) -> Dict[str, Union[bool, str, List[str]]]:
+    """
+    Classify a pass into stable geometry metadata for UI filtering/badges.
+
+    The north/south crossing detection is based on circular unwrapping so the
+    359° -> 1° transition is treated as a small, continuous movement.
+    """
+    candidate_samples = azimuth_samples or [start_azimuth, peak_azimuth, end_azimuth]
+    normalized_samples = []
+    for sample in candidate_samples:
+        try:
+            normalized_samples.append(_normalize_azimuth(float(sample)))
+        except (TypeError, ValueError):
+            continue
+    if len(normalized_samples) < 2:
+        normalized_samples = [
+            _normalize_azimuth(float(start_azimuth)),
+            _normalize_azimuth(float(end_azimuth)),
+        ]
+
+    unwrapped = _unwrap_azimuths(normalized_samples)
+    deltas = [next_az - current_az for current_az, next_az in zip(unwrapped, unwrapped[1:])]
+    direction_threshold = 0.5
+    has_positive_movement = any(delta > direction_threshold for delta in deltas)
+    has_negative_movement = any(delta < -direction_threshold for delta in deltas)
+    total_movement = float(sum(deltas))
+
+    if has_positive_movement and has_negative_movement:
+        if abs(total_movement) <= direction_threshold:
+            pass_direction = "MIXED"
+        else:
+            # Keep direction stable for most mixed samples by following net movement.
+            pass_direction = "CCW" if total_movement > 0 else "CW"
+    elif has_positive_movement:
+        pass_direction = "CCW"
+    elif has_negative_movement:
+        pass_direction = "CW"
+    else:
+        pass_direction = "MIXED"
+
+    peak_alt = float(peak_altitude)
+    if peak_alt >= 80.0:
+        elevation_class = "overhead"
+    elif peak_alt >= 60.0:
+        elevation_class = "high"
+    elif peak_alt >= 30.0:
+        elevation_class = "medium"
+    else:
+        elevation_class = "low"
+
+    crosses_north = _path_crosses_reference(unwrapped, reference_angle=0.0)
+    crosses_south = _path_crosses_reference(unwrapped, reference_angle=180.0)
+    east_west_flow = _classify_east_west_flow(normalized_samples)
+
+    pass_tags: List[str] = []
+    if crosses_north:
+        pass_tags.append("north_crossing")
+    if crosses_south:
+        pass_tags.append("south_crossing")
+    pass_tags.append(f"direction_{pass_direction.lower()}")
+    if east_west_flow == "E_TO_W":
+        pass_tags.append("direction_e_to_w")
+    elif east_west_flow == "W_TO_E":
+        pass_tags.append("direction_w_to_e")
+    pass_tags.append(f"elevation_{elevation_class}")
+
+    return {
+        "crosses_north": crosses_north,
+        "crosses_south": crosses_south,
+        "pass_direction": pass_direction,
+        "elevation_class": elevation_class,
+        "pass_tags": pass_tags,
+    }
 
 
 def calculate_next_events(
@@ -105,18 +296,15 @@ def calculate_next_events(
     logger.info(f"Calculating passes for {satellites_count} satellites for the next {hours} hours.")
 
     try:
-        assert isinstance(tle_groups, list), "tle_groups must be a list of lists"
-        assert all(
-            len(group) == 3 for group in tle_groups
-        ), "Each TLE group must contain norad_id and 2 TLE lines"
-        assert isinstance(home_location, dict), "home_location must be a dictionary"
-        assert (
-            "lat" in home_location and "lon" in home_location
-        ), "home_location must contain 'lat' and 'lon' keys"
+        if any(len(group) != 3 for group in tle_groups):
+            raise ValueError("Each orbit group must contain a NORAD ID")
+        if not isinstance(home_location, dict):
+            raise ValueError("home_location must be a dictionary")
+        if "lat" not in home_location or "lon" not in home_location:
+            raise ValueError("home_location must contain 'lat' and 'lon' keys")
 
-        # set a temporary folder for the skyfield library to do its thing
-        skyfieldloader = Loader("/tmp/skyfield-data")  # or any preferred path
-        ts = skyfieldloader.timescale()
+        # The built-in timescale needs no data directory.
+        ts = load.timescale()
 
         homelat = float(home_location["lat"])
         homelon = float(home_location["lon"])
@@ -130,32 +318,40 @@ def calculate_next_events(
 
         for tle_group in tle_groups:
             norad_id, line1, line2 = tle_group
+            orbit_record = satellite_info.get(
+                norad_id,
+                {"norad_id": norad_id, "tle1": line1, "tle2": line2},
+            )
+            propagation_input = get_propagation_input(orbit_record, central_body=CentralBody.EARTH)
 
-            # Check for extreme orbital decay indicators in TLE
+            # This legacy fixed-column guard applies only when TLE is canonical.
             # The First Derivative of Mean Motion (columns 34-43) indicates orbital decay rate
             # High values (>0.01) indicate rapid orbital decay and will cause propagation issues
-            try:
-                # Extract first derivative of mean motion (columns 34-43, 0-indexed: 33-42)
-                # Format: ±.dddddddd (decimal value with explicit decimal point)
-                # Example: " .11903621" = 0.11903621
-                # Example: " .00013419" = 0.00013419 (normal)
-                ndot_str = line1[33:43].strip()
-                if ndot_str:
-                    ndot = float(ndot_str)
-                    ndot_threshold = 0.01
+            if propagation_input.model_kind == OrbitModelKind.TLE and propagation_input.tle1:
+                try:
+                    # Extract first derivative of mean motion (columns 34-43, 0-indexed: 33-42)
+                    # Format: ±.dddddddd (decimal value with explicit decimal point)
+                    # Example: " .11903621" = 0.11903621
+                    # Example: " .00013419" = 0.00013419 (normal)
+                    ndot_str = propagation_input.tle1[33:43].strip()
+                    if ndot_str:
+                        ndot = float(ndot_str)
+                        ndot_threshold = 0.01
 
-                    if abs(ndot) > ndot_threshold:
-                        logger.error(
-                            f"Satellite {norad_id} skipped: Extreme first derivative of mean motion {ndot:.8f} "
-                            f"(threshold: {ndot_threshold}). This satellite is in rapid orbital decay and "
-                            f"will cause performance issues during propagation."
-                        )
-                        continue  # Skip this satellite
-            except (ValueError, IndexError) as e:
-                logger.warning(f"Failed to parse first derivative for satellite {norad_id}: {e}")
-                # Continue anyway - if we can't parse, let Skyfield try
+                        if abs(ndot) > ndot_threshold:
+                            logger.error(
+                                f"Satellite {norad_id} skipped: Extreme first derivative of mean motion {ndot:.8f} "
+                                f"(threshold: {ndot_threshold}). This satellite is in rapid orbital decay and "
+                                f"will cause performance issues during propagation."
+                            )
+                            continue  # Skip this satellite
+                except (ValueError, IndexError) as e:
+                    logger.warning(
+                        f"Failed to parse first derivative for satellite {norad_id}: {e}"
+                    )
+                    # Continue anyway - if we can't parse, let Skyfield try.
 
-            satellite = EarthSatellite(line1, line2, name=f"satellite_{norad_id}")
+            satellite = build_skyfield_satellite(propagation_input, ts)
 
             # Check if it is geostationary or geosynchronous
             satellite_orbit_info = analyze_satellite_orbit(satellite)
@@ -247,6 +443,12 @@ def calculate_next_events(
                     topocentric = difference.at(current_pass["end_time"])
                     alt_end, az_end, dist_end = topocentric.altaz()
                     end_az_value = float(az_end.degrees)
+                    pass_classification = classify_pass_geometry(
+                        start_azimuth=start_az_value,
+                        peak_azimuth=float(az_peak_value),
+                        end_azimuth=end_az_value,
+                        peak_altitude=float(alt_peak_value),
+                    )
 
                     duration = (
                         current_pass["end_time"].utc_datetime()
@@ -269,6 +471,7 @@ def calculate_next_events(
                             "start_azimuth": start_az_value,
                             "end_azimuth": end_az_value,
                             "peak_azimuth": float(az_peak_value),
+                            **pass_classification,
                         }
                     )
 
@@ -326,6 +529,12 @@ def calculate_next_events(
                 topocentric = difference.at(current_pass["end_time"])
                 alt_end, az_end, dist_end = topocentric.altaz()
                 end_az_value = float(az_end.degrees)
+                pass_classification = classify_pass_geometry(
+                    start_azimuth=start_az_value,
+                    peak_azimuth=float(az_peak_value),
+                    end_azimuth=end_az_value,
+                    peak_altitude=float(alt_peak_value),
+                )
 
                 duration = (
                     current_pass["end_time"].utc_datetime()
@@ -348,6 +557,7 @@ def calculate_next_events(
                         "start_azimuth": start_az_value,
                         "end_azimuth": end_az_value,
                         "peak_azimuth": float(az_peak_value),
+                        **pass_classification,
                         "estimated_end": True,
                     }
                 )
@@ -413,6 +623,13 @@ def calculate_next_events(
                     # Find the index of maximum elevation within this pass
                     peak_i = int(np.argmax(pass_altitudes))
                     peak_time = t_points[start_i + peak_i]
+                    pass_classification = classify_pass_geometry(
+                        start_azimuth=float(azimuths[start_i]),
+                        peak_azimuth=float(pass_azimuths[peak_i]),
+                        end_azimuth=float(azimuths[end_i]),
+                        peak_altitude=float(pass_altitudes[peak_i]),
+                        azimuth_samples=[float(value) for value in pass_azimuths],
+                    )
 
                     duration = end_time.utc_datetime() - start_time.utc_datetime()
 
@@ -432,6 +649,7 @@ def calculate_next_events(
                             "start_azimuth": float(azimuths[start_i]),
                             "end_azimuth": float(azimuths[end_i]),
                             "peak_azimuth": float(pass_azimuths[peak_i]),
+                            **pass_classification,
                         }
                     )
 

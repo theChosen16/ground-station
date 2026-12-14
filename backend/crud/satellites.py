@@ -14,23 +14,50 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import json
+import re
 import traceback
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 from typing import Any, Dict, List, Optional, Union
 
 from pydantic.v1 import UUID4
-from sqlalchemy import String, delete, insert, select, update
+from sqlalchemy import String, and_, delete, exists, func, insert, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.common import logger, serialize_object
+from common.orbitcompat import export_omm_tle
 from crud.groups import fetch_satellite_group
-from db.models import Groups, SatelliteOrbits, Satellites, Transmitters
+from db.models import Groups, SatelliteGroupType, SatelliteOrbits, Satellites, Transmitters
 
 DATETIME_FIELDS = {"decayed", "launched", "deployed", "added", "updated"}
 SUPPORTED_CENTRAL_BODIES = {"earth", "moon", "mars"}
 SUPPORTED_ORBIT_MODEL_KINDS = {"tle", "omm"}
+TRANSMITTER_LOOKUP_CHUNK_SIZE = 400
+
+# These boundaries mirror the labels shown in the catalog. Keeping the values
+# in hertz lets band and custom-range filters share the same overlap logic.
+CATALOG_FREQUENCY_BANDS = {
+    "ELF": (3, 30),
+    "SLF": (30, 300),
+    "ULF": (300, 3_000),
+    "VLF": (3_000, 30_000),
+    "LF": (30_000, 300_000),
+    "MF": (300_000, 3_000_000),
+    "HF": (3_000_000, 30_000_000),
+    "VHF": (30_000_000, 300_000_000),
+    "UHF": (300_000_000, 1_000_000_000),
+    "L-band": (1_000_000_000, 2_000_000_000),
+    "S-band": (2_000_000_000, 4_000_000_000),
+    "C-band": (4_000_000_000, 8_000_000_000),
+    "X-band": (8_000_000_000, 12_000_000_000),
+    "Ku-band": (12_000_000_000, 18_000_000_000),
+    "K-band": (18_000_000_000, 27_000_000_000),
+    "Ka-band": (27_000_000_000, 40_000_000_000),
+    "V-band": (40_000_000_000, 75_000_000_000),
+    "W-band": (75_000_000_000, 110_000_000_000),
+    "mm-band": (110_000_000_000, 300_000_000_000),
+}
 
 
 def _coerce_datetime(value):
@@ -123,8 +150,11 @@ def _normalize_orbit_payload(
             f"Invalid orbit central_body '{central_body}'. Expected one of: {sorted(SUPPORTED_CENTRAL_BODIES)}"
         )
 
-    tle1 = str(payload.get("tle1") or fallback_tle1 or "").strip()
-    tle2 = str(payload.get("tle2") or fallback_tle2 or "").strip()
+    # An explicitly empty field clears the previous compatibility cache.
+    raw_tle1 = payload["tle1"] if "tle1" in payload else fallback_tle1
+    raw_tle2 = payload["tle2"] if "tle2" in payload else fallback_tle2
+    tle1: Optional[str] = str(raw_tle1 or "").strip() or None
+    tle2: Optional[str] = str(raw_tle2 or "").strip() or None
     epoch = _coerce_datetime(payload.get("epoch") or payload.get("orbit_epoch"))
     omm_payload = _coerce_optional_json_dict(payload.get("omm_payload"))
     source_id = _coerce_optional_uuid(payload.get("source_id"))
@@ -140,11 +170,12 @@ def _normalize_orbit_payload(
     else:
         if omm_payload is None:
             raise ValueError("Missing required field: orbit.omm_payload")
-        # Current runtime OMM compatibility path still propagates from TLE.
-        if not tle1 or not tle2:
-            raise ValueError(
-                "OMM editing currently requires orbit.tle1 and orbit.tle2 for runtime propagation compatibility"
-            )
+        # Never retain TLE lines from the previous orbit when OMM becomes canonical.
+        # For representable catalogue numbers, derive the cache from these OMM elements.
+        if central_body == "earth":
+            tle1, tle2 = export_omm_tle(omm_payload, satellite_id)
+        else:
+            tle1, tle2 = None, None
 
     return {
         "central_body": central_body,
@@ -187,12 +218,28 @@ async def _upsert_satellite_orbit(
                 source_id=orbit_payload["source_id"],
                 source_object_id=orbit_payload["source_object_id"],
                 source_updated_at=orbit_payload["source_updated_at"],
+                first_seen_at=now_value,
+                changed_at=now_value,
                 added=now_value,
                 updated=now_value,
             )
         )
         return
 
+    previous_content = (
+        orbit_row.model_kind,
+        orbit_row.epoch,
+        orbit_row.tle1,
+        orbit_row.tle2,
+        orbit_row.omm_payload,
+    )
+    next_content = (
+        orbit_payload["model_kind"],
+        orbit_payload["epoch"],
+        orbit_payload["tle1"],
+        orbit_payload["tle2"],
+        orbit_payload["omm_payload"],
+    )
     orbit_row.model_kind = orbit_payload["model_kind"]
     orbit_row.epoch = orbit_payload["epoch"]
     orbit_row.tle1 = orbit_payload["tle1"]
@@ -201,6 +248,8 @@ async def _upsert_satellite_orbit(
     orbit_row.source_id = orbit_payload["source_id"]
     orbit_row.source_object_id = orbit_payload["source_object_id"]
     orbit_row.source_updated_at = orbit_payload["source_updated_at"]
+    if previous_content != next_content:
+        orbit_row.changed_at = now_value
     orbit_row.updated = now_value
 
 
@@ -243,6 +292,9 @@ async def _attach_primary_earth_orbits(
             satellite.setdefault("orbit_central_body", "earth")
             satellite.setdefault("orbit_epoch", None)
             satellite.setdefault("orbit_payload", None)
+            satellite.setdefault("orbit_fetched_at", None)
+            satellite.setdefault("orbit_first_seen_at", None)
+            satellite.setdefault("orbit_changed_at", None)
             continue
 
         model_kind = str(orbit.get("model_kind") or "tle").strip().lower() or "tle"
@@ -254,6 +306,9 @@ async def _attach_primary_earth_orbits(
         satellite["orbit_source_id"] = orbit.get("source_id")
         satellite["orbit_source_object_id"] = orbit.get("source_object_id")
         satellite["orbit_source_updated_at"] = orbit.get("source_updated_at")
+        satellite["orbit_fetched_at"] = orbit.get("fetched_at")
+        satellite["orbit_first_seen_at"] = orbit.get("first_seen_at")
+        satellite["orbit_changed_at"] = orbit.get("changed_at")
         if orbit.get("tle1"):
             satellite["tle1"] = orbit["tle1"]
         if orbit.get("tle2"):
@@ -268,7 +323,8 @@ async def fetch_satellites_for_group_id(session: AsyncSession, group_id: Union[s
     Otherwise, return all satellite records with their associated transmitters.
     """
     try:
-        assert group_id is not None, "group_id is required"
+        if group_id is None:
+            raise ValueError("group_id is required")
         if isinstance(group_id, str):
             group_id = uuid.UUID(group_id)
         elif not isinstance(group_id, uuid.UUID):
@@ -298,13 +354,34 @@ async def fetch_satellites_for_group_id(session: AsyncSession, group_id: Union[s
                 group_row.satellite_ids = cleaned_satellite_ids
                 await session.commit()
 
-        # Fetch transmitters for each satellite and add group_id
+        # Fetch transmitters in bounded batches. Large system groups can contain
+        # thousands of satellites, so querying once per member is prohibitively slow.
+        transmitters_by_norad: Dict[int, Dict[str, Dict[str, Any]]] = {
+            satellite["norad_id"]: {} for satellite in satellites
+        }
+        if existing_satellite_ids:
+            satellite_id_list = list(existing_satellite_ids)
+            # Keep each statement below SQLite's conservative bind-variable limit.
+            for start in range(0, len(satellite_id_list), TRANSMITTER_LOOKUP_CHUNK_SIZE):
+                satellite_id_chunk = satellite_id_list[
+                    start : start + TRANSMITTER_LOOKUP_CHUNK_SIZE
+                ]
+                transmitter_stmt = select(Transmitters).filter(
+                    or_(
+                        Transmitters.norad_cat_id.in_(satellite_id_chunk),
+                        Transmitters.norad_follow_id.in_(satellite_id_chunk),
+                    )
+                )
+                transmitter_result = await session.execute(transmitter_stmt)
+                transmitters = serialize_object(transmitter_result.scalars().all())
+                for transmitter in transmitters:
+                    for field in ("norad_cat_id", "norad_follow_id"):
+                        norad_id = transmitter.get(field)
+                        if norad_id in transmitters_by_norad:
+                            transmitters_by_norad[norad_id][transmitter["id"]] = transmitter
+
         for satellite in satellites:
-            stmt = select(Transmitters).filter(Transmitters.norad_cat_id == satellite["norad_id"])
-            result = await session.execute(stmt)
-            transmitters = result.scalars().all()
-            satellite["transmitters"] = serialize_object(transmitters)
-            # Add the group_id to each satellite object
+            satellite["transmitters"] = list(transmitters_by_norad[satellite["norad_id"]].values())
             satellite["group_id"] = str(group_id)
 
         return {"success": True, "data": satellites, "error": None}
@@ -320,41 +397,487 @@ async def fetch_satellites_for_group_id(session: AsyncSession, group_id: Union[s
         return {"success": False, "error": str(e)}
 
 
-async def search_satellites(session: AsyncSession, keyword: Union[str, int, None]) -> dict:
+def _catalog_text_list(value: Any) -> List[str]:
+    """Normalize a catalog multi-select payload without accepting nested values."""
+    values = value if isinstance(value, list) else [value]
+    return [str(item).strip() for item in values if item is not None and str(item).strip()]
+
+
+def _catalog_int(value: Any) -> Optional[int]:
+    """Return a non-negative integer used by catalog numeric filters."""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def _catalog_date(value: Any, *, end_of_day: bool = False) -> Optional[datetime]:
+    """Parse the date-only values emitted by the catalog filter controls."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed_date = datetime.fromisoformat(text).date()
+    except ValueError:
+        return None
+    boundary = time.max if end_of_day else time.min
+    return datetime.combine(parsed_date, boundary, tzinfo=timezone.utc)
+
+
+def _catalog_transmitter_owner_filter():
+    """Match direct transmitters and records following a satellite's NORAD id."""
+    return or_(
+        Transmitters.norad_cat_id == Satellites.norad_id,
+        Transmitters.norad_follow_id == Satellites.norad_id,
+    )
+
+
+def _catalog_frequency_overlap(
+    low_column,
+    high_column,
+    minimum: Optional[int],
+    maximum: Optional[int],
+    *,
+    maximum_exclusive: bool = False,
+):
+    """Match point frequencies and transmitter ranges that overlap optional bounds."""
+    conditions = [low_column.is_not(None)]
+    if maximum is not None:
+        if maximum_exclusive:
+            conditions.append(low_column < maximum)
+        else:
+            conditions.append(low_column <= maximum)
+    if minimum is not None:
+        conditions.append(func.coalesce(high_column, low_column) >= minimum)
+    return and_(*conditions)
+
+
+def _catalog_directional_frequency_filter(
+    direction: str,
+    minimum: Optional[int],
+    maximum: Optional[int],
+    *,
+    maximum_exclusive: bool = False,
+):
+    downlink = _catalog_frequency_overlap(
+        Transmitters.downlink_low,
+        Transmitters.downlink_high,
+        minimum,
+        maximum,
+        maximum_exclusive=maximum_exclusive,
+    )
+    uplink = _catalog_frequency_overlap(
+        Transmitters.uplink_low,
+        Transmitters.uplink_high,
+        minimum,
+        maximum,
+        maximum_exclusive=maximum_exclusive,
+    )
+    if direction == "uplink":
+        return uplink
+    if direction == "either":
+        return or_(downlink, uplink)
+    return downlink
+
+
+def _catalog_transmitter_conditions(filters: Dict[str, Any]) -> List[Any]:
+    """Build conditions that one transmitter must satisfy as a unit."""
+    conditions: List[Any] = []
+    direction = str(filters.get("direction") or "downlink").strip().lower()
+    if direction not in {"downlink", "uplink", "either"}:
+        direction = "downlink"
+
+    bands = _catalog_text_list(filters.get("bands"))
+    band_ranges: List[tuple[int, int]] = []
+    for band in bands:
+        band_range = CATALOG_FREQUENCY_BANDS.get(band)
+        if band_range is not None:
+            band_ranges.append(band_range)
+    if band_ranges:
+        conditions.append(
+            or_(
+                *[
+                    _catalog_directional_frequency_filter(
+                        direction,
+                        minimum,
+                        maximum,
+                        maximum_exclusive=True,
+                    )
+                    for minimum, maximum in band_ranges
+                ]
+            )
+        )
+
+    frequency_min = _catalog_int(filters.get("frequency_min_hz"))
+    frequency_max = _catalog_int(filters.get("frequency_max_hz"))
+    if frequency_min is not None or frequency_max is not None:
+        if (
+            frequency_min is not None
+            and frequency_max is not None
+            and frequency_min > frequency_max
+        ):
+            frequency_min, frequency_max = frequency_max, frequency_min
+        conditions.append(
+            _catalog_directional_frequency_filter(direction, frequency_min, frequency_max)
+        )
+
+    modes = [value.lower() for value in _catalog_text_list(filters.get("modes"))]
+    if modes:
+        conditions.append(func.lower(Transmitters.mode).in_(modes))
+
+    transmitter_types = [
+        value.lower() for value in _catalog_text_list(filters.get("transmitter_types"))
+    ]
+    if transmitter_types:
+        conditions.append(func.lower(Transmitters.type).in_(transmitter_types))
+
+    services = [value.lower() for value in _catalog_text_list(filters.get("services"))]
+    if services:
+        conditions.append(func.lower(Transmitters.service).in_(services))
+
+    baud_min = _catalog_int(filters.get("baud_min"))
+    baud_max = _catalog_int(filters.get("baud_max"))
+    if baud_min is not None and baud_max is not None and baud_min > baud_max:
+        baud_min, baud_max = baud_max, baud_min
+    if baud_min is not None:
+        conditions.append(Transmitters.baud >= baud_min)
+    if baud_max is not None:
+        conditions.append(Transmitters.baud <= baud_max)
+
+    transmitter_state = str(filters.get("transmitter_state") or "").strip().lower()
+    if transmitter_state == "active":
+        conditions.append(Transmitters.alive.is_(True))
+    elif transmitter_state == "inactive":
+        conditions.append(Transmitters.alive.is_(False))
+
+    if filters.get("unconfirmed") is True:
+        conditions.append(Transmitters.unconfirmed.is_(True))
+
+    return conditions
+
+
+async def _attach_catalog_transmitters(
+    session: AsyncSession,
+    satellites: List[Dict[str, Any]],
+) -> None:
+    """Attach all transmitter rows with bounded queries instead of one query per satellite."""
+    satellite_ids = [
+        int(satellite["norad_id"])
+        for satellite in satellites
+        if satellite.get("norad_id") is not None
+    ]
+    transmitters_by_norad: Dict[int, Dict[str, Dict[str, Any]]] = {
+        norad_id: {} for norad_id in satellite_ids
+    }
+    for start in range(0, len(satellite_ids), TRANSMITTER_LOOKUP_CHUNK_SIZE):
+        chunk = satellite_ids[start : start + TRANSMITTER_LOOKUP_CHUNK_SIZE]
+        result = await session.execute(
+            select(Transmitters).filter(
+                or_(
+                    Transmitters.norad_cat_id.in_(chunk),
+                    Transmitters.norad_follow_id.in_(chunk),
+                )
+            )
+        )
+        for transmitter in serialize_object(result.scalars().all()):
+            for owner_field in ("norad_cat_id", "norad_follow_id"):
+                owner_id = transmitter.get(owner_field)
+                if owner_id in transmitters_by_norad:
+                    transmitters_by_norad[owner_id][transmitter["id"]] = transmitter
+
+    for satellite in satellites:
+        satellite["transmitters"] = list(
+            transmitters_by_norad.get(int(satellite["norad_id"]), {}).values()
+        )
+
+
+async def search_satellites(
+    session: AsyncSession,
+    keyword: Union[str, int, None],
+    filters: Optional[Dict[str, Any]] = None,
+) -> dict:
     """
     Fetch satellite records.
 
-    If 'keyword' is provided, return a list of satellite records that have a matching norad_id
-    or part of it, or a name or part of it. Otherwise, return all satellite records.
-    Each satellite will include information about which groups it belongs to.
+    If 'keyword' is provided, return satellite records that have a matching NORAD id,
+    name, or transmitter property. Structured catalog requests can include page,
+    page_size, and sorting fields; enrichment then runs only for that SQL page.
+    Autocomplete callers without page_size receive 20 matches by default, capped at 50.
     """
     try:
-        if keyword is None:
-            stmt = select(Satellites)
-        else:
-            keyword = str(keyword)
-            keyword = f"%{keyword}%"
-            stmt = select(Satellites).filter(
-                Satellites.norad_id.cast(String).ilike(keyword)
-                | Satellites.name.ilike(keyword)
-                | Satellites.name_other.ilike(keyword)
-                | Satellites.alternative_name.ilike(keyword)
+        catalog_filters = filters if isinstance(filters, dict) else {}
+        stmt = select(Satellites)
+        satellite_conditions: List[Any] = []
+
+        keyword_raw = str(keyword or "").strip()
+        if keyword_raw:
+            # Keep phrase lookup for backwards compatibility, but add tokenized matching
+            # so phrases like "GPS PRN 04" match names such as "GPS ... (PRN 04)".
+            phrase_pattern = f"%{keyword_raw}%"
+            transmitter_phrase_filter = exists(
+                select(1)
+                .select_from(Transmitters)
+                .where(
+                    _catalog_transmitter_owner_filter(),
+                    or_(
+                        Transmitters.id.ilike(phrase_pattern),
+                        Transmitters.source_transmitter_id.ilike(phrase_pattern),
+                        Transmitters.description.ilike(phrase_pattern),
+                        Transmitters.mode.ilike(phrase_pattern),
+                        Transmitters.type.ilike(phrase_pattern),
+                        Transmitters.service.ilike(phrase_pattern),
+                    ),
+                )
             )
+            phrase_filter = or_(
+                Satellites.norad_id.cast(String).ilike(phrase_pattern),
+                Satellites.name.ilike(phrase_pattern),
+                Satellites.name_other.ilike(phrase_pattern),
+                Satellites.alternative_name.ilike(phrase_pattern),
+                transmitter_phrase_filter,
+            )
+
+            raw_tokens = [tok for tok in re.findall(r"[A-Za-z0-9]+", keyword_raw) if tok]
+            token_filters = []
+            for token in raw_tokens:
+                variants = [token]
+
+                # Expand compact PRN formats such as E29/J195 so they can match "(PRN 29)".
+                prn_compact_match = re.fullmatch(r"[A-Za-z](\d{1,3})", token)
+                if prn_compact_match:
+                    digits = prn_compact_match.group(1)
+                    variants.append(digits)
+                    if len(digits) == 1:
+                        variants.append(digits.zfill(2))
+
+                if token.isdigit():
+                    stripped = token.lstrip("0")
+                    if stripped and stripped != token:
+                        variants.append(stripped)
+
+                variant_filters = []
+                for variant in dict.fromkeys(variants):
+                    pattern = f"%{variant}%"
+                    transmitter_token_filter = exists(
+                        select(1)
+                        .select_from(Transmitters)
+                        .where(
+                            _catalog_transmitter_owner_filter(),
+                            or_(
+                                Transmitters.id.ilike(pattern),
+                                Transmitters.source_transmitter_id.ilike(pattern),
+                                Transmitters.description.ilike(pattern),
+                                Transmitters.mode.ilike(pattern),
+                                Transmitters.type.ilike(pattern),
+                                Transmitters.service.ilike(pattern),
+                            ),
+                        )
+                    )
+                    variant_filters.append(
+                        or_(
+                            Satellites.norad_id.cast(String).ilike(pattern),
+                            Satellites.name.ilike(pattern),
+                            Satellites.name_other.ilike(pattern),
+                            Satellites.alternative_name.ilike(pattern),
+                            transmitter_token_filter,
+                        )
+                    )
+
+                if variant_filters:
+                    token_filters.append(or_(*variant_filters))
+
+            if token_filters:
+                combined_filter = or_(phrase_filter, and_(*token_filters))
+            else:
+                combined_filter = phrase_filter
+            satellite_conditions.append(combined_filter)
+
+        status = str(catalog_filters.get("status") or "").strip().lower()
+        if status:
+            satellite_conditions.append(func.lower(Satellites.status) == status)
+
+        country = str(catalog_filters.get("country") or "").strip().upper()
+        if country:
+            normalized_countries = func.replace(func.upper(Satellites.countries), " ", "")
+            satellite_conditions.append(
+                or_(
+                    normalized_countries == country,
+                    normalized_countries.like(f"{country},%"),
+                    normalized_countries.like(f"%,{country},%"),
+                    normalized_countries.like(f"%,{country}"),
+                )
+            )
+
+        source = str(catalog_filters.get("source") or "").strip().lower()
+        if source:
+            satellite_conditions.append(func.lower(Satellites.source) == source)
+
+        launched_from = _catalog_date(catalog_filters.get("launched_from"))
+        launched_to = _catalog_date(catalog_filters.get("launched_to"), end_of_day=True)
+        if launched_from is not None:
+            satellite_conditions.append(Satellites.launched >= launched_from)
+        if launched_to is not None:
+            satellite_conditions.append(Satellites.launched <= launched_to)
+
+        group_id = str(catalog_filters.get("group_id") or "").strip()
+        if group_id:
+            try:
+                group_result = await fetch_satellite_group(session, uuid.UUID(group_id))
+                group_data = group_result.get("data") if group_result.get("success") else None
+                group_satellite_ids = (group_data or {}).get("satellite_ids") or []
+            except (TypeError, ValueError):
+                group_satellite_ids = []
+            satellite_conditions.append(Satellites.norad_id.in_(group_satellite_ids))
+
+        transmitter_conditions = _catalog_transmitter_conditions(catalog_filters)
+        transmitter_state = str(catalog_filters.get("transmitter_state") or "").strip().lower()
+        requires_transmitter = bool(transmitter_conditions) or transmitter_state == "any"
+        transmitter_exists = exists(
+            select(1)
+            .select_from(Transmitters)
+            .where(
+                _catalog_transmitter_owner_filter(),
+                *transmitter_conditions,
+            )
+        )
+        if transmitter_state == "none":
+            satellite_conditions.append(
+                ~exists(
+                    select(1).select_from(Transmitters).where(_catalog_transmitter_owner_filter())
+                )
+            )
+            if transmitter_conditions:
+                # No transmitter can also satisfy an RF or transmitter-property constraint.
+                satellite_conditions.append(transmitter_exists)
+        elif requires_transmitter:
+            satellite_conditions.append(transmitter_exists)
+
+        if catalog_filters.get("frequency_violation") is True:
+            satellite_conditions.append(
+                or_(
+                    Satellites.is_frequency_violator.is_(True),
+                    exists(
+                        select(1)
+                        .select_from(Transmitters)
+                        .where(
+                            _catalog_transmitter_owner_filter(),
+                            Transmitters.frequency_violation.is_(True),
+                        )
+                    ),
+                )
+            )
+
+        if satellite_conditions:
+            stmt = stmt.filter(*satellite_conditions)
+
+        pagination_requested = "page_size" in catalog_filters
+        page = _catalog_int(catalog_filters.get("page")) or 0
+        requested_page_size = _catalog_int(catalog_filters.get("page_size"))
+        page_size = min(max(requested_page_size or 10, 1), 100)
+
+        if pagination_requested:
+            count_stmt = select(func.count()).select_from(Satellites)
+            if satellite_conditions:
+                count_stmt = count_stmt.filter(*satellite_conditions)
+            total = int(await session.scalar(count_stmt) or 0)
+        else:
+            total = 0
+
+        if pagination_requested:
+            sort_field = str(catalog_filters.get("sort_field") or "name").strip().lower()
+            sort_direction = str(catalog_filters.get("sort_direction") or "asc").strip().lower()
+            transmitter_count = (
+                select(func.count(Transmitters.id))
+                .where(_catalog_transmitter_owner_filter())
+                .correlate(Satellites)
+                .scalar_subquery()
+            )
+            earth_orbit_epoch = (
+                select(SatelliteOrbits.epoch)
+                .where(
+                    SatelliteOrbits.satellite_norad_id == Satellites.norad_id,
+                    SatelliteOrbits.central_body == "earth",
+                )
+                .correlate(Satellites)
+                .scalar_subquery()
+            )
+            earth_orbit_fetched_at = (
+                select(SatelliteOrbits.fetched_at)
+                .where(
+                    SatelliteOrbits.satellite_norad_id == Satellites.norad_id,
+                    SatelliteOrbits.central_body == "earth",
+                )
+                .correlate(Satellites)
+                .scalar_subquery()
+            )
+            earth_orbit_first_seen_at = (
+                select(SatelliteOrbits.first_seen_at)
+                .where(
+                    SatelliteOrbits.satellite_norad_id == Satellites.norad_id,
+                    SatelliteOrbits.central_body == "earth",
+                )
+                .correlate(Satellites)
+                .scalar_subquery()
+            )
+            earth_orbit_changed_at = (
+                select(SatelliteOrbits.changed_at)
+                .where(
+                    SatelliteOrbits.satellite_norad_id == Satellites.norad_id,
+                    SatelliteOrbits.central_body == "earth",
+                )
+                .correlate(Satellites)
+                .scalar_subquery()
+            )
+            sort_columns = {
+                "name": func.lower(Satellites.name),
+                "alternative_names": func.lower(
+                    func.coalesce(
+                        func.nullif(func.trim(Satellites.alternative_name), ""),
+                        func.nullif(func.trim(Satellites.name_other), ""),
+                        "",
+                    )
+                ),
+                "norad_id": Satellites.norad_id,
+                "status": func.lower(Satellites.status),
+                "countries": func.lower(Satellites.countries),
+                "operator": func.lower(Satellites.operator),
+                "transmitters": transmitter_count,
+                "decayed": Satellites.decayed,
+                "launched": Satellites.launched,
+                "deployed": Satellites.deployed,
+                "updated": Satellites.updated,
+                "orbit_epoch": earth_orbit_epoch,
+                "orbit_fetched_at": earth_orbit_fetched_at,
+                "orbit_first_seen_at": earth_orbit_first_seen_at,
+                "orbit_changed_at": earth_orbit_changed_at,
+            }
+            sort_column = sort_columns.get(sort_field, sort_columns["name"])
+            ordering = sort_column.desc() if sort_direction == "desc" else sort_column.asc()
+            stmt = stmt.order_by(ordering, Satellites.norad_id.asc())
+            stmt = stmt.offset(page * page_size).limit(page_size)
+        else:
+            # Bound autocomplete work in SQL before orbit, transmitter, and group enrichment.
+            limit = min(_catalog_int(catalog_filters.get("limit")) or 20, 50)
+            stmt = stmt.order_by(func.lower(Satellites.name), Satellites.norad_id).limit(limit)
+
         result = await session.execute(stmt)
         satellites = result.scalars().all()
         satellites = serialize_object(satellites)
+        if not pagination_requested:
+            total = len(satellites)
         await _attach_primary_earth_orbits(session, satellites)
 
-        # For each satellite, find which groups it belongs to
+        # The table needs full transmitter records for band chips, matching
+        # details, and edit actions after the server has narrowed satellites.
+        await _attach_catalog_transmitters(session, satellites)
+
+        # Fetch groups once and attach membership in memory. The previous loop
+        # repeated the same groups query once for every search result.
+        all_groups_result = await session.execute(select(Groups))
+        all_groups = all_groups_result.scalars().all()
         for satellite in satellites:
             norad_id = satellite["norad_id"]
-
-            # Get all groups and filter them in Python since JSON querying can be database-specific
-            all_groups_stmt = select(Groups)
-            all_groups_result = await session.execute(all_groups_stmt)
-            all_groups = all_groups_result.scalars().all()
-
-            # Filter groups that contain this satellite's NORAD ID
             matching_groups = []
             for group in all_groups:
                 if group.satellite_ids and norad_id in group.satellite_ids:
@@ -366,7 +889,14 @@ async def search_satellites(session: AsyncSession, keyword: Union[str, int, None
             # Add group information to the satellite
             satellite["groups"] = serialize_object(matching_groups) if matching_groups else []
 
-        return {"success": True, "data": satellites, "error": None}
+        return {
+            "success": True,
+            "data": satellites,
+            "total": total,
+            "page": page,
+            "page_size": page_size if pagination_requested else total,
+            "error": None,
+        }
 
     except Exception as e:
         logger.error(f"Error fetching satellite(s): {e}")
@@ -414,19 +944,104 @@ async def fetch_satellites(
         return {"success": False, "error": str(e)}
 
 
+async def fetch_satellite_catalog_stats(session: AsyncSession) -> dict:
+    """Fetch compact aggregate stats used by the satellite catalog UI."""
+    try:
+        satellites_count = await session.scalar(select(func.count()).select_from(Satellites))
+        groups_count = await session.scalar(select(func.count()).select_from(Groups))
+        user_groups_count = await session.scalar(
+            select(func.count()).select_from(Groups).where(Groups.type == SatelliteGroupType.USER)
+        )
+        system_groups_count = await session.scalar(
+            select(func.count()).select_from(Groups).where(Groups.type == SatelliteGroupType.SYSTEM)
+        )
+        satellite_transmitters_count = await session.scalar(
+            select(func.count())
+            .select_from(Transmitters)
+            .where(Transmitters.norad_cat_id.is_not(None))
+        )
+
+        async def distinct_values(column) -> List[str]:
+            result = await session.execute(select(column).where(column.is_not(None)).distinct())
+            return sorted(
+                {str(value).strip() for value in result.scalars().all() if str(value).strip()},
+                key=str.casefold,
+            )
+
+        country_rows = await distinct_values(Satellites.countries)
+        countries = sorted(
+            {
+                country.strip()
+                for row in country_rows
+                for country in row.split(",")
+                if country.strip()
+            },
+            key=str.casefold,
+        )
+        sources = await distinct_values(Satellites.source)
+        statuses = await distinct_values(Satellites.status)
+        modes = await distinct_values(Transmitters.mode)
+        transmitter_types = await distinct_values(Transmitters.type)
+        services = await distinct_values(Transmitters.service)
+
+        return {
+            "success": True,
+            "data": {
+                "satellites": int(satellites_count or 0),
+                "groups": int(groups_count or 0),
+                "user_groups": int(user_groups_count or 0),
+                "system_groups": int(system_groups_count or 0),
+                "satellite_transmitters": int(satellite_transmitters_count or 0),
+                "countries": countries,
+                "sources": sources,
+                "statuses": statuses,
+                "modes": modes,
+                "transmitter_types": transmitter_types,
+                "services": services,
+            },
+            "error": None,
+        }
+    except Exception as e:
+        logger.error(f"Error fetching satellite catalog stats: {e}")
+        logger.error(traceback.format_exc())
+        return {"success": False, "data": {}, "error": str(e)}
+
+
 async def add_satellite(session: AsyncSession, data: dict) -> dict:
     """
     Create and add a new satellite record.
     """
     try:
+        orbit_payload_raw = data.get("orbit") if isinstance(data, dict) else None
         allowed_fields = {column.name for column in Satellites.__table__.columns}
         data = {key: value for key, value in data.items() if key in allowed_fields}
 
         # Validate required fields
-        required_fields = ["name", "norad_id", "tle1", "tle2"]
+        required_fields = ["name", "norad_id"]
+        if orbit_payload_raw is None:
+            required_fields.extend(["tle1", "tle2"])
         for field in required_fields:
             if field not in data:
                 raise ValueError(f"Missing required field: {field}")
+
+        orbit_payload = _normalize_orbit_payload(
+            orbit_payload_raw
+            or {
+                "central_body": "earth",
+                "model_kind": "tle",
+                "tle1": data.get("tle1"),
+                "tle2": data.get("tle2"),
+                "source_object_id": str(data.get("norad_id") or ""),
+            },
+            satellite_id=int(data["norad_id"]),
+            fallback_tle1=data.get("tle1"),
+            fallback_tle2=data.get("tle2"),
+        )
+        if orbit_payload["central_body"] == "earth":
+            # The legacy columns are a cache only. OMM-only records leave it
+            # empty rather than fabricating a lossy TLE representation.
+            data["tle1"] = orbit_payload["tle1"]
+            data["tle2"] = orbit_payload["tle2"]
 
         now = datetime.now(timezone.utc)
         data["source"] = data.get("source") or "manual"
@@ -435,16 +1050,6 @@ async def add_satellite(session: AsyncSession, data: dict) -> dict:
 
         stmt = insert(Satellites).values(**data).returning(Satellites)
         result = await session.execute(stmt)
-        orbit_payload = _normalize_orbit_payload(
-            {
-                "central_body": "earth",
-                "model_kind": "tle",
-                "tle1": data.get("tle1"),
-                "tle2": data.get("tle2"),
-                "source_object_id": str(data.get("norad_id") or ""),
-            },
-            satellite_id=int(data["norad_id"]),
-        )
         await _upsert_satellite_orbit(
             session, satellite_id=int(data["norad_id"]), orbit_payload=orbit_payload, now=now
         )
@@ -560,7 +1165,7 @@ async def edit_satellite(session: AsyncSession, satellite_id: uuid.UUID, **kwarg
 async def delete_satellite(session: AsyncSession, satellite_id: Union[int, str]) -> dict:
     """
     Delete a satellite record by its NORAD ID.
-    First deletes all associated transmitters due to foreign key constraint.
+    First deletes all associated transmitters and orbits in the same transaction.
     Also removes the NORAD ID from any satellite group memberships.
     """
     try:
@@ -582,6 +1187,12 @@ async def delete_satellite(session: AsyncSession, satellite_id: Union[int, str])
         for group in groups:
             if group.satellite_ids and satellite_id in group.satellite_ids:
                 group.satellite_ids = [sid for sid in group.satellite_ids if sid != satellite_id]
+
+        # SQLite connections may not enforce ON DELETE CASCADE, so remove all
+        # orbit models and central bodies explicitly before deleting the parent.
+        await session.execute(
+            delete(SatelliteOrbits).where(SatelliteOrbits.satellite_norad_id == satellite_id)
+        )
 
         # Then delete the satellite
         satellite_stmt = (

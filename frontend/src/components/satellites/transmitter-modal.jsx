@@ -16,6 +16,7 @@ import {useDispatch, useSelector} from "react-redux";
 import Select from "@mui/material/Select";
 import MenuItem from "@mui/material/MenuItem";
 import FormControl from "@mui/material/FormControl";
+import FormHelperText from "@mui/material/FormHelperText";
 import {
     submitTransmitter,
     editTransmitter,
@@ -23,6 +24,10 @@ import {
 } from "./satellite-slice.jsx";
 import { setTargetTransmitters } from "../target/target-slice.jsx";
 import {useSocket} from "../common/socket.jsx";
+import { useTranslation } from 'react-i18next';
+import CapsButton from '../common/capsbutton.jsx';
+import {getLoraParameters, isDecoderParameterValid} from '../waterfall/decoder-parameters.js';
+import {DecoderNumberField} from '../waterfall/decoder-number-field.jsx';
 
 
 // Define the dropdown options
@@ -93,13 +98,31 @@ const MODE_OPTIONS = [
     {name: "GGAK", value: "GGAK"},
     {name: "PGS", value: "PGS"},
 ];
+const FSK_FRAMING_OPTIONS = [
+    {value: 'ax25', label: 'AX.25 (G3RUH)'},
+    {value: 'usp', label: 'USP'},
+    {value: 'geoscan', label: 'GEOSCAN'},
+    {value: 'doka', label: 'DOKA (CCSDS)'},
+    {value: 'ax100_asm', label: 'AX100 (ASM + Golay)'},
+    {value: 'ax100_rs', label: 'AX100 (Reed-Solomon)'},
+];
 
 
 // Transmitter Edit/Add Modal Component
-const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = false }) => {
+const TransmitterModal = ({
+    open,
+    onClose,
+    onSavedTransmitters,
+    transmitter,
+    satelliteId,
+    targetKey,
+    isNew = false,
+}) => {
+    const { t } = useTranslation('satellites');
     const dispatch = useDispatch();
     const {socket} = useSocket();
     const { loading, error } = useSelector(state => state.satellites);
+    const loraParameters = React.useMemo(() => getLoraParameters(), []);
 
     const [formData, setFormData] = useState({
         description: "",
@@ -116,9 +139,14 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
         uplinkMode: "",
         invert: "",
         baud: "",
+        deviation: "",
+        framing: "",
+        loraConfig: {},
     });
 
     const [validationErrors, setValidationErrors] = useState({});
+    const normalizedTargetKey = String(targetKey || '').trim();
+    const hasSatelliteOwner = satelliteId != null && String(satelliteId).trim() !== '';
 
     const fromNullableField = useCallback((value) => {
         if (value === "-" || value === null || value === undefined) {
@@ -158,6 +186,9 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
                 uplinkMode: fromNullableField(transmitter.uplinkMode),
                 invert: fromNullableField(transmitter.invert),
                 baud: fromNullableField(transmitter.baud),
+                deviation: fromNullableField(transmitter.deviation),
+                framing: fromNullableField(transmitter.framing),
+                loraConfig: {...(transmitter._original?.lora_config || transmitter.lora_config || {})},
             });
         } else {
             // Reset form for new transmitter
@@ -176,6 +207,9 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
                 uplinkMode: "",
                 invert: "",
                 baud: "",
+                deviation: "",
+                framing: "",
+                loraConfig: {},
             });
         }
         // Clear validation errors when modal opens/closes
@@ -196,6 +230,24 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
             }));
         }
     };
+
+    const handleLoraChange = (key, value) => {
+        setFormData((current) => {
+            const loraConfig = {...current.loraConfig};
+            if (value === null) {
+                delete loraConfig[key];
+            } else {
+                loraConfig[key] = value;
+            }
+            return {...current, loraConfig};
+        });
+    };
+
+    const hasInvalidLoraParameters = String(formData.mode).toLowerCase() === 'lora'
+        && Object.entries(loraParameters).some(([parameterKey, definition]) => {
+            const value = formData.loraConfig[parameterKey.slice('lora_'.length)];
+            return value != null && !isDecoderParameterValid(definition, value);
+        });
 
     const validateForm = () => {
         const errors = {};
@@ -225,17 +277,23 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
             errors.downlinkHigh = true;
         }
 
+        if (hasValue(formData.deviation) &&
+            (!Number.isFinite(Number(formData.deviation)) || Number(formData.deviation) === 0)) {
+            errors.deviation = true;
+        }
+
         setValidationErrors(errors);
         return Object.keys(errors).length === 0;
     };
 
     const handleSave = async () => {
-        if (!validateForm()) {
+        if (hasInvalidLoraParameters || !validateForm()) {
             return;
         }
 
+        const {loraConfig, ...otherFormData} = formData;
         const processedData = {
-            ...formData,
+            ...otherFormData,
             // Convert empty UI values to null for backend normalization.
             description: toNullableField(formData.description),
             type: toNullableField(formData.type),
@@ -251,11 +309,25 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
             uplinkMode: toNullableField(formData.uplinkMode),
             invert: formData.invert === "" ? null : formData.invert,
             baud: toNullableField(formData.baud),
+            deviation: toNullableField(formData.deviation),
+            framing: toNullableField(formData.framing),
+            lora_config: String(formData.mode).toLowerCase() === 'lora' && Object.keys(loraConfig).length
+                ? loraConfig
+                : null,
         };
+
+        // Keep satellite payloads unchanged while enabling mission/body ownership via target_key.
+        const ownerPayload = normalizedTargetKey
+            ? { target_key: normalizedTargetKey }
+            : (hasSatelliteOwner ? { satelliteId } : null);
+        if (!ownerPayload) {
+            console.error('Missing transmitter owner. Expected satelliteId or target_key.');
+            return;
+        }
 
         const transmitterData = {
             ...processedData,
-            satelliteId: satelliteId,
+            ...ownerPayload,
             ...(isNew ? {} : { id: transmitter.id })
         };
 
@@ -267,15 +339,19 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
                 })).unwrap();
 
                 // Update the transmitters with the response
-                dispatch(setClickedSatelliteTransmitters(result));
+                if (!normalizedTargetKey) {
+                    dispatch(setClickedSatelliteTransmitters(result));
+                }
                 dispatch(
                     setTargetTransmitters({
-                        noradId: satelliteId,
+                        noradId: hasSatelliteOwner ? satelliteId : null,
+                        targetKey: normalizedTargetKey || null,
                         transmitters: result,
                         updatedAtMs: Date.now(),
                         lockDurationMs: 5000,
                     })
                 );
+                onSavedTransmitters?.(result);
             } else {
                 const result = await dispatch(editTransmitter({
                     socket,
@@ -283,15 +359,19 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
                 })).unwrap();
 
                 // Update the transmitters with the response
-                dispatch(setClickedSatelliteTransmitters(result));
+                if (!normalizedTargetKey) {
+                    dispatch(setClickedSatelliteTransmitters(result));
+                }
                 dispatch(
                     setTargetTransmitters({
-                        noradId: satelliteId,
+                        noradId: hasSatelliteOwner ? satelliteId : null,
+                        targetKey: normalizedTargetKey || null,
                         transmitters: result,
                         updatedAtMs: Date.now(),
                         lockDurationMs: 5000,
                     })
                 );
+                onSavedTransmitters?.(result);
             }
 
             // Close modal on successful submission
@@ -345,7 +425,7 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
             >
                 {isNew ? 'Add New Transmitter' : 'Edit Transmitter'}
             </DialogTitle>
-            <DialogContent sx={{ bgcolor: 'background.paper', px: 3, py: 3 }}>
+            <DialogContent sx={{ px: 3, py: 3 }}>
                 <Box sx={{ mt: 2 }}>
                 {error && (
                     <Box sx={{
@@ -356,7 +436,7 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
                         color: 'error.contrastText'
                     }}>
                         <Typography variant="body2">
-                            Error: {error}
+                            {t('transmitter_modal.error', { defaultValue: 'Error:' })} {error}
                         </Typography>
                     </Box>
                 )}
@@ -371,7 +451,7 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
                         color: 'error.contrastText'
                     }}>
                         <Typography variant="body2">
-                            Please fill in all required fields. {hasFrequencyErrors && 'At least one uplink or downlink frequency must be provided.'}
+                            {t('transmitter_modal.please_fill_in_all_required_fields', { defaultValue: 'Please fill in all required fields.' })} {hasFrequencyErrors && 'At least one uplink or downlink frequency must be provided.'}
                         </Typography>
                     </Box>
                 )}
@@ -380,19 +460,20 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
 
                     {/* Basic Information Section */}
                     <Typography variant="h6" sx={{ color: 'primary.main', mb: 2, fontWeight: 'bold' }}>
-                        Basic Information
+                        {t('transmitter_modal.basic_information', { defaultValue: 'Basic Information' })}
                     </Typography>
 
                     <TextField
                         size="small"
                         fullWidth
-                        label="Description"
+                        label={t('transmitter_modal.description', { defaultValue: 'Description' })}
                         value={formData.description}
                         onChange={handleChange('description')}
-                        placeholder="Enter transmitter description"
+                        placeholder={t('transmitter_modal.enter_transmitter_description', { defaultValue: 'Enter transmitter description' })}
                         sx={getFieldSx('description')}
                         disabled={loading}
                         error={validationErrors.description}
+                        helperText={t('transmitter_modal.help.description')}
                         required
                     />
 
@@ -400,20 +481,21 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
                         <TextField
                             size="small"
                             fullWidth
-                            label="Source"
+                            label={t('transmitter_modal.source', { defaultValue: 'Source' })}
                             value={sourceValue}
                             sx={getFieldSx('source')}
                             disabled
+                            helperText={t('transmitter_modal.help.source')}
                         />
                     )}
 
                     <Box sx={{ display: 'flex', gap: 2, mb: 2.5 }}>
                         <FormControl fullWidth variant="outlined" error={validationErrors.type} size="small">
-                            <InputLabel sx={getInputLabelSx('type')}>Type *</InputLabel>
+                            <InputLabel sx={getInputLabelSx('type')}>{t('transmitter_modal.type', { defaultValue: 'Type *' })}</InputLabel>
                             <Select
                                 value={formData.type}
                                 onChange={handleChange('type')}
-                                label="Type *"
+                                label={t('transmitter_modal.type', { defaultValue: 'Type *' })}
                                 disabled={loading}
                                 sx={getSelectSx('type')}
                                 required>
@@ -421,14 +503,15 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
                                     <MenuItem key={option.value} value={option.value}>{option.name}</MenuItem>
                                 ))}
                             </Select>
+                            <FormHelperText>{t('transmitter_modal.help.type')}</FormHelperText>
                         </FormControl>
 
                         <FormControl fullWidth variant="outlined" error={validationErrors.status} size="small">
-                            <InputLabel sx={getInputLabelSx('status')}>Status *</InputLabel>
+                            <InputLabel sx={getInputLabelSx('status')}>{t('transmitter_modal.status', { defaultValue: 'Status *' })}</InputLabel>
                             <Select
                                 value={formData.status}
                                 onChange={handleChange('status')}
-                                label="Status *"
+                                label={t('transmitter_modal.status', { defaultValue: 'Status *' })}
                                 disabled={loading}
                                 sx={getSelectSx('status')}
                                 required>
@@ -436,15 +519,16 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
                                     <MenuItem key={option.value} value={option.value}>{option.name}</MenuItem>
                                 ))}
                             </Select>
+                            <FormHelperText>{t('transmitter_modal.help.status')}</FormHelperText>
                         </FormControl>
                     </Box>
 
                     <FormControl fullWidth variant="outlined" sx={{ mb: 3 }} error={validationErrors.alive} size="small">
-                        <InputLabel sx={getInputLabelSx('alive')}>Alive *</InputLabel>
+                        <InputLabel sx={getInputLabelSx('alive')}>{t('transmitter_modal.alive', { defaultValue: 'Alive *' })}</InputLabel>
                         <Select
                             value={formData.alive}
                             onChange={handleChange('alive')}
-                            label="Alive *"
+                            label={t('transmitter_modal.alive', { defaultValue: 'Alive *' })}
                             disabled={loading}
                             sx={getSelectSx('alive')}
                             required>
@@ -452,17 +536,18 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
                                 <MenuItem key={option.value} value={option.value}>{option.name}</MenuItem>
                             ))}
                         </Select>
+                        <FormHelperText>{t('transmitter_modal.help.alive')}</FormHelperText>
                     </FormControl>
 
                     {/* Uplink Frequencies Section */}
                     <Typography variant="h6" sx={{ color: 'primary.main', mb: 2, fontWeight: 'bold' }}>
-                        Uplink Frequencies
+                        {t('transmitter_modal.uplink_frequencies', { defaultValue: 'Uplink Frequencies' })}
                     </Typography>
 
                     <TextField
                         size="small"
                         fullWidth
-                        label="Uplink Low (Hz)"
+                        label={t('transmitter_modal.uplink_low_hz', { defaultValue: 'Uplink Low (Hz)' })}
                         value={formData.uplinkLow}
                         onChange={handleChange('uplinkLow')}
                         type="number"
@@ -470,12 +555,13 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
                         sx={getFieldSx('uplinkLow')}
                         disabled={loading}
                         error={validationErrors.uplinkLow}
+                        helperText={t('transmitter_modal.help.uplink_low')}
                     />
 
                     <TextField
                         size="small"
                         fullWidth
-                        label="Uplink High (Hz)"
+                        label={t('transmitter_modal.uplink_high_hz', { defaultValue: 'Uplink High (Hz)' })}
                         value={formData.uplinkHigh}
                         onChange={handleChange('uplinkHigh')}
                         type="number"
@@ -483,29 +569,31 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
                         sx={getFieldSx('uplinkHigh')}
                         disabled={loading}
                         error={validationErrors.uplinkHigh}
+                        helperText={t('transmitter_modal.help.uplink_high')}
                     />
 
                     <TextField
                         size="small"
                         fullWidth
-                        label="Uplink Drift (Hz)"
+                        label={t('transmitter_modal.uplink_drift_hz', { defaultValue: 'Uplink Drift (Hz)' })}
                         value={formData.uplinkDrift}
                         onChange={handleChange('uplinkDrift')}
                         type="number"
                         placeholder="e.g., 1000"
                         sx={{ ...getFieldSx('uplinkDrift'), mb: 3 }}
                         disabled={loading}
+                        helperText={t('transmitter_modal.help.uplink_drift')}
                     />
 
                     {/* Downlink Frequencies Section */}
                     <Typography variant="h6" sx={{ color: 'primary.main', mb: 2, fontWeight: 'bold' }}>
-                        Downlink Frequencies
+                        {t('transmitter_modal.downlink_frequencies', { defaultValue: 'Downlink Frequencies' })}
                     </Typography>
 
                     <TextField
                         size="small"
                         fullWidth
-                        label="Downlink Low (Hz)"
+                        label={t('transmitter_modal.downlink_low_hz', { defaultValue: 'Downlink Low (Hz)' })}
                         value={formData.downlinkLow}
                         onChange={handleChange('downlinkLow')}
                         type="number"
@@ -513,12 +601,13 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
                         sx={getFieldSx('downlinkLow')}
                         disabled={loading}
                         error={validationErrors.downlinkLow}
+                        helperText={t('transmitter_modal.help.downlink_low')}
                     />
 
                     <TextField
                         size="small"
                         fullWidth
-                        label="Downlink High (Hz)"
+                        label={t('transmitter_modal.downlink_high_hz', { defaultValue: 'Downlink High (Hz)' })}
                         value={formData.downlinkHigh}
                         onChange={handleChange('downlinkHigh')}
                         type="number"
@@ -526,32 +615,34 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
                         sx={getFieldSx('downlinkHigh')}
                         disabled={loading}
                         error={validationErrors.downlinkHigh}
+                        helperText={t('transmitter_modal.help.downlink_high')}
                     />
 
                     <TextField
                         size="small"
                         fullWidth
-                        label="Downlink Drift (Hz)"
+                        label={t('transmitter_modal.downlink_drift_hz', { defaultValue: 'Downlink Drift (Hz)' })}
                         value={formData.downlinkDrift}
                         onChange={handleChange('downlinkDrift')}
                         type="number"
                         placeholder="e.g., 500"
                         sx={{ ...getFieldSx('downlinkDrift'), mb: 3 }}
                         disabled={loading}
+                        helperText={t('transmitter_modal.help.downlink_drift')}
                     />
 
                     {/* Transmission Settings Section */}
                     <Typography variant="h6" sx={{ color: 'primary.main', mb: 2, fontWeight: 'bold' }}>
-                        Transmission Settings
+                        {t('transmitter_modal.transmission_settings', { defaultValue: 'Transmission Settings' })}
                     </Typography>
 
                     <Box sx={{ display: 'flex', gap: 2, mb: 2.5 }}>
                         <FormControl fullWidth variant="outlined" size="small">
-                            <InputLabel sx={getInputLabelSx('mode')}>Downlink mode</InputLabel>
+                            <InputLabel sx={getInputLabelSx('mode')}>{t('transmitter_modal.downlink_mode', { defaultValue: 'Downlink mode' })}</InputLabel>
                             <Select
                                 value={formData.mode}
                                 onChange={handleChange('mode')}
-                                label="Downlink mode"
+                                label={t('transmitter_modal.downlink_mode', { defaultValue: 'Downlink mode' })}
                                 disabled={loading}
                                 sx={getSelectSx('mode')}
                             >
@@ -559,14 +650,15 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
                                     <MenuItem key={option.value} value={option.value}>{option.name}</MenuItem>
                                 ))}
                             </Select>
+                            <FormHelperText>{t('transmitter_modal.help.downlink_mode')}</FormHelperText>
                         </FormControl>
 
                         <FormControl fullWidth variant="outlined" size="small">
-                            <InputLabel sx={getInputLabelSx('uplinkMode')}>Uplink mode</InputLabel>
+                            <InputLabel sx={getInputLabelSx('uplinkMode')}>{t('transmitter_modal.uplink_mode', { defaultValue: 'Uplink mode' })}</InputLabel>
                             <Select
                                 value={formData.uplinkMode}
                                 onChange={handleChange('uplinkMode')}
-                                label="Uplink mode"
+                                label={t('transmitter_modal.uplink_mode', { defaultValue: 'Uplink mode' })}
                                 disabled={loading}
                                 sx={getSelectSx('uplinkMode')}
                             >
@@ -574,16 +666,17 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
                                     <MenuItem key={option.value} value={option.value}>{option.name}</MenuItem>
                                 ))}
                             </Select>
+                            <FormHelperText>{t('transmitter_modal.help.uplink_mode')}</FormHelperText>
                         </FormControl>
                     </Box>
 
                     <Box sx={{ display: 'flex', gap: 2, mb: 0 }}>
                         <FormControl fullWidth variant="outlined" size="small">
-                            <InputLabel sx={getInputLabelSx('invert')}>Invert</InputLabel>
+                            <InputLabel sx={getInputLabelSx('invert')}>{t('transmitter_modal.invert', { defaultValue: 'Invert' })}</InputLabel>
                             <Select
                                 value={formData.invert}
                                 onChange={handleChange('invert')}
-                                label="Invert"
+                                label={t('transmitter_modal.invert', { defaultValue: 'Invert' })}
                                 disabled={loading}
                                 sx={getSelectSx('invert')}
                             >
@@ -591,19 +684,116 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
                                     <MenuItem key={option.value} value={option.value}>{option.name}</MenuItem>
                                 ))}
                             </Select>
+                            <FormHelperText>{t('transmitter_modal.help.invert')}</FormHelperText>
                         </FormControl>
 
                         <TextField
                             size="small"
                             fullWidth
-                            label="Baud Rate"
+                            label={t('transmitter_modal.baud_rate', { defaultValue: 'Baud Rate' })}
                             value={formData.baud}
                             onChange={handleChange('baud')}
                             type="number"
                             placeholder="e.g., 9600"
                             disabled={loading}
+                            helperText={t('transmitter_modal.help.baud')}
                         />
                     </Box>
+                    <Box sx={{ display: 'flex', gap: 2, mt: 2.5 }}>
+                        <TextField
+                            size="small"
+                            fullWidth
+                            label={t('transmitter_modal.deviation_hz', { defaultValue: 'FSK deviation (Hz)' })}
+                            value={formData.deviation}
+                            onChange={handleChange('deviation')}
+                            type="number"
+                            inputProps={{ step: 'any' }}
+                            placeholder="e.g., 562.5"
+                            helperText={t('transmitter_modal.deviation_help', { defaultValue: 'Half the spacing between FSK tones; a negative value reverses polarity.' })}
+                            disabled={loading}
+                            error={validationErrors.deviation}
+                        />
+                        <FormControl fullWidth variant="outlined" size="small">
+                            <InputLabel>{t('transmitter_modal.framing', { defaultValue: 'FSK framing' })}</InputLabel>
+                            <Select
+                                value={formData.framing}
+                                onChange={handleChange('framing')}
+                                label={t('transmitter_modal.framing', { defaultValue: 'FSK framing' })}
+                                disabled={loading}
+                            >
+                                <MenuItem value="">{t('transmitter_modal.framing_auto', { defaultValue: 'Auto' })}</MenuItem>
+                                {FSK_FRAMING_OPTIONS.map((option) => (
+                                    <MenuItem key={option.value} value={option.value}>{option.label}</MenuItem>
+                                ))}
+                            </Select>
+                            <FormHelperText>{t('transmitter_modal.help.framing')}</FormHelperText>
+                        </FormControl>
+                    </Box>
+
+                    {String(formData.mode).toLowerCase() === 'lora' && (
+                        <Box sx={{mt: 3}}>
+                            <Typography variant="h6" sx={{color: 'primary.main', mb: 1, fontWeight: 'bold'}}>
+                                {t('transmitter_modal.lora_profile', {defaultValue: 'LoRa receiver profile'})}
+                            </Typography>
+                            <Typography variant="body2" color="text.secondary" sx={{mb: 2}}>
+                                {t('transmitter_modal.lora_profile_help', {
+                                    defaultValue: 'Only specified values are stored; unspecified values use decoder defaults.',
+                                })}
+                            </Typography>
+                            <Box sx={{display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: 2}}>
+                                {Object.entries(loraParameters).map(([parameterKey, definition]) => {
+                                    const key = parameterKey.slice('lora_'.length);
+                                    const currentValue = formData.loraConfig[key];
+                                    // Numeric definitions have bounds instead of dropdown options.
+                                    if (definition.type === 'number') {
+                                        return <DecoderNumberField
+                                            key={key}
+                                            definition={definition}
+                                            value={currentValue ?? ''}
+                                            optional
+                                            disabled={loading}
+                                            onChange={(value) => handleLoraChange(key, value === '' ? null : value)}
+                                        />;
+                                    }
+                                    const options = definition.type === 'switch'
+                                        ? [{value: true, label: 'On'}, {value: false, label: 'Off'}]
+                                        : definition.options;
+                                    const hasListedValue = options.some((option) =>
+                                        JSON.stringify(option.value) === JSON.stringify(currentValue));
+                                    return (
+                                        <FormControl key={key} fullWidth size="small">
+                                            <InputLabel>{definition.label}</InputLabel>
+                                            <Select
+                                                value={JSON.stringify(formData.loraConfig[key] ?? null)}
+                                                onChange={(event) => handleLoraChange(key, JSON.parse(event.target.value))}
+                                                label={definition.label}
+                                                disabled={loading}
+                                            >
+                                                <MenuItem value="null">Unspecified</MenuItem>
+                                                {currentValue != null && !hasListedValue && (
+                                                    <MenuItem value={JSON.stringify(currentValue)}>
+                                                        {Array.isArray(currentValue)
+                                                            ? currentValue.join(', ')
+                                                            : String(currentValue)} (current)
+                                                    </MenuItem>
+                                                )}
+                                                {options.map((option) => (
+                                                    <MenuItem key={JSON.stringify(option.value)} value={JSON.stringify(option.value)}>
+                                                        {option.label}
+                                                    </MenuItem>
+                                                ))}
+                                            </Select>
+                                            {definition.description && (
+                                                <Typography variant="caption" color="text.secondary" sx={{mt: 0.5}}>
+                                                    {definition.description}
+                                                </Typography>
+                                            )}
+                                        </FormControl>
+                                    );
+                                })}
+                            </Box>
+                        </Box>
+                    )}
                 </Box>
                 </Box>
             </DialogContent>
@@ -616,7 +806,7 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
                     gap: 2,
                 }}
             >
-                <Button
+                <CapsButton
                     onClick={onClose}
                     variant="outlined"
                     disabled={loading}
@@ -628,12 +818,12 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
                         },
                     }}
                 >
-                    Cancel
-                </Button>
+                    {t('transmitter_modal.cancel', { defaultValue: 'Cancel' })}
+                </CapsButton>
                 <Button
                     onClick={handleSave}
                     variant="contained"
-                    disabled={loading}
+                    disabled={loading || hasInvalidLoraParameters}
                     sx={{
                         '&.Mui-disabled': {
                             bgcolor: (theme) => theme.palette.mode === 'dark' ? 'grey.800' : 'grey.400',
@@ -653,6 +843,7 @@ const TransmitterModal = ({ open, onClose, transmitter, satelliteId, isNew = fal
 
 // Delete Confirmation Dialog Component
 export const DeleteConfirmDialog = ({ open, onClose, onConfirm, transmitterName }) => {
+    const { t } = useTranslation('satellites');
     return (
         <Dialog
             open={open}
@@ -674,11 +865,11 @@ export const DeleteConfirmDialog = ({ open, onClose, onConfirm, transmitterName 
                     py: 2.5,
                 }}
             >
-                Confirm Delete
+                {t('transmitter_modal.confirm_delete', { defaultValue: 'Confirm Delete' })}
             </DialogTitle>
-            <DialogContent sx={{ bgcolor: 'background.paper', px: 3, py: 3, mt: 2 }}>
+            <DialogContent sx={{ px: 3, py: 3, mt: 2 }}>
                 <Typography>
-                    Are you sure you want to delete the transmitter "{transmitterName}"?
+                    {t('transmitter_modal.are_you_sure_you_want_to_delete_the_transmitter', { defaultValue: 'Are you sure you want to delete the transmitter "' })}{transmitterName}"?
                 </Typography>
             </DialogContent>
             <DialogActions
@@ -690,7 +881,7 @@ export const DeleteConfirmDialog = ({ open, onClose, onConfirm, transmitterName 
                     gap: 2,
                 }}
             >
-                <Button
+                <CapsButton
                     onClick={onClose}
                     variant="outlined"
                     sx={{
@@ -701,11 +892,11 @@ export const DeleteConfirmDialog = ({ open, onClose, onConfirm, transmitterName 
                         },
                     }}
                 >
-                    Cancel
-                </Button>
-                <Button onClick={onConfirm} variant="contained" color="error">
-                    Delete
-                </Button>
+                    {t('transmitter_modal.cancel', { defaultValue: 'Cancel' })}
+                </CapsButton>
+                <CapsButton onClick={onConfirm} variant="contained" color="error">
+                    {t('transmitter_modal.delete', { defaultValue: 'Delete' })}
+                </CapsButton>
             </DialogActions>
         </Dialog>
     );

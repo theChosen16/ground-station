@@ -23,13 +23,53 @@ IQ recordings and waterfall snapshots stored on the filesystem.
 import asyncio
 import json
 import shutil
+import warnings
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
+from urllib.parse import quote
 
 from PIL import Image
 
+from common import auth as authsvc
+from common.artifactdates import artifact_dates, folder_content_mtime, transcription_end
 from common.decoded_thumbnails import get_decoded_thumbnail_url
+from common.thumbnails import (
+    THUMBNAIL_DIRECTORY,
+    delete_image_thumbnail,
+    get_image_thumbnail_path,
+    get_image_thumbnail_url,
+)
+from library.inventory import get_inventory, publish_ready_artifacts
+from library.satdump import observation_products, product_owner
+from telemetry.reparse import resolve_packet_path
+
+# Existing producers still use ``file_browser_state`` to announce storage
+# lifecycle changes.  Keep that compatibility event, but update the single
+# process-local library catalogue once here instead of making every browser
+# scan storage independently.
+_LIBRARY_MUTATION_ACTIONS = {
+    "recording-started",
+    "recording-stopped",
+    "snapshot-saved",
+    "audio-recording-started",
+    "audio-recording-stopped",
+    "transcription-started",
+    "transcription-file-created",
+    "transcription-stopped",
+    "decoded-saved",
+    "waterfall-generated",
+    "satdump-completed",
+    "observation-bundle-created",
+    "observation-bundle-finalized",
+    "delete-recording",
+    "delete-snapshot",
+    "delete-decoded",
+    "delete-observation-bundle",
+    "delete-audio",
+    "delete-transcription",
+    "delete-batch",
+}
 
 
 def get_disk_usage(path: Path) -> Dict[str, Union[int, str]]:
@@ -87,7 +127,9 @@ def parse_sigmf_metadata(meta_file_path: str) -> dict:
             "description": global_meta.get("core:description"),
             "recorder": global_meta.get("core:recorder"),
             "recording_in_progress": global_meta.get("gs:recording_in_progress", False),
+            "iq_data_deleted": global_meta.get("gs:iq_data_deleted", False),
             "start_time": global_meta.get("gs:start_time"),
+            "capture_time": captures[0].get("core:datetime") if captures else None,
             "finalized_time": global_meta.get("gs:finalized_time"),
             "session_id": global_meta.get("gs:session_id"),
             "target_satellite_norad_id": global_meta.get("gs:target_satellite_norad_id"),
@@ -111,11 +153,66 @@ def get_image_dimensions(image_path: str) -> Tuple[Any, ...]:
         Tuple of (width, height) or (None, None) if unable to determine
     """
     try:
-        with Image.open(image_path) as img:
-            size: Tuple[Any, ...] = img.size
-            return size
+        # Listing only reads the header; thumbnail decoding has its own pixel limit.
+        # Keep Pillow's oversized-image error while avoiding warnings on valid waterfalls.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            with Image.open(image_path) as img:
+                size: Tuple[Any, ...] = img.size
+                return size
     except Exception:
         return (None, None)
+
+
+def build_recording_snapshot_info(
+    snapshot_file: Path, url_prefix: str = "/recordings"
+) -> Optional[Dict[str, Any]]:
+    """Build snapshot and generated-thumbnail metadata for a recording.
+
+    ``url_prefix`` is the static mount the snapshot is served from, so captures
+    nested in an observation bundle can reuse this builder unchanged.
+    """
+    if not snapshot_file.exists() or not snapshot_file.is_file():
+        return None
+
+    mount_path = url_prefix.rstrip("/")
+    width, height = get_image_dimensions(str(snapshot_file))
+    # WaterfallGenerator creates this lightweight PNG beside the full-resolution
+    # waterfall. Prefer it for cards instead of deriving another thumbnail from
+    # the full image on every first browser visit.
+    waterfall_thumbnail_path = snapshot_file.with_name(f"{snapshot_file.stem}_waterfall_thumb.png")
+    thumbnail_url: Optional[str]
+    if waterfall_thumbnail_path.exists() and waterfall_thumbnail_path.is_file():
+        thumbnail_path = waterfall_thumbnail_path
+        thumbnail_version = thumbnail_path.stat().st_mtime_ns
+        thumbnail_url = f"{mount_path}/{quote(thumbnail_path.name)}?v={thumbnail_version}"
+    else:
+        # Recordings created before waterfall thumbnails were introduced retain
+        # the generated JPEG fallback rather than losing their card preview.
+        thumbnail_path = get_image_thumbnail_path(snapshot_file)
+        thumbnail_url = get_image_thumbnail_url(snapshot_file, mount_path)
+
+    thumbnail_info = None
+    if thumbnail_url and thumbnail_path.exists() and thumbnail_path.is_file():
+        thumbnail_width, thumbnail_height = get_image_dimensions(str(thumbnail_path))
+        thumbnail_info = {
+            "filename": thumbnail_path.name,
+            "url": thumbnail_url,
+            "size": thumbnail_path.stat().st_size,
+            "width": thumbnail_width,
+            "height": thumbnail_height,
+        }
+
+    snapshot_version = snapshot_file.stat().st_mtime_ns
+    return {
+        "filename": snapshot_file.name,
+        "url": f"{mount_path}/{quote(snapshot_file.name)}?v={snapshot_version}",
+        "thumbnail_url": thumbnail_url,
+        "thumbnail": thumbnail_info,
+        "size": snapshot_file.stat().st_size,
+        "width": width,
+        "height": height,
+    }
 
 
 def parse_transcription_metadata(transcription_file_path: str) -> Dict[str, Any]:
@@ -180,16 +277,34 @@ def parse_transcription_metadata(transcription_file_path: str) -> Dict[str, Any]
                     metadata["language"] = line.split(":", 1)[1].strip()
                 elif line.startswith("# Translate To:"):
                     metadata["translate_to"] = line.split(":", 1)[1].strip()
+                elif line.startswith("# Translation Backend:"):
+                    metadata["translation_backend"] = line.split(":", 1)[1].strip()
                 elif line.startswith("# Started:"):
                     metadata["started"] = line.split(":", 1)[1].strip()
                 elif line.startswith("# Ended:"):
                     metadata["ended"] = line.split(":", 1)[1].strip()
+        metadata["ended"] = transcription_end(Path(transcription_file_path)) or metadata.get(
+            "ended"
+        )
         return metadata
     except Exception as e:
         return {"error": f"Failed to parse metadata: {str(e)}"}
 
 
-async def emit_file_browser_state(sio, state_data, logger, room=None):
+async def refresh_file_browser_library(sio):
+    """Reconcile storage and notify clients after the new catalogue is ready."""
+    inventory = get_inventory()
+    revision = await asyncio.to_thread(inventory.rebuild)
+    publish_ready_artifacts(inventory)
+    # Clients request their current page through the acknowledged query command.
+    await sio.emit(
+        "library.changed",
+        {"revision": revision, "changes": [{"operation": "reconciled", "id": "*"}]},
+        room=authsvc.AUTHENTICATED_SOCKET_ROOM,
+    )
+
+
+async def emit_file_browser_state(sio, state_data, logger, room=None, *, reconcile=True):
     """
     Emit file browser state.
 
@@ -198,10 +313,14 @@ async def emit_file_browser_state(sio, state_data, logger, room=None):
         state_data: State data to emit
         logger: Logger instance
         room: Optional Socket.IO room/session id target
+        reconcile: False when the caller schedules a separate catalogue refresh.
     """
     try:
+        action = state_data.get("action")
+        if reconcile and action in _LIBRARY_MUTATION_ACTIONS:
+            await refresh_file_browser_library(sio)
         await sio.emit("file_browser_state", state_data, room=room)
-        logger.debug(f"Emitted file_browser_state: {state_data.get('action', 'unknown')}")
+        logger.debug(f"Emitted file_browser_state: {action or 'unknown'}")
     except Exception as e:
         logger.error(f"Error emitting file_browser_state: {str(e)}")
 
@@ -257,6 +376,10 @@ def delete_recording_files(recordings_dir: Path, recording_name: str, logger) ->
         snapshot_file.unlink()
         deleted_files.append(snapshot_file.name)
 
+    thumbnail_file = delete_image_thumbnail(snapshot_file)
+    if thumbnail_file:
+        deleted_files.append(str(thumbnail_file.relative_to(recordings_dir)))
+
     if deleted_files:
         logger.info(f"Deleted recording '{recording_name}': {', '.join(deleted_files)}")
 
@@ -281,6 +404,8 @@ def delete_snapshot_file(snapshots_dir: Path, snapshot_filename: str, logger) ->
         return False
 
     snapshot_file.unlink()
+    snapshot_file.with_suffix(".json").unlink(missing_ok=True)
+    delete_image_thumbnail(snapshot_file)
     logger.info(f"Deleted snapshot: {snapshot_filename}")
     return True
 
@@ -303,6 +428,7 @@ def delete_decoded_file(decoded_dir: Path, decoded_filename: str, logger) -> boo
         return False
 
     decoded_file.unlink()
+    decoded_file.with_suffix(".json").unlink(missing_ok=True)
     logger.info(f"Deleted decoded file: {decoded_filename}")
     return True
 
@@ -321,6 +447,10 @@ def delete_decoded_folder(decoded_dir: Path, foldername: str, logger) -> bool:
     """
     folder = decoded_dir / foldername
 
+    # Only a direct child may be removed, never the decoded directory itself.
+    if folder.parent != decoded_dir:
+        return False
+
     if not folder.exists() or not folder.is_dir():
         return False
 
@@ -331,6 +461,222 @@ def delete_decoded_folder(decoded_dir: Path, foldername: str, logger) -> bool:
     except Exception as e:
         logger.error(f"Failed to delete folder {foldername}: {e}")
         return False
+
+
+def delete_observation_bundle(observations_dir: Path, foldername: str, logger) -> bool:
+    """Delete one complete automated-observation artifact bundle."""
+    if not foldername.endswith(".gsobs") or not validate_filename(foldername):
+        return False
+    bundle_dir = observations_dir / foldername
+    if not bundle_dir.exists() or not bundle_dir.is_dir():
+        return False
+    try:
+        manifest = json.loads((bundle_dir / "manifest.json").read_text())
+        if manifest.get("in_progress"):
+            logger.warning("Observation is still acquiring or processing data: %s", foldername)
+            return False
+        shutil.rmtree(bundle_dir)
+        logger.info(f"Deleted observation bundle: {foldername}")
+        return True
+    except Exception as e:
+        logger.error(f"Failed to delete observation bundle {foldername}: {e}")
+        return False
+
+
+def build_observation_bundle_recordings(
+    bundle_dir: Path,
+) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+    """Collapse the IQ captures of a .gsobs bundle into recording payloads.
+
+    A single capture produces several files on disk (SigMF data/meta plus the
+    waterfall and its thumbnail). The observation dialog must present each
+    capture as one card, so this returns the recording payloads in the same
+    shape the File Browser uses for standalone captures, alongside a map of
+    bundle-relative path -> owning recording name that lets callers hide the
+    individual member files.
+    """
+    recordings: List[Dict[str, Any]] = []
+    owner_by_path: Dict[str, str] = {}
+
+    recordings_dir = bundle_dir / "recordings"
+    if not recordings_dir.is_dir():
+        return recordings, owner_by_path
+
+    # Bundle files are served from the observations mount, not /recordings.
+    url_prefix = f"/observations/{quote(bundle_dir.name)}/recordings"
+
+    for meta_file in sorted(recordings_dir.glob("*.sigmf-meta")):
+        base_name = meta_file.stem
+        data_file = recordings_dir / f"{base_name}.sigmf-data"
+        metadata = parse_sigmf_metadata(str(meta_file))
+        snapshot_file = recordings_dir / f"{base_name}.png"
+        has_iq_data = data_file.is_file()
+        # A survey keeps its metadata and waterfall together after discarding IQ.
+        # Unmarked orphan metadata still represents an incomplete capture.
+        waterfall_only = (
+            not has_iq_data and metadata.get("iq_data_deleted") is True and snapshot_file.is_file()
+        )
+        if not has_iq_data and not waterfall_only:
+            continue
+        meta_stat = meta_file.stat()
+        data_stat = data_file.stat() if has_iq_data else meta_stat
+
+        # Everything the capture owns folds into its single card.
+        member_files = (
+            data_file,
+            meta_file,
+            snapshot_file,
+            recordings_dir / f"{base_name}_waterfall_thumb.png",
+        )
+        for member_file in member_files:
+            if member_file.is_file():
+                owner_by_path[member_file.relative_to(bundle_dir).as_posix()] = base_name
+
+        recordings.append(
+            {
+                "type": "recording",
+                "name": base_name,
+                "observation_bundle": bundle_dir.name,
+                "data_file": data_file.name if has_iq_data else None,
+                "meta_file": meta_file.name,
+                "data_size": data_stat.st_size if has_iq_data else 0,
+                "iq_data_deleted": waterfall_only,
+                "meta_size": meta_stat.st_size,
+                "created": datetime.fromtimestamp(data_stat.st_ctime, timezone.utc).isoformat(),
+                "modified": datetime.fromtimestamp(data_stat.st_mtime, timezone.utc).isoformat(),
+                **artifact_dates("recording", data_file, metadata, mtime=data_stat.st_mtime),
+                "metadata": metadata,
+                "session_id": metadata.get("session_id"),
+                "snapshot": build_recording_snapshot_info(snapshot_file, url_prefix),
+                "recording_in_progress": metadata.get("recording_in_progress", False),
+                "download_urls": {
+                    **({"data": f"{url_prefix}/{quote(data_file.name)}"} if has_iq_data else {}),
+                    "meta": f"{url_prefix}/{quote(meta_file.name)}",
+                },
+            }
+        )
+
+    return recordings, owner_by_path
+
+
+def build_observation_bundle_item(bundle_dir: Path) -> Dict[str, Any]:
+    """Build the compact folder-card payload for one .gsobs directory."""
+    manifest: Dict[str, Any] = {}
+    manifest_path = bundle_dir / "manifest.json"
+    if manifest_path.exists():
+        try:
+            manifest_data = json.loads(manifest_path.read_text())
+            # Bundles from older or manually edited sources may contain a JSON
+            # scalar/list; only an object can serve as observation metadata.
+            if isinstance(manifest_data, dict):
+                manifest = manifest_data
+        except (OSError, json.JSONDecodeError):
+            manifest = {}
+
+    artifacts: List[Dict[str, Any]] = []
+    images: List[Dict[str, Any]] = []
+    total_size = 0
+    image_extensions = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"}
+    kind_by_directory = {
+        "recordings": "recording",
+        "audio": "audio",
+        "decoded": "decoded",
+        "transcriptions": "transcription",
+        "snapshots": "snapshot",
+    }
+    # Captures are exposed as grouped recordings; their member files stay in
+    # ``artifacts`` (tagged with the owner) so downloads and counts stay complete.
+    bundle_recordings, recording_owner_by_path = build_observation_bundle_recordings(bundle_dir)
+    for file_path in sorted(bundle_dir.rglob("*")):
+        # JSON files hold manifests and decoder/audio metadata that
+        # power the dedicated viewers and are not user-facing observation artifacts.
+        if (
+            not file_path.is_file()
+            or file_path == manifest_path
+            or file_path.suffix.lower() == ".json"
+        ):
+            continue
+        relative_path = file_path.relative_to(bundle_dir)
+        # Generated preview caches are an implementation detail of the viewers.
+        if THUMBNAIL_DIRECTORY in relative_path.parent.parts:
+            continue
+        if file_path.name == "thumbnail.jpg" and product_owner(relative_path):
+            continue
+        artifact_kind = kind_by_directory.get(relative_path.parts[0], "file")
+        url = f"/observations/{quote(bundle_dir.name)}/{quote(relative_path.as_posix())}"
+        file_size = file_path.stat().st_size
+        artifact = {
+            "name": file_path.name,
+            "path": relative_path.as_posix(),
+            "url": url,
+            "size": file_size,
+            "kind": artifact_kind,
+            "file_type": file_path.suffix.lower(),
+            # Set when the file is already represented by a grouped recording
+            # card, so the dialog does not list it a second time on its own.
+            "recording_name": recording_owner_by_path.get(relative_path.as_posix()),
+            "product_path": product_owner(relative_path),
+        }
+        artifacts.append(artifact)
+        total_size += file_size
+        if file_path.suffix.lower() in image_extensions:
+            images.append(artifact)
+
+    stat = bundle_dir.stat()
+    modified = folder_content_mtime(bundle_dir)
+    satellite_data = manifest.get("satellite")
+    satellite: Dict[str, Any] = satellite_data if isinstance(satellite_data, dict) else {}
+    # rglob() sorts the full waterfall before its ``_waterfall_thumb`` sibling.
+    # Explicitly choose the generator output so observation-folder cards do not
+    # download a multi-megabyte waterfall merely to render a preview.
+    waterfall_thumbnails = [
+        image
+        for image in images
+        if image["path"].startswith("recordings/")
+        and image["name"].endswith("_waterfall_thumb.png")
+    ]
+    products = observation_products(bundle_dir)
+    return {
+        # Reuse the established folder-card/table presentation, while folder_kind
+        # selects the generic observation dialog instead of a SatDump dialog.
+        "type": "decoded_folder",
+        "folder_kind": "observation",
+        "name": bundle_dir.stem,
+        "foldername": bundle_dir.name,
+        "size": total_size,
+        "created": datetime.fromtimestamp(stat.st_ctime, timezone.utc).isoformat(),
+        "modified": datetime.fromtimestamp(modified, timezone.utc).isoformat(),
+        **artifact_dates("observation", bundle_dir, manifest, mtime=modified),
+        "url": f"/observations/{quote(bundle_dir.name)}",
+        "download_url": f"/api/observations/{quote(bundle_dir.name)}/download",
+        "thumbnail_url": (
+            waterfall_thumbnails[0]["url"]
+            if waterfall_thumbnails
+            else next(
+                (product["thumbnail_url"] for product in products if product["thumbnail_url"]), None
+            )
+            or (images[0]["url"] if images else None)
+        ),
+        "satellite_name": satellite.get("name", "Unknown"),
+        "satellite_id": satellite.get("norad_id"),
+        "image_count": len(images),
+        "artifact_count": len(artifacts),
+        "recording_count": len(bundle_recordings),
+        "images": images,
+        "artifacts": artifacts,
+        # One entry per IQ capture, ready for the standalone Recording Details
+        # dialog without the frontend having to re-fetch SigMF metadata.
+        "recordings": bundle_recordings,
+        "decoded_products": products,
+        "processing_status": manifest.get("processing_status"),
+        # Keep the lifecycle state easy for cards and tables to consume without
+        # every frontend caller needing to inspect the complete manifest.
+        "observation_status": manifest.get("status", "unknown"),
+        "observation_in_progress": bool(
+            manifest.get("in_progress", manifest.get("status") in {"in_progress", "running"})
+        ),
+        "metadata": manifest,
+    }
 
 
 def delete_audio_file(audio_dir: Path, audio_filename: str, logger) -> bool:
@@ -405,6 +751,11 @@ def validate_filename(filename: str) -> bool:
     Returns:
         True if filename is safe, False otherwise
     """
+    if not isinstance(filename, str):
+        return False
+    # "" and "." name the containing directory itself, not an entry inside it.
+    if filename in ("", "."):
+        return False
     return ".." not in filename and "/" not in filename and "\\" not in filename
 
 
@@ -431,6 +782,7 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
     decoded_dir = backend_dir / "data" / "decoded"
     audio_dir = backend_dir / "data" / "audio"
     transcriptions_dir = backend_dir / "data" / "transcriptions"
+    observations_dir = backend_dir / "data" / "observations"
 
     try:
         if cmd == "list-files":
@@ -463,6 +815,7 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                         continue
 
                     data_stat = data_file.stat()
+                    meta_stat = meta_file.stat()
                     metadata = parse_sigmf_metadata(str(meta_file))
 
                     # Check if recording is in progress
@@ -470,15 +823,7 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
 
                     # Check for waterfall snapshot
                     snapshot_file = recordings_dir / f"{base_name}.png"
-                    snapshot_info = None
-                    if snapshot_file.exists():
-                        width, height = get_image_dimensions(str(snapshot_file))
-                        snapshot_info = {
-                            "filename": snapshot_file.name,
-                            "url": f"/recordings/{snapshot_file.name}",
-                            "width": width,
-                            "height": height,
-                        }
+                    snapshot_info = build_recording_snapshot_info(snapshot_file)
 
                     processed_items.append(
                         {
@@ -487,12 +832,16 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                             "data_file": data_file.name,
                             "meta_file": meta_file.name,
                             "data_size": data_stat.st_size,
+                            "meta_size": meta_stat.st_size,
                             "created": datetime.fromtimestamp(
                                 data_stat.st_ctime, timezone.utc
                             ).isoformat(),
                             "modified": datetime.fromtimestamp(
                                 data_stat.st_mtime, timezone.utc
                             ).isoformat(),
+                            **artifact_dates(
+                                "recording", data_file, metadata, mtime=data_stat.st_mtime
+                            ),
                             "metadata": metadata,
                             "session_id": metadata.get("session_id"),
                             "snapshot": snapshot_info,
@@ -527,9 +876,11 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                             "modified": datetime.fromtimestamp(
                                 file_stat.st_mtime, timezone.utc
                             ).isoformat(),
+                            **artifact_dates("snapshot", png_file, None, mtime=file_stat.st_mtime),
                             "width": width,
                             "height": height,
                             "url": f"/snapshots/{png_file.name}",
+                            "thumbnail_url": get_image_thumbnail_url(png_file, "/snapshots"),
                         }
                     )
 
@@ -545,6 +896,7 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                     if idx % 10 == 0:
                         await asyncio.sleep(0)
                     folder_stat = folder.stat()
+                    folder_mtime = folder_content_mtime(folder)
 
                     # Parse dataset.json for metadata
                     dataset_file = folder / "dataset.json"
@@ -635,8 +987,11 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                                 folder_stat.st_ctime, timezone.utc
                             ).isoformat(),
                             "modified": datetime.fromtimestamp(
-                                folder_stat.st_mtime, timezone.utc
+                                folder_mtime, timezone.utc
                             ).isoformat(),
+                            **artifact_dates(
+                                "decoded_folder", folder, dataset_meta, mtime=folder_mtime
+                            ),
                             "url": f"/decoded/{folder.name}",
                             "thumbnail_url": thumbnail_url,
                             "satellite_name": sat_name or dataset_meta.get("satellite", "Unknown"),
@@ -651,6 +1006,21 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                             "telemetry": telemetry_data,
                         }
                     )
+
+                # Preserve grouped captures for clients of the legacy listing too.
+                for folder in sorted(
+                    [*decoded_dir.glob("radiosonde_*"), *decoded_dir.glob("meshtastic_*")]
+                ):
+                    grouped_item = get_inventory().get(f"decoded_folder:{folder.name}")
+                    if grouped_item:
+                        processed_items.append(grouped_item)
+
+                # Keep each automated observation compact in the browser even when
+                # it produced recordings, packets, audio, and transcripts together.
+                if observations_dir.exists():
+                    for bundle_dir in sorted(observations_dir.glob("*.gsobs")):
+                        if bundle_dir.is_dir():
+                            processed_items.append(build_observation_bundle_item(bundle_dir))
 
                 # STEP 2: Support multiple file types in decoded directory (exclude .json metadata files)
                 decoded_files = []
@@ -672,6 +1042,7 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                     decoder_type = None
                     satellite_name = None
                     satellite_norad_id = None
+                    source_callsign = None
                     transmitter_description = None
                     transmitter_mode = None
                     frequency_hz = None
@@ -681,6 +1052,7 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                     session_id = None
 
                     # Check if there's a corresponding .json metadata file
+                    metadata = {}
                     metadata_file = decoded_dir / f"{decoded_file.stem}.json"
                     if metadata_file.exists():
                         try:
@@ -715,19 +1087,27 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                                 frequency_hz = signal_info.get("frequency_hz")
                                 frequency_mhz = signal_info.get("frequency_mhz")
 
-                                # Fallback: Extract satellite name from AX.25 source callsign if not in metadata
-                                if not satellite_name:
-                                    ax25_info = metadata.get("ax25") or {}
-                                    source_callsign = ax25_info.get("from_callsign", "")
-                                    if source_callsign:
-                                        # Extract base satellite name (e.g., "TVL2-6-1" -> "TEVEL-2-6")
-                                        if source_callsign.startswith("TVL2-"):
-                                            parts = source_callsign.split("-")
-                                            if len(parts) >= 2:
-                                                satellite_name = f"TEVEL-2-{parts[1]}"
-                                        else:
-                                            # For other satellites, use callsign as-is
-                                            satellite_name = source_callsign
+                                # An AX.25 source is the transmitting station. APRS sources
+                                # are commonly terrestrial operators or digipeaters, so do
+                                # not place their callsigns in satellite metadata.
+                                ax25_info = metadata.get("ax25") or {}
+                                source_callsign = ax25_info.get("from_callsign") or None
+
+                                # Preserve the legacy satellite-callsign inference for the
+                                # other packet decoders until their metadata is migrated.
+                                if (
+                                    not satellite_name
+                                    and source_callsign
+                                    and decoder_type != "APRS"
+                                ):
+                                    # Extract base satellite name (e.g., "TVL2-6-1" -> "TEVEL-2-6")
+                                    if source_callsign.startswith("TVL2-"):
+                                        parts = source_callsign.split("-")
+                                        if len(parts) >= 2:
+                                            satellite_name = f"TEVEL-2-{parts[1]}"
+                                    else:
+                                        # For other satellites, use callsign as-is
+                                        satellite_name = source_callsign
                         except Exception as e:
                             logger.warning(f"Failed to parse metadata for {decoded_file.name}: {e}")
 
@@ -747,6 +1127,9 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                             "modified": datetime.fromtimestamp(
                                 file_stat.st_mtime, timezone.utc
                             ).isoformat(),
+                            **artifact_dates(
+                                "decoded", decoded_file, metadata, mtime=file_stat.st_mtime
+                            ),
                             "width": width,
                             "height": height,
                             "url": f"/decoded/{decoded_file.name}",
@@ -756,6 +1139,7 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                             "baudrate": baudrate,
                             "satellite_name": satellite_name,
                             "satellite_norad_id": satellite_norad_id,
+                            "source_callsign": source_callsign,
                             "transmitter_description": transmitter_description,
                             "transmitter_mode": transmitter_mode,
                             "frequency_hz": frequency_hz,
@@ -811,6 +1195,9 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                             "modified": datetime.fromtimestamp(
                                 file_stat.st_mtime, timezone.utc
                             ).isoformat(),
+                            **artifact_dates(
+                                "audio", audio_file, metadata, mtime=file_stat.st_mtime
+                            ),
                             "url": f"/audio/{audio_file.name}",
                             "file_type": ".wav",
                             "vfo_number": vfo_number,
@@ -852,6 +1239,7 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                     transmitter_frequency = metadata.get("transmitter_frequency")
                     language = metadata.get("language")
                     translate_to = metadata.get("translate_to")
+                    translation_backend = metadata.get("translation_backend")
                     started = metadata.get("started")
                     ended = metadata.get("ended")
 
@@ -867,6 +1255,12 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                             "modified": datetime.fromtimestamp(
                                 file_stat.st_mtime, timezone.utc
                             ).isoformat(),
+                            **artifact_dates(
+                                "transcription",
+                                transcription_file,
+                                metadata,
+                                mtime=file_stat.st_mtime,
+                            ),
                             "url": f"/transcriptions/{transcription_file.name}",
                             "file_type": ".txt",
                             "provider": provider,
@@ -879,6 +1273,7 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                             "transmitter_frequency": transmitter_frequency,
                             "language": language,
                             "translate_to": translate_to,
+                            "translation_backend": translation_backend,
                             "started": started,
                             "ended": ended,
                             "metadata": metadata,
@@ -901,69 +1296,114 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
             )
 
         elif cmd == "list-recordings":
-            # DEPRECATED: Use 'list-files' command instead
-            # Legacy command kept for backward compatibility
-            logger.warning("list-recordings is deprecated, use list-files instead")
+            # SigMF playback uses a dedicated, unfiltered recording response.
+            logger.debug("Listing recordings for SigMF playback")
 
             recordings = []
 
-            # Ensure directory exists
-            if not recordings_dir.exists():
-                return {
-                    "success": True,
-                    "data": {"items": []},
-                }
+            # A deployment can retain only observation bundles, so neither
+            # storage location should suppress the other from playback.
+            if not recordings_dir.exists() and not observations_dir.exists():
+                await emit_file_browser_state(
+                    sio,
+                    {"action": "list-recordings", "items": []},
+                    logger,
+                    room=sid,
+                )
+                return
 
-            # Find all .sigmf-meta files
-            meta_files = list(recordings_dir.glob("*.sigmf-meta"))
+            # Include both manual captures and the recordings nested in the
+            # per-observation artifact bundles. Playback receives a relative
+            # path for bundle files; pathguard resolves and constrains it.
+            recording_sources: List[Tuple[Path, Optional[Path]]] = []
+            if recordings_dir.exists():
+                recording_sources.append((recordings_dir, None))
+            if observations_dir.exists():
+                recording_sources.extend(
+                    (candidate_bundle_dir / "recordings", candidate_bundle_dir)
+                    for candidate_bundle_dir in observations_dir.glob("*.gsobs")
+                    if candidate_bundle_dir.is_dir()
+                )
 
-            for meta_file in meta_files:
-                base_name = meta_file.stem
-                data_file = recordings_dir / f"{base_name}.sigmf-data"
+            for source_dir, recording_bundle_dir in recording_sources:
+                for meta_file in source_dir.glob("*.sigmf-meta"):
+                    base_name = meta_file.stem
+                    data_file = source_dir / f"{base_name}.sigmf-data"
 
-                if not data_file.exists():
-                    logger.warning(f"Data file missing for {meta_file.name}")
-                    continue
+                    if not data_file.exists():
+                        logger.warning(f"Data file missing for {meta_file.name}")
+                        continue
 
-                # Get file stats
-                data_stat = data_file.stat()
+                    data_stat = data_file.stat()
+                    meta_stat = meta_file.stat()
+                    metadata = parse_sigmf_metadata(str(meta_file))
+                    snapshot_file = source_dir / f"{base_name}.png"
 
-                # Parse metadata
-                metadata = parse_sigmf_metadata(str(meta_file))
+                    # Bundle files live under the observations mount, so their
+                    # snapshot and download URLs cannot use /recordings.
+                    url_prefix = (
+                        "/recordings"
+                        if recording_bundle_dir is None
+                        else f"/observations/{quote(recording_bundle_dir.name)}/recordings"
+                    )
 
-                # Check if recording is in progress
-                is_recording_in_progress = metadata.get("recording_in_progress", False)
+                    if recording_bundle_dir is None:
+                        playback_path = base_name
+                        display_name = base_name
+                    else:
+                        # resolve_sigmf_meta_path starts relative paths under
+                        # data/recordings, so one parent reaches data/ and then
+                        # enters the trusted observations root.
+                        playback_path = str(
+                            Path("..")
+                            / "observations"
+                            / recording_bundle_dir.name
+                            / "recordings"
+                            / base_name
+                        )
+                        display_name = f"{recording_bundle_dir.stem} / {base_name}"
 
-                # Check for waterfall snapshot
-                snapshot_file = recordings_dir / f"{base_name}.png"
-                snapshot_info = None
-                if snapshot_file.exists():
-                    width, height = get_image_dimensions(str(snapshot_file))
-                    snapshot_info = {
-                        "filename": snapshot_file.name,
-                        "url": f"/recordings/{snapshot_file.name}",
-                        "width": width,
-                        "height": height,
-                    }
+                    recordings.append(
+                        {
+                            "type": "recording",
+                            "name": base_name,
+                            "display_name": display_name,
+                            "playback_path": playback_path,
+                            "observation_bundle": (
+                                recording_bundle_dir.name if recording_bundle_dir else None
+                            ),
+                            "data_file": data_file.name,
+                            "meta_file": meta_file.name,
+                            "data_size": data_stat.st_size,
+                            "meta_size": meta_stat.st_size,
+                            "created": datetime.fromtimestamp(
+                                data_stat.st_ctime, timezone.utc
+                            ).isoformat(),
+                            "modified": datetime.fromtimestamp(
+                                data_stat.st_mtime, timezone.utc
+                            ).isoformat(),
+                            **artifact_dates(
+                                "recording", data_file, metadata, mtime=data_stat.st_mtime
+                            ),
+                            "metadata": metadata,
+                            "snapshot": build_recording_snapshot_info(snapshot_file, url_prefix),
+                            "recording_in_progress": metadata.get("recording_in_progress", False),
+                            "download_urls": {
+                                "data": f"{url_prefix}/{quote(data_file.name)}",
+                                "meta": f"{url_prefix}/{quote(meta_file.name)}",
+                            },
+                        }
+                    )
 
-                recording = {
-                    "name": base_name,
-                    "data_file": data_file.name,
-                    "meta_file": meta_file.name,
-                    "data_size": data_stat.st_size,
-                    "created": datetime.fromtimestamp(data_stat.st_ctime, timezone.utc).isoformat(),
-                    "modified": datetime.fromtimestamp(
-                        data_stat.st_mtime, timezone.utc
-                    ).isoformat(),
-                    "metadata": metadata,
-                    "snapshot": snapshot_info,
-                    "recording_in_progress": is_recording_in_progress,
-                    "download_urls": {
-                        "data": f"/recordings/{data_file.name}",
-                        "meta": f"/recordings/{meta_file.name}",
-                    },
-                }
-                recordings.append(recording)
+            # This is intentionally separate from list-files: SigMF playback
+            # needs an unfiltered recording inventory even when the File
+            # Browser currently hides recordings.
+            await emit_file_browser_state(
+                sio,
+                {"action": "list-recordings", "items": recordings},
+                logger,
+                room=sid,
+            )
 
         elif cmd == "get-recording-details":
             logger.info(f"Getting recording details for: {data}")
@@ -984,6 +1424,7 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
 
             # Get file stats
             data_stat = data_file.stat()
+            meta_stat = meta_file.stat()
 
             # Parse metadata
             metadata = parse_sigmf_metadata(str(meta_file))
@@ -993,23 +1434,17 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
 
             # Check for waterfall snapshot
             snapshot_file = recordings_dir / f"{recording_name}.png"
-            snapshot_info = None
-            if snapshot_file.exists():
-                width, height = get_image_dimensions(str(snapshot_file))
-                snapshot_info = {
-                    "filename": snapshot_file.name,
-                    "url": f"/recordings/{snapshot_file.name}",
-                    "width": width,
-                    "height": height,
-                }
+            snapshot_info = build_recording_snapshot_info(snapshot_file)
 
             recording = {
                 "name": recording_name,
                 "data_file": data_file.name,
                 "meta_file": meta_file.name,
                 "data_size": data_stat.st_size,
+                "meta_size": meta_stat.st_size,
                 "created": datetime.fromtimestamp(data_stat.st_ctime, timezone.utc).isoformat(),
                 "modified": datetime.fromtimestamp(data_stat.st_mtime, timezone.utc).isoformat(),
+                **artifact_dates("recording", data_file, metadata, mtime=data_stat.st_mtime),
                 "metadata": metadata,
                 "snapshot": snapshot_info,
                 "recording_in_progress": is_recording_in_progress,
@@ -1018,6 +1453,7 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                     "meta": f"/recordings/{meta_file.name}",
                 },
             }
+            return {"success": True, "data": recording}
 
         elif cmd == "delete-recording":
             logger.info(f"Deleting recording: {data}")
@@ -1087,9 +1523,11 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                     "modified": datetime.fromtimestamp(
                         file_stat.st_mtime, timezone.utc
                     ).isoformat(),
+                    **artifact_dates("snapshot", png_file, None, mtime=file_stat.st_mtime),
                     "width": width,
                     "height": height,
                     "url": f"/snapshots/{png_file.name}",
+                    "thumbnail_url": get_image_thumbnail_url(png_file, "/snapshots"),
                 }
                 snapshots.append(snapshot)
 
@@ -1135,6 +1573,29 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
 
         elif cmd == "delete-decoded":
             logger.info(f"Deleting decoded file/folder: {data}")
+            packet_url = data.get("url")
+            if packet_url is not None:
+                # Packet URLs carry the owning folder (or observation bundle).
+                # Never flatten them to a basename when deciding what to remove.
+                if not isinstance(packet_url, str):
+                    raise ValueError("Invalid decoded packet URL")
+                packet = resolve_packet_path(backend_dir, packet_url)
+                if not packet.is_file():
+                    await emit_file_browser_error(sio, "Decoded packet not found", cmd, logger)
+                    return
+                packet.unlink()
+                packet.with_suffix(".json").unlink(missing_ok=True)
+                await emit_file_browser_state(
+                    sio,
+                    {
+                        "action": "delete-decoded",
+                        "filename": packet.name,
+                        "url": packet_url,
+                        "message": f"Deleted decoded packet: {packet.name}",
+                    },
+                    logger,
+                )
+                return
             decoded_filename = data.get("filename")
             decoded_foldername = data.get("foldername")
             is_folder = data.get("is_folder", False)
@@ -1178,6 +1639,35 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                     "foldername": decoded_foldername,
                     "is_folder": is_folder,
                     "message": f"Deleted decoded {item_type}: {identifier}",
+                },
+                logger,
+            )
+
+        elif cmd == "delete-observation-bundle":
+            logger.info(f"Deleting observation bundle: {data}")
+            foldername = (data or {}).get("foldername", "")
+            if not validate_filename(foldername) or not foldername.endswith(".gsobs"):
+                await emit_file_browser_error(
+                    sio,
+                    "Invalid observation bundle name",
+                    "delete-observation-bundle",
+                    logger,
+                )
+                return
+            if not delete_observation_bundle(observations_dir, foldername, logger):
+                await emit_file_browser_error(
+                    sio,
+                    "Observation bundle not found",
+                    "delete-observation-bundle",
+                    logger,
+                )
+                return
+            await emit_file_browser_state(
+                sio,
+                {
+                    "action": "delete-observation-bundle",
+                    "foldername": foldername,
+                    "message": f"Deleted observation bundle: {foldername}",
                 },
                 logger,
             )
@@ -1265,6 +1755,7 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
             deleted_decoded = []
             deleted_audio = []
             deleted_transcriptions = []
+            deleted_observation_bundles = []
             failed_items = []
             total_files_deleted = []
 
@@ -1336,6 +1827,33 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                             {
                                 "type": "snapshot",
                                 "filename": snapshot_filename,
+                                "error": "Not found",
+                            }
+                        )
+
+                elif item_type == "observation_bundle":
+                    foldername = item.get("foldername")
+                    if (
+                        not foldername
+                        or not validate_filename(foldername)
+                        or not foldername.endswith(".gsobs")
+                    ):
+                        failed_items.append(
+                            {
+                                "type": "observation_bundle",
+                                "foldername": foldername,
+                                "error": "Invalid bundle",
+                            }
+                        )
+                        continue
+                    if delete_observation_bundle(observations_dir, foldername, logger):
+                        deleted_observation_bundles.append(foldername)
+                        total_files_deleted.append(foldername)
+                    else:
+                        failed_items.append(
+                            {
+                                "type": "observation_bundle",
+                                "foldername": foldername,
                                 "error": "Not found",
                             }
                         )
@@ -1457,6 +1975,7 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                 + len(deleted_decoded)
                 + len(deleted_audio)
                 + len(deleted_transcriptions)
+                + len(deleted_observation_bundles)
             )
             message_parts = []
             if deleted_recordings:
@@ -1469,6 +1988,8 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
                 message_parts.append(f"{len(deleted_audio)} audio file(s)")
             if deleted_transcriptions:
                 message_parts.append(f"{len(deleted_transcriptions)} transcription(s)")
+            if deleted_observation_bundles:
+                message_parts.append(f"{len(deleted_observation_bundles)} observation bundle(s)")
 
             message = f"Deleted {', '.join(message_parts)}" if message_parts else "No items deleted"
 
@@ -1504,3 +2025,41 @@ async def filebrowser_request_routing(sio, cmd, data, logger, sid):
         logger.error(f"Error handling file browser command '{cmd}': {str(e)}")
         logger.exception(e)
         await emit_file_browser_error(sio, str(e), cmd, logger)
+
+
+def _build_filebrowser_command_handler(command: str):
+    """Create a registry-compatible handler for a file-browser command."""
+
+    async def _handler(
+        sio: Any, data: Optional[Dict], logger: Any, sid: str
+    ) -> Dict[str, Union[bool, str]]:
+        reply = await filebrowser_request_routing(sio, command, data, logger, sid)
+        if isinstance(reply, dict):
+            return reply
+        # The file browser mostly communicates via emitted state/error events.
+        return {"success": True}
+
+    return _handler
+
+
+def register_handlers(registry):
+    """Register file browser commands with the unified command registry."""
+    commands = (
+        "list-files",
+        "list-recordings",
+        "get-recording-details",
+        "delete-recording",
+        "list-snapshots",
+        "delete-snapshot",
+        "delete-decoded",
+        "delete-observation-bundle",
+        "delete-audio",
+        "delete-transcription",
+        "delete-batch",
+    )
+    registry.register_batch(
+        {
+            f"filebrowser.{command}": (_build_filebrowser_command_handler(command), "api_call")
+            for command in commands
+        }
+    )

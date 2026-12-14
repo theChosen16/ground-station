@@ -21,6 +21,7 @@ import React, { useEffect, Fragment } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import {
     FormControl,
+    FormHelperText,
     InputLabel,
     Select,
     MenuItem,
@@ -52,6 +53,8 @@ import {
     setSelectedPassId,
     fetchSatelliteWithTransmitters,
 } from './scheduler-slice.jsx';
+import { useTranslation } from 'react-i18next';
+import { findObservationConflict, getObservationForPass } from './observation-conflicts.js';
 
 const SATELLITE_NUMBER_LIMIT = 150;
 
@@ -64,6 +67,7 @@ const getGroupOptionIcon = (groupType) => {
 };
 
 const SatelliteGroupDropdown = ({ onSatelliteSelect, disabled = false }) => {
+    const { t } = useTranslation('common');
     const dispatch = useDispatch();
     const { socket } = useSocket();
 
@@ -71,11 +75,14 @@ const SatelliteGroupDropdown = ({ onSatelliteSelect, disabled = false }) => {
 
     useEffect(() => {
         if (socket) {
-            socket.emit('data_request', 'get-satellite-groups', null, (response) => {
-                if (response.success) {
-                    dispatch(setSatGroups(response.data));
-                }
-            });
+            socket.emit("api.call", {
+  cmd: 'get-satellite-groups',
+  data: null
+}, response => {
+  if (response.success) {
+    dispatch(setSatGroups(response.data));
+  }
+});
         }
     }, [socket, dispatch]);
 
@@ -87,26 +94,29 @@ const SatelliteGroupDropdown = ({ onSatelliteSelect, disabled = false }) => {
         dispatch(setSelectedFromSearch(false));
 
         if (socket) {
-            socket.emit('data_request', 'get-satellites-for-group-id', newGroupId, (response) => {
-                if (response.success) {
-                    dispatch(setGroupOfSats(response.data));
-                }
-            });
+            socket.emit("api.call", {
+  cmd: 'get-satellites-for-group-id',
+  data: newGroupId
+}, response => {
+  if (response.success) {
+    dispatch(setGroupOfSats(response.data));
+  }
+});
         }
     };
 
     return (
         <FormControl fullWidth variant="outlined" size="small" disabled={disabled || selectedFromSearch}>
-            <InputLabel>Satellite Group</InputLabel>
+            <InputLabel>{t('satellite_selector.satellite_group', { defaultValue: 'Satellite Group' })}</InputLabel>
             <Select
                 value={satGroups.length > 0 ? groupId : ''}
                 onChange={handleGroupChange}
-                label="Satellite Group"
+                label={t('satellite_selector.satellite_group', { defaultValue: 'Satellite Group' })}
             >
-                <ListSubheader>User Groups</ListSubheader>
+                <ListSubheader>{t('earthview:satellite_selector.user_groups', { defaultValue: 'User Groups' })}</ListSubheader>
                 {satGroups.filter(group => group.type === 'user').length === 0 ? (
                     <MenuItem disabled value="">
-                        None created
+                        {t('satellite_selector.none_created', { defaultValue: 'None created' })}
                     </MenuItem>
                 ) : (
                     satGroups
@@ -124,7 +134,7 @@ const SatelliteGroupDropdown = ({ onSatelliteSelect, disabled = false }) => {
                             </MenuItem>
                         ))
                 )}
-                <ListSubheader>Orbital Source Groups</ListSubheader>
+                <ListSubheader>{t('satellite_selector.orbital_source_groups', { defaultValue: 'Orbital Source Groups' })}</ListSubheader>
                 {satGroups
                     .filter(group => group.type === 'system')
                     .map((group) => (
@@ -145,6 +155,7 @@ const SatelliteGroupDropdown = ({ onSatelliteSelect, disabled = false }) => {
 };
 
 const SatelliteDropdown = ({ onSatelliteSelect, disabled = false }) => {
+    const { t } = useTranslation('common');
     const dispatch = useDispatch();
     const { groupOfSats, satelliteId, selectedFromSearch } = useSelector((state) => state.scheduler?.satelliteSelection || {});
 
@@ -161,11 +172,11 @@ const SatelliteDropdown = ({ onSatelliteSelect, disabled = false }) => {
 
     return (
         <FormControl fullWidth variant="outlined" size="small" disabled={disabled || selectedFromSearch}>
-            <InputLabel>Satellite</InputLabel>
+            <InputLabel>{t('satellite_selector.satellite', { defaultValue: 'Satellite' })}</InputLabel>
             <Select
                 value={groupOfSats.length > 0 && groupOfSats.find(s => s.norad_id === satelliteId) ? satelliteId : ''}
                 onChange={handleSatelliteChange}
-                label="Satellite"
+                label={t('satellite_selector.satellite', { defaultValue: 'Satellite' })}
             >
                 {groupOfSats.map((satellite) => (
                     <MenuItem key={satellite.norad_id} value={satellite.norad_id}>
@@ -177,7 +188,14 @@ const SatelliteDropdown = ({ onSatelliteSelect, disabled = false }) => {
     );
 };
 
-const SatelliteSearchAutocomplete = ({ onSatelliteSelect, disabled = false, initialSatellite = null }) => {
+const SatelliteSearchAutocomplete = ({
+    onSatelliteSelect,
+    onTransmittersLoadingChange,
+    disabled = false,
+    error = false,
+    initialSatellite = null,
+}) => {
+    const { t } = useTranslation('common');
     const dispatch = useDispatch();
     const { socket } = useSocket();
     const { searchOptions, searchLoading } = useSelector((state) => state.scheduler?.satelliteSelection || {});
@@ -185,20 +203,24 @@ const SatelliteSearchAutocomplete = ({ onSatelliteSelect, disabled = false, init
     const [open, setOpen] = React.useState(false);
     const [value, setValue] = React.useState(null);
     const [hasInitialized, setHasInitialized] = React.useState(false);
+    const transmitterRequestIdRef = React.useRef(0);
 
     // Set initial value when editing and trigger satellite ID selection (for pass fetching)
     React.useEffect(() => {
         if (initialSatellite && !hasInitialized && socket) {
             setValue(initialSatellite);
+            const requestId = ++transmitterRequestIdRef.current;
+            onTransmittersLoadingChange?.(true);
 
             // Fetch the satellite with transmitters using async thunk
             dispatch(fetchSatelliteWithTransmitters({
                 socket,
-                satelliteName: initialSatellite.name,
                 noradId: initialSatellite.norad_id
             }))
                 .unwrap()
                 .then((satelliteWithTransmitters) => {
+                    if (requestId !== transmitterRequestIdRef.current) return;
+
                     // Set the satellite ID to trigger pass fetching
                     dispatch(setSatelliteId(satelliteWithTransmitters.norad_id));
                     dispatch(setSelectedFromSearch(true));
@@ -217,6 +239,8 @@ const SatelliteSearchAutocomplete = ({ onSatelliteSelect, disabled = false, init
                     }
                 })
                 .catch(() => {
+                    if (requestId !== transmitterRequestIdRef.current) return;
+
                     // Fallback: use initial satellite without transmitters
                     dispatch(setSatelliteId(initialSatellite.norad_id));
                     dispatch(setSelectedFromSearch(true));
@@ -229,11 +253,23 @@ const SatelliteSearchAutocomplete = ({ onSatelliteSelect, disabled = false, init
                     if (onSatelliteSelect) {
                         onSatelliteSelect(initialSatellite);
                     }
+                })
+                .finally(() => {
+                    if (requestId === transmitterRequestIdRef.current) {
+                        onTransmittersLoadingChange?.(false);
+                    }
                 });
 
             setHasInitialized(true);
         }
-    }, [initialSatellite, hasInitialized, socket, dispatch, onSatelliteSelect]);
+    }, [
+        initialSatellite,
+        hasInitialized,
+        socket,
+        dispatch,
+        onSatelliteSelect,
+        onTransmittersLoadingChange,
+    ]);
 
     // Reset initialization when initialSatellite norad_id changes
     React.useEffect(() => {
@@ -243,63 +279,43 @@ const SatelliteSearchAutocomplete = ({ onSatelliteSelect, disabled = false, init
     const handleInputChange = (event, newInputValue) => {
         if (newInputValue.length > 2 && socket) {
             dispatch(setSearchLoading(true));
-            socket.emit('data_request', 'get-satellite-search', newInputValue, (response) => {
-                if (response.success) {
-                    dispatch(setSearchOptions(response.data));
-                } else {
-                    dispatch(setSearchOptions([]));
-                }
-                dispatch(setSearchLoading(false));
-            });
+            socket.emit("api.call", {
+  cmd: 'get-satellite-search',
+  data: newInputValue
+}, response => {
+  if (response.success) {
+    dispatch(setSearchOptions(response.data));
+  } else {
+    dispatch(setSearchOptions([]));
+  }
+  dispatch(setSearchLoading(false));
+});
         }
     };
 
     const handleOptionSelect = (event, selectedSatellite) => {
         setValue(selectedSatellite);
+        // Prevent an older initialization request from replacing the user's selection.
+        ++transmitterRequestIdRef.current;
+        onTransmittersLoadingChange?.(false);
 
         if (selectedSatellite) {
-            // If satellite has groups, populate the dropdowns properly
-            if (selectedSatellite.groups && selectedSatellite.groups.length > 0) {
-                const firstGroup = selectedSatellite.groups[0];
+            const firstGroup = selectedSatellite.groups?.[0];
+            const selectedSatelliteWithGroup = {
+                ...selectedSatellite,
+                group_id: firstGroup?.id || selectedSatellite.group_id || '',
+            };
 
-                // Step 1: Set the group ID first
+            // Search results already include the selected satellite's transmitters.
+            // Keep only that result instead of loading every satellite in its group.
+            if (firstGroup) {
                 dispatch(setGroupId(firstGroup.id));
-                dispatch(setSelectedFromSearch(true));
-
-                // Step 2: Fetch satellites for that group
-                if (socket) {
-                    socket.emit('data_request', 'get-satellites-for-group-id', firstGroup.id, (response) => {
-                        if (response.success) {
-                            // Step 3: Populate the group satellites
-                            dispatch(setGroupOfSats(response.data));
-
-                            // Step 4: Now set the selected satellite ID (after group satellites are loaded)
-                            dispatch(setSatelliteId(selectedSatellite.norad_id));
-
-                            // Step 5: Find the satellite from the response (it has group_id)
-                            const satelliteWithGroupId = response.data.find(s => s.norad_id === selectedSatellite.norad_id);
-
-                            // Step 6: Call onSatelliteSelect with the satellite that has group_id
-                            if (onSatelliteSelect && satelliteWithGroupId) {
-                                onSatelliteSelect(satelliteWithGroupId);
-                            }
-                        }
-                    });
-                } else {
-                    // No socket, call callback anyway
-                    if (onSatelliteSelect) {
-                        onSatelliteSelect(selectedSatellite);
-                    }
-                }
-            } else {
-                // No groups, just set the satellite ID
-                dispatch(setSatelliteId(selectedSatellite.norad_id));
-                dispatch(setSelectedFromSearch(true));
-
-                if (onSatelliteSelect) {
-                    onSatelliteSelect(selectedSatellite);
-                }
             }
+
+            dispatch(setSelectedFromSearch(true));
+            dispatch(setGroupOfSats([selectedSatelliteWithGroup]));
+            dispatch(setSatelliteId(selectedSatellite.norad_id));
+            onSatelliteSelect?.(selectedSatelliteWithGroup);
         } else {
             // Clear selection when autocomplete is cleared
             dispatch(setSelectedFromSearch(false));
@@ -337,7 +353,8 @@ const SatelliteSearchAutocomplete = ({ onSatelliteSelect, disabled = false, init
             renderInput={(params) => (
                 <TextField
                     {...params}
-                    label="Search Satellite"
+                    error={error}
+                    label={t('satellite_selector.search_satellite', { defaultValue: 'Search Satellite' })}
                     variant="outlined"
                     size="small"
                     slotProps={{
@@ -357,7 +374,8 @@ const SatelliteSearchAutocomplete = ({ onSatelliteSelect, disabled = false, init
     );
 };
 
-const PassSelector = ({ onPassSelect, initialPass, currentObservationId, disabled = false }) => {
+const PassSelector = ({ onPassSelect, initialPass, observation, required = false, disabled = false }) => {
+    const { t } = useTranslation('common');
     const dispatch = useDispatch();
     const { socket } = useSocket();
     const { passes, passesLoading, satelliteId, selectedPassId } = useSelector(
@@ -368,6 +386,8 @@ const PassSelector = ({ onPassSelect, initialPass, currentObservationId, disable
         state.preferences?.preferences?.find(p => p.name === 'timezone')?.value || 'Europe/Athens'
     );
     const [hasSetInitialPass, setHasSetInitialPass] = React.useState(false);
+    // Historical passes are recorded data, not choices from the upcoming-pass list.
+    const isPastObservation = Boolean(observation?.id && Date.parse(initialPass?.event_end) <= Date.now());
 
     // Detect if we're waiting for the correct satellite's passes
     const hasWrongSatellitePasses = React.useMemo(() => {
@@ -403,6 +423,7 @@ const PassSelector = ({ onPassSelect, initialPass, currentObservationId, disable
 
     // Fetch passes when satellite changes
     React.useEffect(() => {
+        if (isPastObservation) return;
         if (satelliteId && socket) {
             dispatch(fetchNextPassesForScheduler({ socket, noradId: satelliteId, hours: 24, minElevation: 0 }));
             setHasSetInitialPass(false);
@@ -410,11 +431,11 @@ const PassSelector = ({ onPassSelect, initialPass, currentObservationId, disable
             // Clear passes if no satellite selected
             dispatch(setSelectedPassId(null));
         }
-    }, [satelliteId, socket, dispatch]);
+    }, [satelliteId, socket, dispatch, isPastObservation]);
 
     // Set initial pass after passes are loaded
     React.useEffect(() => {
-        if (initialPass && passes.length > 0 && !hasSetInitialPass && satelliteId) {
+        if (!isPastObservation && initialPass && passes.length > 0 && !hasSetInitialPass && satelliteId) {
             // Try to find a matching pass by comparing start times (with tolerance for calculation differences)
             const matchingPass = passes.find(p => {
                 const passStartTime = new Date(p.event_start).getTime();
@@ -433,7 +454,7 @@ const PassSelector = ({ onPassSelect, initialPass, currentObservationId, disable
                 }
             }
         }
-    }, [initialPass, passes, hasSetInitialPass, satelliteId, dispatch, onPassSelect]);
+    }, [initialPass, passes, hasSetInitialPass, satelliteId, dispatch, onPassSelect, isPastObservation]);
 
     const handlePassClick = (pass) => {
         const newPassId = pass ? pass.id : null;
@@ -443,34 +464,10 @@ const PassSelector = ({ onPassSelect, initialPass, currentObservationId, disable
         }
     };
 
-    // Check if a pass overlaps with any existing observation and return conflict info
-    const getPassConflict = (pass) => {
-        const passStart = new Date(pass.event_start);
-        const passEnd = new Date(pass.event_end);
-
-        const conflictingObs = observations.find(obs => {
-            // Skip the observation we're currently editing
-            if (currentObservationId && obs.id === currentObservationId) {
-                return false;
-            }
-
-            if (!obs.pass) {
-                return false;
-            }
-
-            // Use task_start/task_end if available (actual execution window),
-            // otherwise fall back to event_start/event_end (full visibility window)
-            const obsStart = obs.task_start ? new Date(obs.task_start) : new Date(obs.pass.event_start);
-            const obsEnd = obs.task_end ? new Date(obs.task_end) : new Date(obs.pass.event_end);
-
-            // Check for any overlap
-            const hasOverlap = (passStart < obsEnd && passEnd > obsStart);
-
-            return hasOverlap;
-        });
-
-        return conflictingObs || null;
-    };
+    // Use the live form hardware so changing SDRs immediately updates pass availability.
+    const getPassConflict = (pass) => findObservationConflict(
+        getObservationForPass(observation, pass), observations
+    );
 
     // Check if a pass overlaps with any existing observation
     const isPassOverlapping = (pass) => {
@@ -536,13 +533,12 @@ const PassSelector = ({ onPassSelect, initialPass, currentObservationId, disable
         };
     };
 
-    if (!satelliteId) {
+    if (!satelliteId && !isPastObservation) {
         return null; // Don't show pass selector if no satellite selected
     }
 
-    // Show loading only if actually loading or no passes yet, but NOT if we have passes
-    // Even if initialPass doesn't match, show the passes we have
-    const isLoading = passesLoading || (satelliteId && passes.length === 0 && !passesLoading);
+    // An empty completed result must show the no-passes message, not a spinner.
+    const isLoading = !isPastObservation && passesLoading;
 
     return (
         <Box>
@@ -557,30 +553,32 @@ const PassSelector = ({ onPassSelect, initialPass, currentObservationId, disable
                                 : 'Fetching satellite passes...'}
                     </Typography>
                 </Box>
-            ) : passes.length === 0 ? (
+            ) : !isPastObservation && passes.length === 0 ? (
                 <Typography variant="body2" color="text.secondary" sx={{ p: 2 }}>
-                    No passes found in the next 24 hours
+                    {t('satellite_selector.no_passes_found_in_the_next_24_hours', { defaultValue: 'No passes found in the next 24 hours' })}
                 </Typography>
             ) : (
                 <Box>
                     <FormControl
                         fullWidth
                         size="small"
-                        error={effectiveSelectedPassId && isPassOverlapping(passes.find(p => p.id === effectiveSelectedPassId))}
-                        disabled={disabled}
+                        required={required && !isPastObservation}
+                        error={!isPastObservation && Boolean((required && !effectiveSelectedPassId)
+                            || (effectiveSelectedPassId && isPassOverlapping(passes.find(p => p.id === effectiveSelectedPassId))))}
+                        disabled={disabled || isPastObservation}
                     >
-                        <InputLabel>Select Pass</InputLabel>
+                        <InputLabel>{t('satellite_selector.select_pass', { defaultValue: 'Select Pass' })}</InputLabel>
                         <Select
-                            value={effectiveSelectedPassId || ''}
+                            value={isPastObservation ? '' : effectiveSelectedPassId || ''}
                             onChange={(e) => {
                                 const passId = e.target.value;
                                 const selectedPass = passes.find(p => p.id === passId);
                                 handlePassClick(selectedPass);
                             }}
-                            label="Select Pass"
+                            label={t('satellite_selector.select_pass', { defaultValue: 'Select Pass' })}
                         >
                             {/* Future passes */}
-                            {passes.map((pass) => {
+                            {!isPastObservation && passes.map((pass) => {
                                 const info = formatPassInfo(pass);
                                 const conflictingObs = getPassConflict(pass);
                                 const isOverlapping = conflictingObs !== null;
@@ -627,7 +625,7 @@ const PassSelector = ({ onPassSelect, initialPass, currentObservationId, disable
                                                         fontSize: '0.7rem'
                                                     }}
                                                 >
-                                                    ⚠️ Conflicts with: {conflictingObs.name || conflictingObs.satellite?.name || 'Unknown'}
+                                                    {t('satellite_selector.conflicts_with', { defaultValue: '⚠️ Conflicts with:' })} {conflictingObs.name || conflictingObs.satellite?.name || 'Unknown'}
                                                 </Typography>
                                             )}
                                         </Box>
@@ -635,6 +633,11 @@ const PassSelector = ({ onPassSelect, initialPass, currentObservationId, disable
                                 );
                             })}
                         </Select>
+                        {isPastObservation ? (
+                            <FormHelperText>{t('satellite_selector.past_observation_pass')}</FormHelperText>
+                        ) : required && !effectiveSelectedPassId && (
+                            <FormHelperText>{t('scheduler_dialogs.observation.validation.pass_required')}</FormHelperText>
+                        )}
                     </FormControl>
                 </Box>
             )}
@@ -642,14 +645,31 @@ const PassSelector = ({ onPassSelect, initialPass, currentObservationId, disable
     );
 };
 
-export const SatelliteSelector = ({ onSatelliteSelect, onPassSelect, showPassSelector = true, initialSatellite = null, initialPass = null, currentObservationId = null, disabled = false }) => {
+export const SatelliteSelector = ({
+    onSatelliteSelect,
+    onTransmittersLoadingChange,
+    onPassSelect,
+    showPassSelector = true,
+    passRequired = false,
+    satelliteError = false,
+    initialSatellite = null,
+    initialPass = null,
+    observation = null,
+    disabled = false,
+}) => {
     const dispatch = useDispatch();
     const { socket } = useSocket();
 
     return (
         <Stack spacing={2}>
-            <SatelliteSearchAutocomplete onSatelliteSelect={onSatelliteSelect} disabled={disabled} initialSatellite={initialSatellite} />
-            {showPassSelector && <PassSelector onPassSelect={onPassSelect} initialPass={initialPass} currentObservationId={currentObservationId} disabled={disabled} />}
+            <SatelliteSearchAutocomplete
+                onSatelliteSelect={onSatelliteSelect}
+                onTransmittersLoadingChange={onTransmittersLoadingChange}
+                disabled={disabled}
+                error={satelliteError}
+                initialSatellite={initialSatellite}
+            />
+            {showPassSelector && <PassSelector onPassSelect={onPassSelect} initialPass={initialPass} observation={observation} required={passRequired} disabled={disabled} />}
         </Stack>
     );
 };

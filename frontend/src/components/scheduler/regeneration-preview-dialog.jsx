@@ -18,12 +18,14 @@
  */
 
 import React, { useState } from 'react';
+import CapsButton from '../common/capsbutton.jsx';
 import {
     Dialog,
     DialogTitle,
     DialogContent,
     DialogActions,
     Button,
+    ButtonBase,
     Alert,
     AlertTitle,
     Box,
@@ -33,13 +35,16 @@ import {
     FormControlLabel,
     Divider,
     Chip,
+    CircularProgress,
     Stack,
 } from '@mui/material';
 import { Warning as WarningIcon, CheckCircle as CheckCircleIcon } from '@mui/icons-material';
 import { useUserTimeSettings } from '../../hooks/useUserTimeSettings.jsx';
 import { formatTime } from '../../utils/date-time.js';
+import { useTranslation } from 'react-i18next';
 
-const RegenerationPreviewDialog = ({ open, onClose, previewData, onConfirm }) => {
+const RegenerationPreviewDialog = ({ open, onClose, previewData, onConfirm, isGenerating = false }) => {
+    const { t } = useTranslation('common');
     const [conflictChoices, setConflictChoices] = useState({});
     const { timezone, locale } = useUserTimeSettings();
 
@@ -62,7 +67,13 @@ const RegenerationPreviewDialog = ({ open, onClose, previewData, onConfirm }) =>
     };
 
     const handleConfirm = () => {
-        onConfirm(conflictChoices);
+        const choices = { ...conflictChoices };
+        conflicts.forEach((conflict) => {
+            if (conflict.replacement_allowed === false) {
+                choices[conflict.pass_id] = 'keep_existing';
+            }
+        });
+        onConfirm(choices);
     };
     const timeFormatOptions = { hour: '2-digit', minute: '2-digit', hour12: false };
     const formatRange = (start, end) => {
@@ -88,7 +99,7 @@ const RegenerationPreviewDialog = ({ open, onClose, previewData, onConfirm }) =>
     return (
         <Dialog
             open={open}
-            onClose={onClose}
+            onClose={isGenerating ? undefined : onClose}
             maxWidth="md"
             fullWidth
         >
@@ -97,21 +108,29 @@ const RegenerationPreviewDialog = ({ open, onClose, previewData, onConfirm }) =>
                     ? 'rgba(46, 125, 50, 0.08)'
                     : 'rgba(46, 125, 50, 0.04)',
             } : {}}>
-                Regeneration Preview
+                {t('regeneration_preview_dialog.regeneration_preview', { defaultValue: 'Regeneration Preview' })}
             </DialogTitle>
 
-            <DialogContent>
+            <DialogContent
+                sx={{
+                    bgcolor: (theme) => (
+                        theme.palette.mode === 'dark'
+                            ? theme.palette.background.elevated
+                            : theme.palette.background.paper
+                    ),
+                }}
+            >
                 <Alert severity={!hasConflicts ? "success" : "info"} sx={{ mb: 2 }}>
                     <AlertTitle>
                         {!hasConflicts ? "No Conflicts - Ready to Generate" : `Auto-generation Strategy: ${current_strategy.toUpperCase()}`}
                     </AlertTitle>
                     {!hasConflicts ? (
-                        <>All passes can be scheduled without conflicts. Click "Confirm & Generate" to proceed.</>
+                        <>{t('regeneration_preview_dialog.all_passes_can_be_scheduled_without_conflicts_click_conf', { defaultValue: 'All passes can be scheduled without conflicts. Click "Confirm & Generate" to proceed.' })}</>
                     ) : (
                         <>
                             {getStrategyDescription()}
                             <br />
-                            <strong>Changes here apply ONLY to this regeneration.</strong>
+                            <strong>{t('regeneration_preview_dialog.changes_here_apply_only_to_this_regeneration', { defaultValue: 'Changes here apply ONLY to this regeneration.' })}</strong>
                         </>
                     )}
                 </Alert>
@@ -119,7 +138,7 @@ const RegenerationPreviewDialog = ({ open, onClose, previewData, onConfirm }) =>
                 {/* Summary */}
                 <Box sx={{ mb: 3 }}>
                     <Typography variant="h6" gutterBottom>
-                        Summary
+                        {t('regeneration_preview_dialog.summary', { defaultValue: 'Summary' })}
                     </Typography>
                     <Stack direction="row" spacing={2}>
                         <Chip
@@ -148,7 +167,7 @@ const RegenerationPreviewDialog = ({ open, onClose, previewData, onConfirm }) =>
                 {noConflicts.length > 0 && (
                     <Box sx={{ mb: 3 }}>
                         <Typography variant="h6" gutterBottom>
-                            Passes Without Conflicts ({noConflicts.length})
+                            {t('regeneration_preview_dialog.passes_without_conflicts', { defaultValue: 'Passes Without Conflicts (' })}{noConflicts.length})
                         </Typography>
                         <Box sx={{
                             maxHeight: 150,
@@ -171,9 +190,9 @@ const RegenerationPreviewDialog = ({ open, onClose, previewData, onConfirm }) =>
                                     ? 'rgba(0, 0, 0, 0.2)'
                                     : 'rgba(0, 0, 0, 0.05)',
                             }}>
-                                <Typography variant="caption" fontWeight="bold">Satellite</Typography>
-                                <Typography variant="caption" fontWeight="bold">Elevation</Typography>
-                                <Typography variant="caption" fontWeight="bold">Time</Typography>
+                                <Typography variant="caption" fontWeight="bold">{t('regeneration_preview_dialog.satellite', { defaultValue: 'Satellite' })}</Typography>
+                                <Typography variant="caption" fontWeight="bold">{t('regeneration_preview_dialog.elevation', { defaultValue: 'Elevation' })}</Typography>
+                                <Typography variant="caption" fontWeight="bold">{t('regeneration_preview_dialog.time', { defaultValue: 'Time' })}</Typography>
                             </Box>
                             {noConflicts.map((pass, idx) => (
                                 <Box
@@ -211,18 +230,22 @@ const RegenerationPreviewDialog = ({ open, onClose, previewData, onConfirm }) =>
                 {hasConflicts && (
                     <Box>
                         <Typography variant="h6" gutterBottom>
-                            Conflicts Detected ({conflicts.length})
+                            {t('regeneration_preview_dialog.conflicts_detected', { defaultValue: 'Conflicts Detected (' })}{conflicts.length})
                         </Typography>
 
                         {conflicts.map((conflict, idx) => {
                             const passId = conflict.pass_id;
                             const userChoice = conflictChoices[passId];
-                            const effectiveAction = userChoice || conflict.strategy_action;
+                            const replacementAllowed = conflict.replacement_allowed !== false;
+                            const effectiveAction = replacementAllowed
+                                ? userChoice || conflict.strategy_action
+                                : 'keep_existing';
                             const blockers = conflict.blockers || [];
                             const conflictReasons = Array.from(
                                 new Set(blockers.flatMap((blocker) => blocker.reasons || []))
                             );
                             const isReplace = effectiveAction === 'replace_blockers';
+                            const isKeepExisting = effectiveAction === 'keep_existing';
 
                             return (
                                 <Box
@@ -261,7 +284,7 @@ const RegenerationPreviewDialog = ({ open, onClose, previewData, onConfirm }) =>
                                     {conflictReasons.length > 0 && (
                                         <Box sx={{ mb: 1.3 }}>
                                             <Typography variant="caption" color="text.secondary">
-                                                Conflict reason:
+                                                {t('regeneration_preview_dialog.conflict_reason', { defaultValue: 'Conflict reason:' })}
                                             </Typography>
                                             <Stack direction="row" spacing={0.7} sx={{ mt: 0.4, flexWrap: 'wrap' }}>
                                                 {conflictReasons.map((reason) => (
@@ -285,20 +308,41 @@ const RegenerationPreviewDialog = ({ open, onClose, previewData, onConfirm }) =>
                                             mb: 1.4,
                                         }}
                                     >
-                                        <Box
+                                        <ButtonBase
+                                            type="button"
+                                            disabled={!replacementAllowed}
+                                            aria-pressed={isReplace}
+                                            onClick={() => handleConflictChoice(passId, 'replace_blockers')}
                                             sx={{
+                                                display: 'block',
+                                                width: '100%',
+                                                textAlign: 'left',
+                                                color: 'text.primary',
                                                 p: 1.2,
-                                                border: '1px solid',
-                                                borderColor: 'primary.main',
+                                                border: '2px solid',
+                                                borderColor: isReplace ? 'primary.main' : 'divider',
                                                 borderRadius: 1,
                                                 bgcolor: (theme) => theme.palette.mode === 'dark'
-                                                    ? 'rgba(25, 118, 210, 0.12)'
-                                                    : 'rgba(25, 118, 210, 0.05)',
+                                                    ? `rgba(25, 118, 210, ${isReplace ? 0.2 : 0.12})`
+                                                    : `rgba(25, 118, 210, ${isReplace ? 0.12 : 0.05})`,
+                                                '&:hover': { borderColor: 'primary.main' },
+                                                '&:focus-visible': {
+                                                    outline: '2px solid',
+                                                    outlineColor: 'primary.main',
+                                                    outlineOffset: 2,
+                                                },
                                             }}
                                         >
-                                            <Typography variant="caption" color="text.secondary">
-                                                Candidate Pass
-                                            </Typography>
+                                            <Stack direction="row" alignItems="center" justifyContent="space-between">
+                                                <Typography variant="caption" color="text.secondary">
+                                                    {t('regeneration_preview_dialog.candidate_pass', { defaultValue: 'Candidate Pass' })}
+                                                </Typography>
+                                                <CheckCircleIcon
+                                                    color="primary"
+                                                    fontSize="small"
+                                                    sx={{ visibility: isReplace ? 'visible' : 'hidden' }}
+                                                />
+                                            </Stack>
                                             <Typography variant="subtitle2" sx={{ mt: 0.3 }}>
                                                 {conflict.new_pass.satellite}
                                             </Typography>
@@ -313,22 +357,42 @@ const RegenerationPreviewDialog = ({ open, onClose, previewData, onConfirm }) =>
                                                     {formatRange(conflict.new_pass.start, conflict.new_pass.end)}
                                                 </Typography>
                                             </Stack>
-                                        </Box>
+                                        </ButtonBase>
 
-                                        <Box
+                                        <ButtonBase
+                                            type="button"
+                                            aria-pressed={isKeepExisting}
+                                            onClick={() => handleConflictChoice(passId, 'keep_existing')}
                                             sx={{
+                                                display: 'block',
+                                                width: '100%',
+                                                textAlign: 'left',
+                                                color: 'text.primary',
                                                 p: 1.2,
-                                                border: '1px solid',
-                                                borderColor: 'warning.main',
+                                                border: '2px solid',
+                                                borderColor: isKeepExisting ? 'warning.main' : 'divider',
                                                 borderRadius: 1,
                                                 bgcolor: (theme) => theme.palette.mode === 'dark'
-                                                    ? 'rgba(237, 108, 2, 0.12)'
-                                                    : 'rgba(237, 108, 2, 0.06)',
+                                                    ? `rgba(237, 108, 2, ${isKeepExisting ? 0.2 : 0.12})`
+                                                    : `rgba(237, 108, 2, ${isKeepExisting ? 0.14 : 0.06})`,
+                                                '&:hover': { borderColor: 'warning.main' },
+                                                '&:focus-visible': {
+                                                    outline: '2px solid',
+                                                    outlineColor: 'warning.main',
+                                                    outlineOffset: 2,
+                                                },
                                             }}
                                         >
-                                            <Typography variant="caption" color="text.secondary">
-                                                Conflicts With Existing
-                                            </Typography>
+                                            <Stack direction="row" alignItems="center" justifyContent="space-between">
+                                                <Typography variant="caption" color="text.secondary">
+                                                    {t('regeneration_preview_dialog.conflicts_with_existing', { defaultValue: 'Conflicts With Existing' })}
+                                                </Typography>
+                                                <CheckCircleIcon
+                                                    color="warning"
+                                                    fontSize="small"
+                                                    sx={{ visibility: isKeepExisting ? 'visible' : 'hidden' }}
+                                                />
+                                            </Stack>
                                             <Stack spacing={0.8} sx={{ mt: 0.5 }}>
                                                 {blockers.map((blocker) => (
                                                     <Box key={blocker.id}>
@@ -348,24 +412,31 @@ const RegenerationPreviewDialog = ({ open, onClose, previewData, onConfirm }) =>
                                                     </Box>
                                                 ))}
                                             </Stack>
-                                        </Box>
+                                        </ButtonBase>
                                     </Box>
 
                                     <Divider sx={{ my: 1.2 }} />
 
                                     <Typography variant="subtitle2" sx={{ mb: 0.8 }}>
-                                        Resolution
+                                        {t('regeneration_preview_dialog.resolution', { defaultValue: 'Resolution' })}
                                     </Typography>
+                                    {!replacementAllowed && (
+                                        <Alert severity="info" sx={{ mb: 1 }}>
+                                            {t('regeneration_preview_dialog.observation_already_started', {
+                                                defaultValue: 'An existing observation has started and will be kept. Its conflicting passes cannot be replaced.',
+                                            })}
+                                        </Alert>
+                                    )}
                                     <RadioGroup value={effectiveAction} onChange={(e) => handleConflictChoice(passId, e.target.value)}>
                                         <FormControlLabel
                                             value="keep_existing"
                                             control={<Radio size="small" />}
                                             label={
                                                 <Typography variant="body2" component="span">
-                                                    <strong>Keep Existing Pass(es)</strong> and skip candidate pass
+                                                    <strong>{t('regeneration_preview_dialog.keep_existing_pass_es', { defaultValue: 'Keep Existing Pass(es)' })}</strong> {t('regeneration_preview_dialog.and_skip_candidate_pass', { defaultValue: 'and skip candidate pass' })}
                                                     {effectiveAction === 'keep_existing' && conflict.strategy_action === 'keep_existing' && (
                                                         <Chip
-                                                            label="Strategy Default"
+                                                            label={t('regeneration_preview_dialog.strategy_default', { defaultValue: 'Strategy Default' })}
                                                             size="small"
                                                             color="info"
                                                             sx={{ ml: 1 }}
@@ -376,13 +447,14 @@ const RegenerationPreviewDialog = ({ open, onClose, previewData, onConfirm }) =>
                                         />
                                         <FormControlLabel
                                             value="replace_blockers"
+                                            disabled={!replacementAllowed}
                                             control={<Radio size="small" />}
                                             label={
                                                 <Typography variant="body2" component="span">
-                                                    <strong>Schedule New Pass</strong> and replace conflicting existing passes
+                                                    <strong>{t('regeneration_preview_dialog.schedule_new_pass', { defaultValue: 'Schedule New Pass' })}</strong> {t('regeneration_preview_dialog.and_replace_conflicting_existing_passes', { defaultValue: 'and replace conflicting existing passes' })}
                                                     {effectiveAction === 'replace_blockers' && conflict.strategy_action === 'replace_blockers' && (
                                                         <Chip
-                                                            label="Strategy Default"
+                                                            label={t('regeneration_preview_dialog.strategy_default', { defaultValue: 'Strategy Default' })}
                                                             size="small"
                                                             color="info"
                                                             sx={{ ml: 1 }}
@@ -408,17 +480,23 @@ const RegenerationPreviewDialog = ({ open, onClose, previewData, onConfirm }) =>
             </DialogContent>
 
             <DialogActions>
-                <Button onClick={onClose} variant="outlined">
-                    Cancel
-                </Button>
+                <CapsButton onClick={onClose} variant="outlined" disabled={isGenerating}>
+                    {t('regeneration_preview_dialog.cancel', { defaultValue: 'Cancel' })}
+                </CapsButton>
                 {hasConflicts && (
-                    <Button onClick={handleApplyStrategy} variant="outlined" color="info">
-                        Reset to Strategy Defaults
-                    </Button>
+                    <CapsButton onClick={handleApplyStrategy} variant="outlined" color="info" disabled={isGenerating}>
+                        {t('regeneration_preview_dialog.reset_to_strategy_defaults', { defaultValue: 'Reset to Strategy Defaults' })}
+                    </CapsButton>
                 )}
-                <Button onClick={handleConfirm} variant="contained" color="primary">
-                    Confirm & Generate
-                </Button>
+                <CapsButton
+                    onClick={handleConfirm}
+                    variant="contained"
+                    color="primary"
+                    disabled={isGenerating}
+                    startIcon={isGenerating ? <CircularProgress size={20} color="inherit" /> : null}
+                >
+                    {t('regeneration_preview_dialog.confirm_generate', { defaultValue: 'Confirm & Generate' })}
+                </CapsButton>
             </DialogActions>
         </Dialog>
     );

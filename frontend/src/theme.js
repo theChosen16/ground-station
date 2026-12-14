@@ -22,8 +22,18 @@ import { getThemeConfig } from './themes/theme-configs.js';
 
 function buildSemanticPalette(config) {
     const isDark = config.mode === 'dark';
+    // Operational meaning stays recognizable even in themes with an amber or
+    // gray primary/info palette. Use tinted surfaces with matching foregrounds.
+    const operational = Object.fromEntries(Object.entries(isDark ? {
+        active: '#68d99d', busy: '#80bfff', attention: '#ffcc66', fault: '#ff8591', inactive: '#b0b8c4',
+    } : {
+        active: '#237b45', busy: '#155eab', attention: '#8a5700', fault: '#b42335', inactive: '#536171',
+    }).map(([role, main]) => [role, {
+        main, background: alpha(main, isDark ? 0.12 : 0.07), border: alpha(main, isDark ? 0.38 : 0.3),
+    }]));
 
     return {
+        operational,
         surface: {
             sunken: isDark ? '#0c0d0e' : '#e9edf3',
             default: config.background.paper,
@@ -48,6 +58,15 @@ function buildSemanticPalette(config) {
             info: isDark ? alpha(config.info.main, 0.2) : alpha(config.info.main, 0.12),
             warning: isDark ? alpha(config.warning.main, 0.2) : alpha(config.warning.main, 0.12),
             error: isDark ? alpha(config.error.main, 0.2) : alpha(config.error.main, 0.12),
+        },
+        // Shared badge semantics used by target-slot markers (T1/T2/...) across views.
+        badge: {
+            targetSlot: {
+                background: isDark ? '#ffcc66' : '#f2b84b',
+                text: isDark ? '#111213' : '#111213',
+                outlined: isDark ? '#ffd98a' : '#8a5200',
+                shadow: alpha('#000000', 0.2),
+            },
         },
     };
 }
@@ -84,9 +103,14 @@ export function setupTheme(themeName = 'dark') {
 
                     return `
                     /* React Grid Layout styles */
-                    .react-resizable-handle {
+                    /*
+                     * react-grid-layout v2 hides handles until an island is hovered
+                     * with a more-specific selector. Keep them visible while the
+                     * grid is editable; disabled grids still use react-resizable-hide.
+                     */
+                    .react-grid-item > .react-resizable-handle {
                         z-index: 1000;
-                        opacity: 0.95;
+                        opacity: 0.95 !important;
                         filter: ${resizeHandleShadow};
                         background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 6 6'%3E%3Cg opacity='0.88'%3E%3Cpath d='M6 6L0 6L0 4.2L4 4.2L4.2 4.2L4.2 0L6 0L6 6Z' fill='${resizeHandleFill}'/%3E%3C/g%3E%3C/svg%3E");
                     }
@@ -136,34 +160,34 @@ export function setupTheme(themeName = 'dark') {
                     .leaflet-container {
                         background-color: ${theme.palette.background.default} !important;
                     }
-                    .leaflet-container.overview-map,
+                    .leaflet-container.earth-view-map,
                     .leaflet-container.target-map,
                     .leaflet-container.satellite-details-map,
-                    .leaflet-container.overview-map .leaflet-pane,
-                    .leaflet-container.overview-map .leaflet-pane *,
+                    .leaflet-container.earth-view-map .leaflet-pane,
+                    .leaflet-container.earth-view-map .leaflet-pane *,
                     .leaflet-container.target-map .leaflet-pane,
                     .leaflet-container.target-map .leaflet-pane *,
                     .leaflet-container.satellite-details-map .leaflet-pane,
                     .leaflet-container.satellite-details-map .leaflet-pane * {
                         cursor: default !important;
                     }
-                    .leaflet-container.overview-map .leaflet-marker-icon,
+                    .leaflet-container.earth-view-map .leaflet-marker-icon,
                     .leaflet-container.target-map .leaflet-marker-icon,
                     .leaflet-container.satellite-details-map .leaflet-marker-icon {
                         cursor: pointer !important;
                     }
-                    .leaflet-container.overview-map .overview-satellite-test-icon,
-                    .leaflet-container.overview-map .overview-satellite-test-icon *,
-                    .leaflet-container.overview-map .overview-satellite-dim-icon,
-                    .leaflet-container.overview-map .overview-satellite-dim-icon *,
-                    .leaflet-container.target-map .overview-satellite-test-icon,
-                    .leaflet-container.target-map .overview-satellite-test-icon *,
-                    .leaflet-container.target-map .overview-satellite-dim-icon,
-                    .leaflet-container.target-map .overview-satellite-dim-icon *,
-                    .leaflet-container.satellite-details-map .overview-satellite-test-icon,
-                    .leaflet-container.satellite-details-map .overview-satellite-test-icon *,
-                    .leaflet-container.satellite-details-map .overview-satellite-dim-icon,
-                    .leaflet-container.satellite-details-map .overview-satellite-dim-icon * {
+                    .leaflet-container.earth-view-map .earth-view-satellite-test-icon,
+                    .leaflet-container.earth-view-map .earth-view-satellite-test-icon *,
+                    .leaflet-container.earth-view-map .earth-view-satellite-dim-icon,
+                    .leaflet-container.earth-view-map .earth-view-satellite-dim-icon *,
+                    .leaflet-container.target-map .earth-view-satellite-test-icon,
+                    .leaflet-container.target-map .earth-view-satellite-test-icon *,
+                    .leaflet-container.target-map .earth-view-satellite-dim-icon,
+                    .leaflet-container.target-map .earth-view-satellite-dim-icon *,
+                    .leaflet-container.satellite-details-map .earth-view-satellite-test-icon,
+                    .leaflet-container.satellite-details-map .earth-view-satellite-test-icon *,
+                    .leaflet-container.satellite-details-map .earth-view-satellite-dim-icon,
+                    .leaflet-container.satellite-details-map .earth-view-satellite-dim-icon * {
                         cursor: pointer !important;
                     }
                     .leaflet-control-fullscreen {
@@ -172,6 +196,19 @@ export function setupTheme(themeName = 'dark') {
                     .leaflet-link {
                         right: 8px;
                         position: absolute;
+                    }
+
+                    /*
+                     * Greek typography: browser uppercasing keeps the tonos on capitals
+                     * (Ά), which is not valid all-caps Greek (ΡΥΘΜΙΣΕΙΣ, not ΡΥΘΜΊΣΕΊΣ).
+                     * Locale strings are authored in correct mixed case, so el opts out of
+                     * uppercase transforms (MUI buttons/tabs and our own CSS/sx rules).
+                     * <html lang> is maintained by src/i18n/config.js.
+                     */
+                    html[lang='el'] *,
+                    html[lang='el'] *::before,
+                    html[lang='el'] *::after {
+                        text-transform: none !important;
                     }
 
                     /* Custom application styles */
@@ -229,7 +266,8 @@ export function setupTheme(themeName = 'dark') {
                     root: ({ theme }) => ({
                         backgroundColor: theme.palette.surface.appBar,
                         color: theme.palette.text.primary,
-                        borderBottom: `1px solid ${theme.palette.border.main}`,
+                        borderBottom: `1px solid ${theme.palette.settingsTabs?.border
+                            || (theme.palette.mode === 'dark' ? '#50565f' : '#c5cfdd')}`,
                         boxShadow: isDark
                             ? '0 2px 4px rgba(0, 0, 0, 0.45)'
                             : '0 1px 3px rgba(0, 0, 0, 0.08)',
@@ -264,9 +302,10 @@ export function setupTheme(themeName = 'dark') {
             },
             MuiAutocomplete: {
                 styleOverrides: {
-                    root: ({ theme }) => ({
-                        backgroundColor: theme.palette.background.paper,
-                    }),
+                    root: {
+                        // Let helper text blend into its container; TextField colors the input.
+                        backgroundColor: 'transparent',
+                    },
                     paper: ({ theme }) => ({
                         border: `1px solid ${theme.palette.border.main}`,
                         boxShadow: theme.palette.mode === 'dark'
@@ -306,6 +345,15 @@ export function setupTheme(themeName = 'dark') {
                         boxShadow: theme.palette.mode === 'dark'
                             ? '0 24px 60px rgba(0, 0, 0, 0.55)'
                             : '0 20px 48px rgba(15, 23, 42, 0.18)',
+                    }),
+                },
+            },
+            MuiDialogContent: {
+                styleOverrides: {
+                    root: ({ theme }) => ({
+                        backgroundColor: theme.palette.mode === 'dark'
+                            ? theme.palette.background.elevated
+                            : theme.palette.background.paper,
                     }),
                 },
             },

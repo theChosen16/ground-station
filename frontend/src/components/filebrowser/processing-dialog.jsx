@@ -39,7 +39,10 @@ import {
     LinearProgress,
     Stack,
     Paper,
+    IconButton,
 } from '@mui/material';
+import {compactDialogTitleSx, mobileFullScreenPaperSx} from '../common/dialog-layout.js';
+import CloseIcon from '@mui/icons-material/Close';
 import BuildIcon from '@mui/icons-material/Build';
 import PlaylistPlayIcon from '@mui/icons-material/PlaylistPlay';
 import CheckCircleIcon from '@mui/icons-material/CheckCircle';
@@ -47,16 +50,9 @@ import ErrorIcon from '@mui/icons-material/Error';
 import CancelIcon from '@mui/icons-material/Cancel';
 import { useSocket } from '../common/socket.jsx';
 import { startBackgroundTask } from './filebrowser-slice.jsx';
-import { SATDUMP_PIPELINES } from '../waterfall/decoder-parameters.js';
+import { getSatdumpPipelines } from '../waterfall/decoder-parameters.js';
 import { toast } from 'react-toastify';
-
-const BASEBAND_FORMATS = [
-    { value: 'i16', label: 'Complex Int16 (i16)' },
-    { value: 'i8', label: 'Complex Int8 (i8)' },
-    { value: 'f32', label: 'Complex Float32 (f32)' },
-    { value: 'w16', label: 'Complex Int16 WAV (w16)' },
-    { value: 'w8', label: 'Complex Int8 WAV (w8)' },
-];
+import { useTranslation } from 'react-i18next';
 
 const getRecordingBaseName = (recordingName) => {
     if (!recordingName) return '';
@@ -67,6 +63,16 @@ const getRecordingBaseName = (recordingName) => {
         return recordingName.slice(0, -12);
     }
     return recordingName;
+};
+
+const getRecordingTaskPath = (path = '') => {
+    const value = String(path);
+    // URL decoding applies to browser paths; absolute worker paths are already decoded.
+    const decoded = /^\/?(?:observations|recordings)\//.test(value)
+        ? decodeURIComponent(value.split('?')[0])
+        : value;
+    // Keep the observation identity so captures with the same filename cannot share task state.
+    return decoded.match(/(?:^|\/)(observations\/[^/]+\/recordings\/[^/]+|recordings\/[^/]+)$/)?.[1] || decoded;
 };
 
 // Parse ANSI color codes into renderable text parts for terminal-style output.
@@ -129,6 +135,18 @@ const parseAnsiColors = (text = '') => {
 };
 
 export default function ProcessingDialog({ open, onClose, recording }) {
+    // 同上：本组件用 filebrowser，同时需要解析 decoder-parameters.js 的 waterfall 键
+    const { t } = useTranslation(['filebrowser', 'waterfall']);
+
+    // Defined inside the component so the labels can use this component's `t`.
+    const BASEBAND_FORMATS = [
+        { value: 'i16', label: t('processing_dialog.complex_int16_i16', { defaultValue: 'Complex Int16 (i16)' }) },
+        { value: 'i8', label: t('processing_dialog.complex_int8_i8', { defaultValue: 'Complex Int8 (i8)' }) },
+        { value: 'f32', label: t('processing_dialog.complex_float32_f32', { defaultValue: 'Complex Float32 (f32)' }) },
+        { value: 'w16', label: t('processing_dialog.complex_int16_wav_w16', { defaultValue: 'Complex Int16 WAV (w16)' }) },
+        { value: 'w8', label: t('processing_dialog.complex_int8_wav_w8', { defaultValue: 'Complex Int8 WAV (w8)' }) },
+    ];
+
     const { socket } = useSocket();
     const dispatch = useDispatch();
     const { tasks } = useSelector(state => state.backgroundTasks);
@@ -186,12 +204,15 @@ export default function ProcessingDialog({ open, onClose, recording }) {
 
     const recordingBaseName = getRecordingBaseName(recording?.name);
     const expectedRecordingPath = recordingBaseName
-        ? `/recordings/${recordingBaseName}.sigmf-data`
+        ? getRecordingTaskPath(recording.download_urls?.data || `/recordings/${recordingBaseName}.sigmf-data`)
         : '';
 
     const matchingTask = useMemo(() => {
         if (!expectedRecordingPath) return null;
-        const candidates = Object.values(tasks).filter(task => task?.args?.[0] === expectedRecordingPath);
+        // Observation jobs use absolute server paths after their owner is resolved.
+        const candidates = Object.values(tasks).filter(task =>
+            typeof task?.args?.[0] === 'string' && getRecordingTaskPath(task.args[0]) === expectedRecordingPath
+        );
         if (candidates.length === 0) return null;
         return candidates.reduce((latest, current) => {
             if (!latest) return current;
@@ -229,10 +250,12 @@ export default function ProcessingDialog({ open, onClose, recording }) {
             const baseName = getRecordingBaseName(recording.name);
 
             // Build recording path - use .sigmf-data file (the actual IQ data)
-            const recordingPath = `/recordings/${baseName}.sigmf-data`;
+            const recordingPath = recording.download_urls?.data || `/recordings/${baseName}.sigmf-data`;
 
             // Generate output directory matching SatDump naming convention
             // Format: SATELLITE_TIMESTAMP.satdump_PIPELINE
+            // The server places this product inside the source observation's decoded
+            // directory when the recording belongs to a bundle.
             const outputDir = `/decoded/${baseName}.satdump_${selectedPipeline}`;
 
             // Prepare task arguments
@@ -265,13 +288,13 @@ export default function ProcessingDialog({ open, onClose, recording }) {
     const getStatusChip = (status) => {
         switch (status) {
             case 'running':
-                return <Chip label="Running" size="small" color="info" icon={<PlaylistPlayIcon />} />;
+                return <Chip label={t('processing_dialog.running', { defaultValue: 'Running' })} size="small" color="info" icon={<PlaylistPlayIcon />} />;
             case 'completed':
-                return <Chip label="Completed" size="small" color="success" icon={<CheckCircleIcon />} />;
+                return <Chip label={t('processing_dialog.completed', { defaultValue: 'Completed' })} size="small" color="success" icon={<CheckCircleIcon />} />;
             case 'failed':
-                return <Chip label="Failed" size="small" color="error" icon={<ErrorIcon />} />;
+                return <Chip label={t('processing_dialog.failed', { defaultValue: 'Failed' })} size="small" color="error" icon={<ErrorIcon />} />;
             case 'stopped':
-                return <Chip label="Stopped" size="small" color="warning" icon={<CancelIcon />} />;
+                return <Chip label={t('processing_dialog.stopped', { defaultValue: 'Stopped' })} size="small" color="warning" icon={<CancelIcon />} />;
             default:
                 return <Chip label={status || 'Pending'} size="small" />;
         }
@@ -313,56 +336,61 @@ export default function ProcessingDialog({ open, onClose, recording }) {
                     bgcolor: 'background.paper',
                     border: (theme) => `1px solid ${theme.palette.divider}`,
                     borderRadius: 2,
+                    ...mobileFullScreenPaperSx,
                 },
             }}
         >
             <DialogTitle
                 sx={{
+                    ...compactDialogTitleSx,
                     bgcolor: (theme) => (theme.palette.mode === 'dark' ? 'grey.900' : 'grey.100'),
                     borderBottom: (theme) => `1px solid ${theme.palette.divider}`,
-                    fontSize: '1.25rem',
-                    fontWeight: 'bold',
-                    py: 2.5,
-                    px: 3,
                 }}
             >
-                <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1 }}>
-                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0 }}>
+                    <Box sx={{ display: 'flex', alignItems: 'center', flex: '1 1 auto', gap: 1, minWidth: 0, overflow: 'hidden' }}>
                         <BuildIcon color="primary" />
-                        <Typography variant="h6">
-                            Process IQ Recording
+                        <Typography variant="h6" noWrap sx={{ minWidth: 0 }}>
+                            {t('processing_dialog.process_iq_recording', { defaultValue: 'Process IQ Recording' })}
+                            {recording.name && (
+                                <>
+                                    {' · '}
+                                    <Box component="span" sx={{ fontSize: '0.78em', fontWeight: 400, color: 'text.secondary' }}>
+                                        {recording.name}
+                                    </Box>
+                                </>
+                            )}
                         </Typography>
                     </Box>
+                    <IconButton onClick={onClose} size="small" aria-label={t('common:close', { defaultValue: 'Close' })}>
+                        <CloseIcon fontSize="small" />
+                    </IconButton>
                 </Box>
-                <Typography variant="caption" color="text.secondary" sx={{ fontFamily: 'monospace' }}>
-                    {recording.name}
-                </Typography>
             </DialogTitle>
 
             <DialogContent
                 sx={{
-                    bgcolor: (theme) => (theme.palette.mode === 'dark' ? 'rgba(0, 0, 0, 0.36)' : 'grey.100'),
                     px: 3,
                     py: 3,
                 }}
             >
                 <Box sx={{ mt: 3 }}>
                     <Typography variant="subtitle2" gutterBottom>
-                        SatDump Processing
+                        {t('processing_dialog.satdump_processing', { defaultValue: 'SatDump Processing' })}
                     </Typography>
                     <Typography variant="body2" color="text.secondary" sx={{ mb: 3 }}>
-                        Process this IQ recording using SatDump satellite decoder
+                        {t('processing_dialog.process_this_iq_recording_using_satdump_satellite_decode', { defaultValue: 'Process this IQ recording using SatDump satellite decoder' })}
                     </Typography>
 
                     <FormControl fullWidth size="small" sx={{ mb: 2 }} disabled={isTaskRunning}>
-                        <InputLabel>Satellite / Pipeline</InputLabel>
+                        <InputLabel>{t('processing_dialog.satellite_pipeline', { defaultValue: 'Satellite / Pipeline' })}</InputLabel>
                         <Select
                             value={selectedPipeline}
-                            label="Satellite / Pipeline"
+                            label={t('processing_dialog.satellite_pipeline', { defaultValue: 'Satellite / Pipeline' })}
                             onChange={(e) => setSelectedPipeline(e.target.value)}
                             size="small"
                         >
-                            {Object.entries(SATDUMP_PIPELINES).map(([key, group]) => {
+                            {Object.entries(getSatdumpPipelines(t)).map(([key, group]) => {
                                 const pipelines = group?.pipelines || [];
                                 if (pipelines.length === 0) return null;
                                 const label = group.label || key;
@@ -381,10 +409,10 @@ export default function ProcessingDialog({ open, onClose, recording }) {
                     </FormControl>
 
                     <FormControl fullWidth size="small" sx={{ mb: 2 }} disabled>
-                        <InputLabel>Baseband Format</InputLabel>
+                        <InputLabel>{t('processing_dialog.baseband_format', { defaultValue: 'Baseband Format' })}</InputLabel>
                         <Select
                             value={basebandFormat}
-                            label="Baseband Format"
+                            label={t('processing_dialog.baseband_format', { defaultValue: 'Baseband Format' })}
                             onChange={(e) => setBasebandFormat(e.target.value)}
                             size="small"
                         >
@@ -398,7 +426,7 @@ export default function ProcessingDialog({ open, onClose, recording }) {
 
                     <TextField
                         fullWidth
-                        label="Sample Rate (Hz)"
+                        label={t('processing_dialog.sample_rate_hz', { defaultValue: 'Sample Rate (Hz)' })}
                         type="number"
                         value={samplerate}
                         onChange={(e) => setSamplerate(e.target.value)}
@@ -414,7 +442,7 @@ export default function ProcessingDialog({ open, onClose, recording }) {
                                 onChange={(e) => setFinishProcessing(e.target.checked)}
                             />
                         }
-                        label="Generate products after decoding"
+                        label={t('processing_dialog.generate_products_after_decoding', { defaultValue: 'Generate products after decoding' })}
                     />
 
                     {(hasTask || submitting) && (
@@ -424,13 +452,13 @@ export default function ProcessingDialog({ open, onClose, recording }) {
                                 <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={2}>
                                     <Box>
                                         <Typography variant="subtitle2">
-                                            Background Task
+                                            {t('processing_dialog.background_task', { defaultValue: 'Background Task' })}
                                         </Typography>
                                         <Typography variant="caption" color="text.secondary">
-                                            This dialog stays open to show task updates. You can close it anytime.
+                                            {t('processing_dialog.this_dialog_stays_open_to_show_task_updates_you_can_clos', { defaultValue: 'This dialog stays open to show task updates. You can close it anytime.' })}
                                         </Typography>
                                     </Box>
-                                    {hasTask ? getStatusChip(selectedTask.status) : <Chip label="Starting" size="small" />}
+                                    {hasTask ? getStatusChip(selectedTask.status) : <Chip label={t('processing_dialog.starting', { defaultValue: 'Starting' })} size="small" />}
                                 </Stack>
 
                                 {hasTask && (
@@ -448,7 +476,7 @@ export default function ProcessingDialog({ open, onClose, recording }) {
                                                 <Box>
                                                     <LinearProgress variant="determinate" value={selectedTask.progress} />
                                                     <Typography variant="caption" color="text.secondary" sx={{ mt: 0.5 }}>
-                                                        Progress: {Math.round(selectedTask.progress)}%
+                                                        {t('processing_dialog.progress', { defaultValue: 'Progress:' })} {Math.round(selectedTask.progress)}%
                                                     </Typography>
                                                 </Box>
                                             ) : (
@@ -457,7 +485,7 @@ export default function ProcessingDialog({ open, onClose, recording }) {
                                         ) : null}
                                         {getTaskDuration(selectedTask) && (
                                             <Typography variant="caption" color="text.secondary">
-                                                Duration: {getTaskDuration(selectedTask)}
+                                                {t('processing_dialog.duration', { defaultValue: 'Duration:' })} {getTaskDuration(selectedTask)}
                                                 {selectedTask.return_code !== null && ` | Exit code: ${selectedTask.return_code}`}
                                             </Typography>
                                         )}
@@ -467,7 +495,7 @@ export default function ProcessingDialog({ open, onClose, recording }) {
                                         <Stack spacing={0.75}>
                                             <Stack direction="row" alignItems="center" justifyContent="space-between" spacing={1}>
                                                 <Typography variant="caption" color="text.secondary" sx={{ textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 700 }}>
-                                                    Task Output
+                                                    {t('processing_dialog.task_output', { defaultValue: 'Task Output' })}
                                                 </Typography>
                                                 {outputLines.length > 1 && (
                                                     <Button
@@ -525,7 +553,7 @@ export default function ProcessingDialog({ open, onClose, recording }) {
                                                     );
                                                 }) : (
                                                     <Typography variant="caption" color="text.secondary" sx={{ fontFamily: 'monospace' }}>
-                                                        Waiting for task output...
+                                                        {t('processing_dialog.waiting_for_task_output', { defaultValue: 'Waiting for task output...' })}
                                                     </Typography>
                                                 )}
                                             </Paper>
@@ -540,10 +568,10 @@ export default function ProcessingDialog({ open, onClose, recording }) {
 
                     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
                         <Typography variant="body2" color="text.secondary">
-                            <strong>Note:</strong> Processing will run in the background. You can monitor progress in the Tasks panel.
+                            <strong>{t('processing_dialog.note', { defaultValue: 'Note:' })}</strong> {t('processing_dialog.processing_will_run_in_the_background_you_can_monitor_pr', { defaultValue: 'Processing will run in the background. You can monitor progress in the Tasks panel.' })}
                         </Typography>
                         <Typography variant="caption" color="text.secondary" sx={{ fontStyle: 'italic' }}>
-                            ⓘ Ensure the signal is centered at the recording's center frequency for a successful decoding.
+                            {t('processing_dialog.ensure_the_signal_is_centered_at_the_recording_s_center_', { defaultValue: 'ⓘ Ensure the signal is centered at the recording\'s center frequency for a successful decoding.' })}
                         </Typography>
                     </Box>
                 </Box>

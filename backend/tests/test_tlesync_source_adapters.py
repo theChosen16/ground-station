@@ -1,10 +1,13 @@
 # Copyright (c) 2026 Efstratios Goudelis
 
 import json
+from datetime import datetime, timezone
 
 import pytest
 import requests
 
+import tlesync.source_adapters as source_adapters
+from tlesync.celestrak import CelestrakRequestError
 from tlesync.source_adapters import (
     build_space_track_norad_source_batches,
     fetch_source_orbit_records,
@@ -66,6 +69,27 @@ def test_fetch_http_3le_adapter(monkeypatch):
     assert records[0]["line2"].startswith("2 25544")
 
 
+def test_fetch_http_3le_adapter_alpha5(monkeypatch):
+    tle_text = """Surve-Yonsei-OE6ISP
+1 A0956U 26229B   26283.52765152  .00001496  00000-0  13368-3 0  9999
+2 A0956  97.6979  19.6361 0010065  81.6992 278.5371 14.97363145   525"""
+
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: _DummyResponse(tle_text))
+    records = fetch_source_orbit_records(
+        {
+            "adapter": "http_3le",
+            "format": "3le",
+            "url": "https://api.tinygs.com/v1/tinygs_supported.txt",
+        }
+    )
+
+    assert len(records) == 1
+    assert records[0]["name"] == "Surve-Yonsei-OE6ISP"
+    assert records[0]["norad_id"] == 100956
+    assert records[0]["source_object_id"] == "100956"
+    assert records[0]["line1"].startswith("1 A0956U")
+
+
 def test_fetch_http_omm_adapter(monkeypatch):
     payload = json.dumps([_sample_omm_row()])
     monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: _DummyResponse(payload))
@@ -86,6 +110,77 @@ def test_fetch_http_omm_adapter(monkeypatch):
     assert records[0]["line2"].startswith("2 25544")
     assert isinstance(records[0]["orbit_payload"], dict)
     assert records[0]["orbit_payload"]["NORAD_CAT_ID"] == "25544"
+    assert isinstance(records[0]["fetched_at"], datetime)
+    assert records[0]["fetched_at"].tzinfo == timezone.utc
+
+
+def test_fetch_http_omm_adapter_keeps_six_digit_catalogue_number_as_omm(monkeypatch):
+    row = _sample_omm_row()
+    row["NORAD_CAT_ID"] = "100000"
+    row["OBJECT_ID"] = "2025-001A"
+    monkeypatch.setattr(
+        requests, "get", lambda *_args, **_kwargs: _DummyResponse(json.dumps([row]))
+    )
+
+    records = fetch_source_orbit_records(
+        {
+            "adapter": "http_omm",
+            "format": "omm",
+            "url": "https://example.com/omm.json",
+            "central_body": "earth",
+        }
+    )
+
+    assert records[0]["norad_id"] == 100000
+    assert records[0]["line1"] is None
+    assert records[0]["line2"] is None
+    assert records[0]["orbit_payload"]["NORAD_CAT_ID"] == "100000"
+
+
+@pytest.mark.parametrize("status_code", [301, 403, 404, 500])
+def test_celestrak_rejects_non_200_without_parsing_or_following_up(monkeypatch, status_code):
+    """Every non-200 response must stop before the OMM payload is parsed."""
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append((url, kwargs))
+        return _DummyResponse("CelesTrak response body", status_code=status_code)
+
+    def fail_if_parsed(*_args, **_kwargs):
+        raise AssertionError("a non-200 CelesTrak response must not be parsed")
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    monkeypatch.setattr(source_adapters, "_normalize_omm_records", fail_if_parsed)
+
+    with pytest.raises(CelestrakRequestError, match=rf"HTTP {status_code}"):
+        fetch_source_orbit_records(
+            {
+                "adapter": "http_omm",
+                "format": "omm",
+                "url": "https://celestrak.org/NORAD/elements/gp.php?GROUP=stations&FORMAT=CSV",
+                "central_body": "earth",
+            }
+        )
+
+    assert len(calls) == 1
+    assert calls[0][1]["allow_redirects"] is False
+
+
+def test_celestrak_rejects_legacy_tle_configuration_before_request(monkeypatch):
+    def fail_if_called(*_args, **_kwargs):
+        raise AssertionError("legacy CelesTrak configuration must not make an HTTP request")
+
+    monkeypatch.setattr(requests, "get", fail_if_called)
+
+    with pytest.raises(ValueError, match="FORMAT=CSV"):
+        fetch_source_orbit_records(
+            {
+                "adapter": "http_3le",
+                "format": "3le",
+                "url": "https://celestrak.org/NORAD/elements/gp.php?GROUP=stations&FORMAT=TLE",
+                "central_body": "earth",
+            }
+        )
 
 
 def test_fetch_space_track_adapter_requires_credentials():
